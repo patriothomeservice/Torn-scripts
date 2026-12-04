@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll War Targets
 // @namespace    grassy-knoll-14821
-// @version      1.1.2
+// @version      1.1.3
 // @description  Grassy Knoll [14821] only: reads the leaders' war plan from Grassy Knoll HQ (or a CSV you import) and colour-codes ranked-war targets for you by estimated fair fight and win chance. Display only. Talks only to api.torn.com and Grassy Knoll HQ.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -49,7 +49,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '1.1.2';
+    const VERSION = '1.1.3';
     const HQ_ORIGIN = 'https://grassy-knoll-hq.grassyknoll.workers.dev';
     const HQ_PLAN_PATH = '/api/script/war-plan';
     const API_LIMIT = 20;                        // self-imposed cap, well under Torn's 100/min/user
@@ -1389,7 +1389,7 @@
     const b = el('button', { id: 'gkw-btn', type: 'button', title: 'Grassy Knoll War Targets settings', text: 'GK War' });
     b.style.cssText='position:fixed!important;right:10px!important;bottom:10px!important;z-index:99999!important;display:block!important;visibility:visible!important;background:#2f5d3a!important;color:#fff!important;padding:6px 10px!important;border:1px solid #4c8a5a!important;border-radius:4px!important;';
     b.onclick = openSettings;
-    document.body.appendChild(el('div', { id: 'gkw-chip', role: 'status' }));
+    // Diagnostics remain available in Settings; no floating status chip.
     document.body.appendChild(b);
     updateChip();
   }
