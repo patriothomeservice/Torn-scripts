@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll War Targets
 // @namespace    grassy-knoll-14821
-// @version      1.1.1
+// @version      1.1.2
 // @description  Grassy Knoll [14821] only: reads the leaders' war plan from Grassy Knoll HQ (or a CSV you import) and colour-codes ranked-war targets for you by estimated fair fight and win chance. Display only. Talks only to api.torn.com and Grassy Knoll HQ.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -49,7 +49,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '1.1.1';
+    const VERSION = '1.1.2';
     const HQ_ORIGIN = 'https://grassy-knoll-hq.grassyknoll.workers.dev';
     const HQ_PLAN_PATH = '/api/script/war-plan';
     const API_LIMIT = 20;                        // self-imposed cap, well under Torn's 100/min/user
@@ -596,10 +596,7 @@
   // Torn PDA replaces this placeholder with the user's PDA key. Used only if the user ticks "Use my Torn PDA key".
   const PDA_KEY = '###PDA-APIKEY###';
   const pdaKeyAvailable = /^[A-Za-z0-9]{16}$/.test(PDA_KEY);
-  if (!gmXhr && !pdaGet) {
-    console.warn(TAG, 'Needs Tampermonkey (GM_xmlhttpRequest) or Torn PDA (PDA_httpGet).');
-    return;
-  }
+  const networkAvailable = !!(gmXhr || pdaGet);
   const LS = 'gkw:';
   let sessionKey = ''; // PDA fallback: never persist API credentials in ordinary page storage
   if (!hasGM) { try { window.localStorage.removeItem(LS+'gkw_api_key'); } catch {} }
@@ -621,6 +618,7 @@
   }
   // One GET helper for both managers. Never sends cookies (anonymous) where the manager supports it.
   function httpGet(url, headers, timeout) {
+    if (!networkAvailable) return Promise.reject(new Error('Userscript network permission unavailable'));
     if (gmXhr) {
       return new Promise((resolve, reject) => {
         gmXhr({ method: 'GET', url, timeout, anonymous: true, headers,
@@ -1389,6 +1387,7 @@
   function ensureButton() {
     if (document.getElementById('gkw-btn')) return;
     const b = el('button', { id: 'gkw-btn', type: 'button', title: 'Grassy Knoll War Targets settings', text: 'GK War' });
+    b.style.cssText='position:fixed!important;right:10px!important;bottom:10px!important;z-index:99999!important;display:block!important;visibility:visible!important;background:#2f5d3a!important;color:#fff!important;padding:6px 10px!important;border:1px solid #4c8a5a!important;border-radius:4px!important;';
     b.onclick = openSettings;
     document.body.appendChild(el('div', { id: 'gkw-chip', role: 'status' }));
     document.body.appendChild(b);
@@ -1469,8 +1468,9 @@
 
   function start() {
     if (!pageKind()) return;
-    injectCss();
     ensureButton();
+    try { injectCss(); } catch (e) { console.warn(TAG, 'Styles unavailable'); }
+    if (!networkAvailable) { state.statusText='Userscript network permission unavailable'; updateChip(); return; }
     if (typeof GM_registerMenuCommand === 'function') GM_registerMenuCommand('Grassy Knoll War Targets settings', openSettings);
     window.addEventListener('hashchange', schedule);
     window.addEventListener('scroll', schedule, { passive: true });
@@ -1486,8 +1486,8 @@
     // Status refresh only while you are looking at the page; every call is cached and capped.
     setInterval(() => { if (isActivelyViewing() && state.member) boot(false); }, Math.max(30, state.settings.statusRefreshSec) * 1000);
     if (isActivelyViewing()) resumePageWork();
-    boot(false);
+    boot(false).catch(()=>{state.statusText='Startup failed; open GK War settings and save to retry';updateChip();});
   }
 
-  start();
+  if(document.body) start(); else document.addEventListener('DOMContentLoaded',start,{once:true});
 })();
