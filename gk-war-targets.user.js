@@ -1,13 +1,11 @@
 // ==UserScript==
 // @name         Grassy Knoll War Targets
 // @namespace    grassy-knoll-14821
-// @version      1.1.3
+// @version      1.2.0
 // @description  Grassy Knoll [14821] only: reads the leaders' war plan from Grassy Knoll HQ (or a CSV you import) and colour-codes ranked-war targets for you by estimated fair fight and win chance. Display only. Talks only to api.torn.com and Grassy Knoll HQ.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
-// @match        https://www.torn.com/factions.php*
-// @match        https://www.torn.com/profiles.php*
-// @match        https://www.torn.com/loader.php?sid=attack*
+// @match        https://www.torn.com/*
 // @run-at       document-idle
 // @noframes
 // @grant        GM_getValue
@@ -18,6 +16,7 @@
 // @connect      api.torn.com
 // @connect      grassy-knoll-hq.grassyknoll.workers.dev
 // ==/UserScript==
+// Target finder independently implemented; concept inspired by Advanced Target Finder (Omanpx and Titanic_, MIT).
 //
 // Follows Torn's scripting rules and API Terms of Service as far as the author can tell.
 // It has NOT been reviewed or approved by Torn staff.
@@ -49,7 +48,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '1.1.3';
+    const VERSION = '1.2.0';
     const HQ_ORIGIN = 'https://grassy-knoll-hq.grassyknoll.workers.dev';
     const HQ_PLAN_PATH = '/api/script/war-plan';
     const API_LIMIT = 20;                        // self-imposed cap, well under Torn's 100/min/user
@@ -332,6 +331,17 @@
       list.sort((a, b) => compareTargets(a, b, s));
       return list;
     }
+    function confidentTarget(t, minimum) {
+      return !!(t && t.row && Number.isSafeInteger(Number(t.row.playerId)) && Number(t.row.playerId)>0 &&
+        t.stat && Number.isFinite(t.pLow) && t.pLow>=minimum && t.status && t.status.state==='Okay' && !t.unavailable);
+    }
+    function chainEligible(profile, id, enemyId, now) {
+      const p=profile && (profile.profile || profile);
+      if(!p || !p.status || p.status.state!=='Okay' || !p.last_action || !Object.prototype.hasOwnProperty.call(p,'faction'))return false;
+      const faction=p.faction===null?0:Number(p.faction && p.faction.id),last=Number(p.last_action.timestamp);
+      return Number(p.id)===Number(id) && Number.isSafeInteger(faction) && faction>=0 && faction!==FACTION_ID &&
+        faction!==Number(enemyId) && Number.isFinite(last) && last>0 && now-last>365*86400;
+    }
     function topTargets(ranked, settings) {
       const s = settings || DEFAULT_SETTINGS;
       const kept = ranked.filter((t) => !(s.excludeUnavailable && t.unavailable) && t.color !== 'gray');
@@ -486,7 +496,7 @@
     function cacheFresh(entry, now, ttl) { return !!(entry && Number.isFinite(entry.at) && now - entry.at >= 0 && now - entry.at < ttl); }
     // Allow-list of API paths. Anything else is refused before a request is built.
     function allowedApiPath(path) {
-      return path === 'user/faction' || path === 'user/basic' || path === 'user/battlestats' || path === 'faction/wars' || /^faction\/\d{1,10}\/members$/.test(path);
+      return path === 'user/faction' || path === 'user/basic' || path === 'user/battlestats' || path === 'faction/wars' || /^user\/\d{1,10}\/profile$/.test(path) || /^faction\/\d{1,10}\/members$/.test(path);
     }
     // Any href containing XID=<digits> (absolute, relative, with or without /profiles.php).
     function xidFromHref(href) {
@@ -575,7 +585,7 @@
       MEMBERSHIP_TTL_MS, BASIC_TTL_MS, STATS_TTL_MS, WARS_TTL_MS, PLAN_TTL_MS, PLAN_RETRY_MS, NO_ACCESS_RETRY_MS, DEFAULT_SETTINGS, COLORS,
       mergeSettings, parseStat, formatStat, scoreFromStats, scoreFromTotal, fairFight, winChance, winLabel, baseRespect,
       isUnavailable, assignedToMe, evaluateTarget, compareTargets, rankTargets, topTargets, myStatsFromApi, myStatsFromManual,
-      normalizeSitePlan, parseCsv, parsePlanCsv, evaluateFaction, enemyFromWars, statusMapFromMembers, keyTag,
+      confidentTarget, chainEligible, normalizeSitePlan, parseCsv, parsePlanCsv, evaluateFaction, enemyFromWars, statusMapFromMembers, keyTag,
       membershipCacheValid, shouldDropKey, noAccess, allowApiCall, cacheFresh, allowedApiPath, xidFromHref, enemyIdFromSearch, nameKey, badgeText, diagLine, safeScanPath, formatPageScan, tooltip
     };
   })();
@@ -829,7 +839,7 @@
   }
 
   // ---- Page decoration (only what is already on the page you are viewing) ----
-  const OURS = '.gkw-badge, .gkw-tint, .gkw-pop, #gkw-settings, .gkw-banner, #gkw-btn, #gkw-chip';
+  const OURS = '.gkw-badge, .gkw-tint, .gkw-pop, #gkw-settings, .gkw-banner, #gkw-btn, #gkw-chip, #gkw-quick';
   const SKIP_PAGE = '#chatRoot, [class*="chat-box"], #sidebarroot, #sidebar, header, footer';
   function contentRoot() { return document.querySelector('#mainContainer .content-wrapper') || document.querySelector('.content-wrapper') || document.querySelector('#mainContainer') || document.body; }
   const REF_SEL = 'a[href*="XID="], a[href*="profiles.php"], a[class*="linkWrap"]';
@@ -1191,7 +1201,7 @@
   function pageKind() {
     if (location.pathname === '/factions.php') return 'factions';
     if (location.pathname === '/profiles.php') return 'profile';
-    if (location.pathname === '/loader.php' && /[?&]sid=attack\b/.test(location.search)) return 'attack';
+    if (['/loader.php','/page.php'].includes(location.pathname) && /[?&]sid=attack\b/.test(location.search)) return 'attack';
     return '';
   }
 
@@ -1244,7 +1254,7 @@
     links.appendChild(el('a', { href: 'https://www.torn.com/rules.php', target: '_blank', rel: 'noopener', text: 'Game Rules (Scripting Abuse)' }));
     links.appendChild(document.createTextNode(' and '));
     links.appendChild(el('a', { href: 'https://www.torn.com/api.html', target: '_blank', rel: 'noopener', text: 'API Terms of Service' }));
-    links.appendChild(document.createTextNode('. Follows Torn\'s scripting rules as far as the author can tell; not reviewed or approved by Torn staff. Version ' + Core.VERSION + '. Updates are manual.'));
+    links.appendChild(document.createTextNode('. Follows Torn\'s scripting rules as far as the author can tell; not reviewed or approved by Torn staff. Version ' + Core.VERSION + '. Updates are distributed through Greasy Fork. Quick actions open an attack page only after a user click; they never start combat. Chain candidates are imported locally.'));
     return el('div', {}, [table, links]);
   }
 
@@ -1294,6 +1304,15 @@
     clearBtn.onclick = () => { store.del('gkw_local_plan'); importMsg.textContent = 'Cleared.'; };
     panel.appendChild(el('div', { class: 'gkw-box' }, [el('strong', { text: 'Local CSV (works without HQ)' }), csv, file, importBtn, clearBtn, importMsg]));
 
+    const chainBox=el('div',{class:'gkw-box'});
+    chainBox.appendChild(el('strong',{text:'Chain Save candidates'}));
+    chainBox.appendChild(el('p',{class:'gkw-note',text:'Paste a CSV with Torn player ID and estimated battle stats (BSP). Searches require >365 days inactive, Okay status, outside GK and the current enemy, and estimated upper stats no higher than 1m or 10% of yours, whichever is lower.'}));
+    const chainText=el('textarea',{rows:'4',placeholder:'Torn player ID,BSP'});
+    const chainInfo=el('p',{class:'gkw-note',text:'Saved candidates: '+store.get('gkw_chain_pool',[]).length});
+    const chainImport=el('button',{type:'button',text:'Import Chain Save CSV'});
+    chainImport.onclick=()=>{const p=Core.parsePlanCsv(chainText.value);if(!p.ok){chainInfo.textContent=p.reason;return;}const rows=p.rows.filter(x=>x.playerId&&Core.parseStat(x.bsp));store.set('gkw_chain_pool',rows);chainInfo.textContent='Saved candidates: '+rows.length;};
+    const chainClear=el('button',{type:'button',text:'Clear candidates'});chainClear.onclick=()=>{store.del('gkw_chain_pool');chainInfo.textContent='Saved candidates: 0';};
+    chainBox.append(chainText,chainImport,chainClear,chainInfo);panel.appendChild(chainBox);
     const scanBox = el('div', { class: 'gkw-box' });
     scanBox.appendChild(el('strong', { text: 'Page scan (for troubleshooting)' }));
     scanBox.appendChild(el('p', { class: 'gkw-note', text: 'If highlights are missing, copy this and send it. It lists link counts and a few anonymised tag chains, not your API key.' }));
@@ -1384,11 +1403,62 @@
     const s = document.getElementById('gkw-diag');
     if (s) s.textContent = 'Now: ' + t;
   }
+  let quickBusy=false;
+  function quickMessage(msg){const n=document.getElementById('gkw-quick-note');if(n)n.textContent=msg;}
+  function toggleQuickMenu(){
+    const existing=document.getElementById('gkw-quick');if(existing){existing.remove();return;}
+    const menu=el('div',{id:'gkw-quick',role:'dialog','aria-label':'GK War quick actions'});
+    menu.appendChild(el('strong',{text:'GK War • Quick actions'}));
+    for(const [label,action] of [['Find War Target',()=>quickFind(false)],['Chain Save',()=>quickFind(true)],['Settings',()=>{menu.remove();openSettings();}]]){
+      const b=el('button',{type:'button',text:label});b.onclick=action;menu.appendChild(b);
+    }
+    menu.appendChild(el('p',{id:'gkw-quick-note',role:'status',text:'Targets are estimates. You start the fight manually.'}));
+    document.body.appendChild(menu);
+  }
+  async function quickFind(chain){
+    if(quickBusy)return;quickBusy=true;const key=currentKey();
+    try{
+      if(!state.settings.enabled)throw Error('Enable War Targets in Settings.');
+      if(!key)throw Error('Set your Torn API key in Settings.');
+      quickMessage('Checking membership and targets…');
+      if(!await verifyMembership(true))throw Error(state.statusText);
+      await loadMe(true);
+      if(!(state.me&&state.me.total>0))throw Error('Set your battle stats in Settings.');
+      const wars=await apiGet('faction/wars');
+      const enemy=Core.enemyFromWars(wars,Date.now());
+      if(!enemy||!Number.isSafeInteger(enemy.id)||enemy.id<=0)throw Error('No current ranked-war opponent verified.');
+      let id=null;
+      if(chain){
+        const pool=store.get('gkw_chain_pool',[]);
+        if(!Array.isArray(pool)||!pool.length)throw Error('Import Chain Save candidates in Settings first.');
+        const cap=Math.min(1000000,state.me.total*0.1);
+        const candidates=pool.filter(row=>{const p=Core.parseStat(row.bsp);return row.playerId&&p&&p.high<=cap;}).sort((a,b)=>Core.parseStat(a.bsp).high-Core.parseStat(b.bsp).high);
+        for(const row of candidates.slice(0,8)){
+          const profile=await apiGet('user/'+row.playerId+'/profile');
+          if(Core.chainEligible(profile,row.playerId,enemy.id,Math.floor(Date.now()/1000))){id=row.playerId;break;}
+        }
+        if(!id)throw Error('No verified inactive, low-stat candidate in this search. Add more candidates.');
+      }else{
+        await loadPlan(true);
+        if(!state.plan)throw Error(state.planNote||'War plan unavailable.');
+        const roster=await apiGet('faction/'+enemy.id+'/members');
+        const statuses=Core.statusMapFromMembers(roster);
+        const ranked=Core.rankTargets(state.plan.rows,state.me,statuses,state.settings);
+        const target=ranked.find(t=>Core.confidentTarget(t,Math.max(0.8,state.settings.greenWin)));
+        if(!target)throw Error('No available war target meets the confidence threshold.');
+        id=target.row.playerId;
+      }
+      if(!isActivelyViewing()||key!==currentKey()||!state.member||!state.settings.enabled)throw Error('Search cancelled.');
+      if(!Number.isSafeInteger(Number(id))||Number(id)<=0)throw Error('Invalid target ID.');
+      quickMessage('Target found. Opening attack page…');
+      location.assign('https://www.torn.com/page.php?sid=attack&user2ID='+Number(id));
+    }catch(e){quickMessage(e.message||'Target search failed.');}finally{quickBusy=false;}
+  }
   function ensureButton() {
     if (document.getElementById('gkw-btn')) return;
     const b = el('button', { id: 'gkw-btn', type: 'button', title: 'Grassy Knoll War Targets settings', text: 'GK War' });
     b.style.cssText='position:fixed!important;right:10px!important;bottom:10px!important;z-index:99999!important;display:block!important;visibility:visible!important;background:#2f5d3a!important;color:#fff!important;padding:6px 10px!important;border:1px solid #4c8a5a!important;border-radius:4px!important;';
-    b.onclick = openSettings;
+    b.onclick = toggleQuickMenu;
     // Diagnostics remain available in Settings; no floating status chip.
     document.body.appendChild(b);
     updateChip();
@@ -1426,6 +1496,7 @@
       .gkw-hint a{color:#9fd3a8}.gkw-actions{margin-top:8px;display:flex;gap:8px}.gkw-err{color:#ffb4a2}`;
     const st = document.createElement('style');
     st.textContent = css + `
+      #gkw-quick{position:fixed;right:10px;bottom:48px;z-index:100000;width:min(250px,85vw);box-sizing:border-box;padding:10px;background:#131d24!important;color:#eef5f1!important;border:1px solid #527b69;border-radius:8px;font:13px/1.4 Arial,sans-serif;display:grid;gap:6px}#gkw-quick button{background:#29483b!important;color:#fff!important;border:1px solid #617b79!important;border-radius:4px;padding:8px;min-height:36px;cursor:pointer}#gkw-quick p,#gkw-quick strong{color:#eef5f1!important;margin:0}
       #gkw-settings,#gkw-settings label,#gkw-settings h3,#gkw-settings strong,#gkw-settings p,#gkw-settings th,#gkw-settings td{color:#e7edf0!important}
       #gkw-settings{background:#131d24!important;border-color:#527b69!important;font-size:14px}
       #gkw-settings button,#gkw-settings input,#gkw-settings select,#gkw-settings textarea{color:#eef5f1!important;background:#24343c!important;border:1px solid #617b79!important;font-size:14px}
@@ -1467,7 +1538,6 @@
   }
 
   function start() {
-    if (!pageKind()) return;
     ensureButton();
     try { injectCss(); } catch (e) { console.warn(TAG, 'Styles unavailable'); }
     if (!networkAvailable) { state.statusText='Userscript network permission unavailable'; updateChip(); return; }
@@ -1481,10 +1551,11 @@
       setTimeout(schedule, 2500);
     }, true);
     document.addEventListener('visibilitychange', () => {
-      if (isActivelyViewing()) { resumePageWork(); boot(false); } else pausePageWork();
+      if (isActivelyViewing() && pageKind()) { resumePageWork(); boot(false); } else pausePageWork();
     });
     // Status refresh only while you are looking at the page; every call is cached and capped.
-    setInterval(() => { if (isActivelyViewing() && state.member) boot(false); }, Math.max(30, state.settings.statusRefreshSec) * 1000);
+    setInterval(() => { if (isActivelyViewing() && pageKind() && state.member) boot(false); }, Math.max(30, state.settings.statusRefreshSec) * 1000);
+    if (!pageKind()) return; // quick menu searches are user-initiated on other pages
     if (isActivelyViewing()) resumePageWork();
     boot(false).catch(()=>{state.statusText='Startup failed; open GK War settings and save to retry';updateChip();});
   }
