@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll OC Assistant
 // @namespace    grassy-knoll-14821
-// @version      1.2.0
+// @version      1.3.0
 // @description  Grassy Knoll [14821] only: CPR vs faction minimums on OC slots, item reminders, best-seat suggestions that keep crimes filling, a faction OC pulse, a leader view, ready-time reminders, and a Join Guard. Talks only to api.torn.com.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -31,7 +31,7 @@
 //   * Page highlighting is paused when the tab is hidden (not "actively viewing").
 //   * No remote code, no @updateURL, no third-party hosts, no alerts for background tabs.
 //   * Fails closed if the key is missing, the API errors, or the player is not in 14821.
-//   * v1.2.0 endpoints (all GET, all api.torn.com/v2, all cached, all inside the same
+//   * v1.3.0 endpoints (all GET, all api.torn.com/v2, all cached, all inside the same
 //     20 calls/minute cap): user/faction, user/organizedcrimes, user/organizedcrime,
 //     user/basic, torn/organizedcrimes, faction/crimes?cat=available, faction/members,
 //     faction/crimeexp. Faction endpoints are optional: if the key or the player lacks
@@ -50,7 +50,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '1.2.0';
+    const VERSION = '1.3.0';
     const MEMBERSHIP_TTL_MS = 6 * 60 * 60 * 1000;
     const OC_DATA_TTL_MS = 90 * 1000;              // refresh your slot CPRs while the tab is visible
     const OC_CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
@@ -656,7 +656,9 @@
     return document.visibilityState === 'visible';
   }
 
+  function resetKeyData(){ state.member=false; state.cache={}; state.inflight={}; state.slots=[]; state.pulse=null; state.leader=null; state.ready=null; state.lastOcFetch=0; state.overridePermit=null; state.factionAccess='unknown'; state.factionAccessMsg=''; clearDecorations(); }
   function dropStoredKey(reason) {
+    resetKeyData();
     store.del('gk_api_key');
     store.del('gk_member');
     state.member = false;
@@ -670,6 +672,7 @@
   function apiGet(path, params) {
     return new Promise((resolve, reject) => {
       const key = store.get('gk_api_key', '');
+      if (!isActivelyViewing()) return reject(new Error('Tab not visible'));
       if (!key) return reject(new Error('No API key set'));
       if (!/^[a-z]+\/[a-z]+$/.test(path)) return reject(new Error('Blocked path'));
       const now = Date.now();
@@ -681,10 +684,11 @@
       const url = 'https://api.torn.com/v2/' + path + '?' + (qs ? qs + '&' : '') + 'comment=GKOCAssistant';
       if (new URL(url).hostname !== 'api.torn.com') return reject(new Error('Blocked host'));
       gmXhr({
-        method: 'GET', url, timeout: 15000,
+        method: 'GET', url, timeout: 15000, anonymous: true,
         headers: { Accept: 'application/json', Authorization: 'ApiKey ' + key },
         onload: (res) => {
           try {
+            if (key !== store.get('gk_api_key','')) return reject(new Error('Key changed'));
             const json = JSON.parse(res.responseText || '{}');
             if (json && json.error) {
               const code = json.error.code;
@@ -734,14 +738,15 @@
       return hit.data;
     }
     if (state.inflight[name]) return state.inflight[name];
-    const p = apiGet(path, params).then((data) => {
+    const originalKey=store.get('gk_api_key','');const p = apiGet(path, params).then((data) => {
+      if(originalKey!==store.get('gk_api_key','')) throw new Error('Key changed');
       state.cache[name] = { at: Date.now(), data };
       return data;
     }, (e) => {
       // Remember permission errors so we do not keep asking for data we may not read.
-      if (Core.noFactionAccess(e.code)) state.cache[name] = { at: Date.now(), err: e.message, code: e.code };
+      if (originalKey===store.get('gk_api_key','') && Core.noFactionAccess(e.code)) state.cache[name] = { at: Date.now(), err: e.message, code: e.code };
       throw e;
-    }).finally(() => { delete state.inflight[name]; });
+    }).finally(() => { if(state.inflight[name]===p) delete state.inflight[name]; });
     state.inflight[name] = p;
     return p;
   }
@@ -760,6 +765,7 @@
     state.lastOcFetch = now;
     const s = state.settings;
     const nowSec = Math.floor(now / 1000);
+    const refreshKey=store.get('gk_api_key','');
     let facCrimes = null;
     if (s.panel && (s.pulse || s.leader || s.betterSlotCheck)) {
       try {
@@ -776,20 +782,23 @@
     if (facCrimes && Array.isArray(facCrimes.crimes)) facCrimes.crimes.forEach((c) => { factionById[c.id] = c; });
     try {
       const userOc = await apiGet('user/organizedcrimes');
+      if(refreshKey!==store.get('gk_api_key',''))return;
       state.slots = Core.buildSlots(userOc, state.catalog, s, { now: nowSec, factionById });
-    } catch (e) { console.warn(TAG, 'OC data unavailable:', e.message); }
+    } catch (e) { if(refreshKey!==store.get('gk_api_key',''))return; state.slots=[]; clearDecorations(); console.warn(TAG, 'OC data unavailable:', e.message); }
     state.pulse = facCrimes && s.pulse ? Core.factionPulse(facCrimes, nowSec, s) : null;
     if (facCrimes && s.leader && s.panel) {
       let members = null, cexp = null;
       try { members = await cachedGet('members', 'faction/members', {}, Core.MEMBERS_TTL_MS); } catch (e) { console.warn(TAG, 'Members unavailable:', e.message); }
       try { cexp = await cachedGet('crimeexp', 'faction/crimeexp', {}, Core.CRIMEEXP_TTL_MS); } catch (e) { console.warn(TAG, 'Crime experience unavailable:', e.message); }
       const pulse = state.pulse || Core.factionPulse(facCrimes, nowSec, s);
+      if(refreshKey!==store.get('gk_api_key',''))return;
       state.leader = members ? Core.leaderView(members, cexp, pulse, facCrimes, nowSec, s, state.catalog) : null;
     } else state.leader = null;
     if (s.panel && s.readiness) {
       let mine = null, basic = null;
       try { mine = await cachedGet('myCrime', 'user/organizedcrime', {}, Core.MY_CRIME_TTL_MS); } catch (e) { console.warn(TAG, 'Your crime unavailable:', e.message); }
       try { basic = await cachedGet('basic', 'user/basic', {}, Core.USER_STATUS_TTL_MS); } catch (e) { console.warn(TAG, 'Status unavailable:', e.message); }
+      if(refreshKey!==store.get('gk_api_key',''))return;
       state.ready = mine ? { mine, basic } : null;
     } else state.ready = null;
   }
@@ -1138,7 +1147,7 @@
       for (let l = 1; l <= 10; l++) next.levelMins[l] = Number(lvlInputs[l].value);
       state.settings = Core.mergeSettings(next);
       store.set('gk_settings', state.settings);
-      if (key.value.trim()) { store.set('gk_api_key', key.value.trim()); store.del('gk_member'); key.value = ''; }
+      if (key.value.trim()) { const nextKey=key.value.trim(); if(!/^[A-Za-z0-9]{16}$/.test(nextKey)){alert('Enter a 16-character Torn API key.');return;} resetKeyData(); store.set('gk_api_key', nextKey); store.del('gk_member'); key.value = ''; }
       overlay.remove();
       await boot(true);
     });
@@ -1186,7 +1195,14 @@
       .gk-panel-head{display:flex;justify-content:space-between;align-items:center}.gk-mini{padding:1px 6px;font-size:11px}
       .gk-why{font-size:11px;color:#c5d6c8}`;
     document.head.appendChild(el('style', { id: 'gk-css' }));
-    document.getElementById('gk-css').textContent = css;
+    document.getElementById('gk-css').textContent = css + `
+      .gk-modal,.gk-panel,.gk-modal label,.gk-modal p,.gk-modal h3,.gk-modal th,.gk-modal td,.gk-panel h4{color:#e7edf0!important}
+      .gk-modal,.gk-panel{background:#131d24!important;border-color:#527b69!important;font-size:14px}
+      .gk-modal input:not([type=checkbox]),.gk-modal textarea,.gk-modal select,.gk-modal button{color:#eef5f1!important;background:#24343c!important;border:1px solid #617b79!important;font-size:14px}
+      .gk-modal a,.gk-panel a{color:#a9e4c0!important;text-decoration:underline}
+      .gk-hint,.gk-tos,.gk-why,.gk-badge{font-size:13px!important}.gk-modal .gk-missing,.gk-panel .gk-missing{color:#ffb4ab!important}
+      .gk-modal button{min-height:36px}.gk-panel{max-width:calc(100vw - 24px);box-sizing:border-box}
+    `;
   }
 
   let timer = null;
@@ -1240,7 +1256,7 @@
       else pausePageWork();
     });
     setInterval(() => {
-      if (isActivelyViewing() && onCrimesTab() && state.member) refreshOcData(false).then(schedule);
+      if (isActivelyViewing() && onCrimesTab() && state.member) verifyMembership(false).then(ok=>{if(ok)return refreshOcData(false).then(schedule);clearDecorations();});
     }, Core.OC_DATA_TTL_MS);
     // Countdown text only: redraws the panel from cached data, no API calls, visible tab only.
     setInterval(() => {
