@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll War Targets
 // @namespace    grassy-knoll-14821
-// @version      1.2.3
+// @version      1.2.4
 // @description  Grassy Knoll [14821] only: reads the leaders' war plan from Grassy Knoll HQ (or a CSV you import) and colour-codes ranked-war targets for you by estimated fair fight and win chance. Display only. Talks only to api.torn.com and Grassy Knoll HQ.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -48,7 +48,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '1.2.3';
+    const VERSION = '1.2.4';
     const HQ_ORIGIN = 'https://grassy-knoll-hq.grassyknoll.workers.dev';
     const HQ_PLAN_PATH = '/api/script/war-plan';
     const API_LIMIT = 20;                        // self-imposed cap, well under Torn's 100/min/user
@@ -1329,8 +1329,22 @@
     chainImport.onclick=()=>{const p=Core.parsePlanCsv(chainText.value);if(!p.ok){chainInfo.textContent=p.reason;return;}const rows=p.rows.filter(x=>x.playerId&&Core.parseStat(x.bsp));store.set('gkw_chain_pool',rows);chainInfo.textContent='Saved candidates: '+rows.length;};
     const publish=el('button',{type:'button',text:'Publish imported pool to HQ (admin only)'});
     publish.onclick=async()=>{const rows=store.get('gkw_chain_pool',[]);if(!rows.length||!confirm('Replace the shared faction Chain Save pool with '+rows.length+' candidates?'))return;publish.disabled=true;try{const data=await sharedChainPool(rows.map(x=>({playerId:x.playerId,bsp:x.bsp})));chainInfo.textContent='Published '+data.count+' shared candidates.';}catch(e){chainInfo.textContent=e.message;}finally{publish.disabled=false;}};
+    const ffAction=async(mode,button)=>{
+      const key=currentKey();if(!key){chainInfo.textContent='Save your administrator Torn API key first.';return;}
+      button.disabled=true;chainInfo.textContent=mode==='test'?'Testing FFScouter…':'Discovering low-stat candidates…';
+      try{
+        const res=await httpGet(Core.HQ_ORIGIN+'/api/script/ffscouter?mode='+mode,{Accept:'application/json',Authorization:'ApiKey '+key,'Content-Type':'application/json'},35000,'{}');
+        if(key!==currentKey())throw Error('Key changed');
+        let data;try{data=JSON.parse(res.text);}catch{throw Error('HQ returned an unexpected response');}
+        if(res.status!==200||!data.ok)throw Error(data.error||'FFScouter operation failed');
+        chainInfo.textContent=mode==='test'?'FFScouter connected. Found '+data.discovered+' candidates.':'Discovered '+data.discovered+'; low-stat estimates '+data.estimatedLowStats+'; shared pool '+data.count+'. Live checks still required.';
+      }catch(e){chainInfo.textContent=e.message;}finally{button.disabled=false;}
+    };
+    const ffTest=el('button',{type:'button',text:'Test FFScouter (admin)'});
+    const ffRefresh=el('button',{type:'button',text:'Gather FFScouter candidates (admin)'});
+    ffTest.onclick=()=>ffAction('test',ffTest);ffRefresh.onclick=()=>ffAction('refresh',ffRefresh);
     const chainClear=el('button',{type:'button',text:'Clear candidates'});chainClear.onclick=()=>{store.del('gkw_chain_pool');chainInfo.textContent='Saved candidates: 0';};
-    chainBox.append(chainText,chainImport,publish,chainClear,chainInfo);panel.appendChild(chainBox);
+    chainBox.append(chainText,chainImport,publish,ffTest,ffRefresh,chainClear,chainInfo);panel.appendChild(chainBox);
     const scanBox = el('div', { class: 'gkw-box' });
     scanBox.appendChild(el('strong', { text: 'Page scan (for troubleshooting)' }));
     scanBox.appendChild(el('p', { class: 'gkw-note', text: 'If highlights are missing, copy this and send it. It lists link counts and a few anonymised tag chains, not your API key.' }));
