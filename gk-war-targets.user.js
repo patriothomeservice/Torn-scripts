@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll War Targets
 // @namespace    grassy-knoll-14821
-// @version      1.2.0
+// @version      1.2.1
 // @description  Grassy Knoll [14821] only: reads the leaders' war plan from Grassy Knoll HQ (or a CSV you import) and colour-codes ranked-war targets for you by estimated fair fight and win chance. Display only. Talks only to api.torn.com and Grassy Knoll HQ.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -48,7 +48,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '1.2.0';
+    const VERSION = '1.2.1';
     const HQ_ORIGIN = 'https://grassy-knoll-hq.grassyknoll.workers.dev';
     const HQ_PLAN_PATH = '/api/script/war-plan';
     const API_LIMIT = 20;                        // self-imposed cap, well under Torn's 100/min/user
@@ -335,6 +335,12 @@
       return !!(t && t.row && Number.isSafeInteger(Number(t.row.playerId)) && Number(t.row.playerId)>0 &&
         t.stat && Number.isFinite(t.pLow) && t.pLow>=minimum && t.status && t.status.state==='Okay' && !t.unavailable);
     }
+    function selectFairFight(ranked, settings) {
+      const cfg=settings||DEFAULT_SETTINGS;
+      return (ranked||[]).filter(t=>confidentTarget(t,Math.max(0.70,cfg.greenWin)) &&
+        Number.isFinite(t.ffLow) && t.ffLow>=cfg.greenFF)
+        .sort((a,b)=>b.ffLow-a.ffLow || b.pLow-a.pLow || b.value-a.value)[0] || null;
+    }
     function chainEligible(profile, id, enemyId, now) {
       const p=profile && (profile.profile || profile);
       if(!p || !p.status || p.status.state!=='Okay' || !p.last_action || !Object.prototype.hasOwnProperty.call(p,'faction'))return false;
@@ -585,7 +591,7 @@
       MEMBERSHIP_TTL_MS, BASIC_TTL_MS, STATS_TTL_MS, WARS_TTL_MS, PLAN_TTL_MS, PLAN_RETRY_MS, NO_ACCESS_RETRY_MS, DEFAULT_SETTINGS, COLORS,
       mergeSettings, parseStat, formatStat, scoreFromStats, scoreFromTotal, fairFight, winChance, winLabel, baseRespect,
       isUnavailable, assignedToMe, evaluateTarget, compareTargets, rankTargets, topTargets, myStatsFromApi, myStatsFromManual,
-      confidentTarget, chainEligible, normalizeSitePlan, parseCsv, parsePlanCsv, evaluateFaction, enemyFromWars, statusMapFromMembers, keyTag,
+      confidentTarget, selectFairFight, chainEligible, normalizeSitePlan, parseCsv, parsePlanCsv, evaluateFaction, enemyFromWars, statusMapFromMembers, keyTag,
       membershipCacheValid, shouldDropKey, noAccess, allowApiCall, cacheFresh, allowedApiPath, xidFromHref, enemyIdFromSearch, nameKey, badgeText, diagLine, safeScanPath, formatPageScan, tooltip
     };
   })();
@@ -1409,13 +1415,13 @@
     const existing=document.getElementById('gkw-quick');if(existing){existing.remove();return;}
     const menu=el('div',{id:'gkw-quick',role:'dialog','aria-label':'GK War quick actions'});
     menu.appendChild(el('strong',{text:'GK War • Quick actions'}));
-    for(const [label,action] of [['Find War Target',()=>quickFind(false)],['Chain Save',()=>quickFind(true)],['Settings',()=>{menu.remove();openSettings();}]]){
+    for(const [label,action] of [['Find War Target',()=>quickFind('war')],['Find Fair Fight',()=>quickFind('fair')],['Chain Save',()=>quickFind('chain')],['Settings',()=>{menu.remove();openSettings();}]]){
       const b=el('button',{type:'button',text:label});b.onclick=action;menu.appendChild(b);
     }
     menu.appendChild(el('p',{id:'gkw-quick-note',role:'status',text:'Targets are estimates. You start the fight manually.'}));
     document.body.appendChild(menu);
   }
-  async function quickFind(chain){
+  async function quickFind(mode){
     if(quickBusy)return;quickBusy=true;const key=currentKey();
     try{
       if(!state.settings.enabled)throw Error('Enable War Targets in Settings.');
@@ -1428,7 +1434,7 @@
       const enemy=Core.enemyFromWars(wars,Date.now());
       if(!enemy||!Number.isSafeInteger(enemy.id)||enemy.id<=0)throw Error('No current ranked-war opponent verified.');
       let id=null;
-      if(chain){
+      if(mode==='chain'){
         const pool=store.get('gkw_chain_pool',[]);
         if(!Array.isArray(pool)||!pool.length)throw Error('Import Chain Save candidates in Settings first.');
         const cap=Math.min(1000000,state.me.total*0.1);
@@ -1444,8 +1450,8 @@
         const roster=await apiGet('faction/'+enemy.id+'/members');
         const statuses=Core.statusMapFromMembers(roster);
         const ranked=Core.rankTargets(state.plan.rows,state.me,statuses,state.settings);
-        const target=ranked.find(t=>Core.confidentTarget(t,Math.max(0.8,state.settings.greenWin)));
-        if(!target)throw Error('No available war target meets the confidence threshold.');
+        const target=mode==='fair'?Core.selectFairFight(ranked,state.settings):ranked.find(t=>Core.confidentTarget(t,Math.max(0.8,state.settings.greenWin)));
+        if(!target)throw Error(mode==='fair'?'No available opponent meets both your fair-fight and win-confidence thresholds.':'No available war target meets the confidence threshold.');
         id=target.row.playerId;
       }
       if(!isActivelyViewing()||key!==currentKey()||!state.member||!state.settings.enabled)throw Error('Search cancelled.');
