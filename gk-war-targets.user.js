@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll War Targets
 // @namespace    grassy-knoll-14821
-// @version      1.2.5
+// @version      1.2.6
 // @description  Grassy Knoll [14821] only: reads the leaders' war plan from Grassy Knoll HQ (or a CSV you import) and colour-codes ranked-war targets for you by estimated fair fight and win chance. Display only. Talks only to api.torn.com and Grassy Knoll HQ.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -48,7 +48,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '1.2.5';
+    const VERSION = '1.2.6';
     const HQ_ORIGIN = 'https://grassy-knoll-hq.grassyknoll.workers.dev';
     const HQ_PLAN_PATH = '/api/script/war-plan';
     const API_LIMIT = 20;                        // self-imposed cap, well under Torn's 100/min/user
@@ -694,6 +694,7 @@
     const url = 'https://api.torn.com/v2/' + path + '?comment=GKWarTargets';
     if (new URL(url).hostname !== 'api.torn.com') return Promise.reject(new Error('Blocked host'));
     return httpGet(url, { Accept: 'application/json', Authorization: 'ApiKey ' + key }, 15000).then((res) => {
+      if(key!==currentKey())throw Error('Key changed');
       let json;
       try { json = JSON.parse(res.text || '{}'); } catch (e) { throw new Error('Bad API response'); }
       if (json && json.error) {
@@ -714,10 +715,10 @@
       return hit.data;
     }
     if (state.inflight[name]) return state.inflight[name];
-    const p = apiGet(path).then((data) => { state.cache[name] = { at: Date.now(), data }; return data; }, (e) => {
-      if (Core.noAccess(e.code)) state.cache[name] = { at: Date.now(), err: e.message, code: e.code };
+    const originalKey=currentKey();const p = apiGet(path).then((data) => { if(originalKey!==currentKey())throw Error('Key changed');state.cache[name] = { at: Date.now(), data }; return data; }, (e) => {
+      if (originalKey===currentKey()&&Core.noAccess(e.code)) state.cache[name] = { at: Date.now(), err: e.message, code: e.code };
       throw e;
-    }).finally(() => { delete state.inflight[name]; });
+    }).finally(() => { if(state.inflight[name]===p)delete state.inflight[name]; });
     state.inflight[name] = p;
     return p;
   }
@@ -729,7 +730,8 @@
     const cache = store.get('gkw_member', null);
     if (!force && Core.membershipCacheValid(cache, Date.now(), tag)) { state.member = true; state.statusText = 'Verified Grassy Knoll member'; return true; }
     try {
-      const res = Core.evaluateFaction(await apiGet('user/faction'));
+      const res = Core.evaluateFaction(await cachedGet('membership-live','user/faction',60000,force));
+      if(key!==currentKey())return false;
       state.member = res.ok; state.statusText = res.reason;
       if (res.ok) store.set('gkw_member', { ok: true, tag, checkedAt: Date.now() }); else store.del('gkw_member');
     } catch (e) {
@@ -1447,22 +1449,39 @@
     menu.appendChild(el('p',{id:'gkw-quick-note',role:'status',text:'Targets are estimates. You start the fight manually.'}));
     document.body.appendChild(menu);
   }
+  let quickPool=null,quickPoolFlight=null;
+  function getQuickPool(key){
+    if(quickPool&&quickPool.key===key&&Date.now()-quickPool.at<60000)return Promise.resolve(quickPool.data);
+    if(quickPoolFlight&&quickPoolFlight.key===key)return quickPoolFlight.promise;
+    const promise=sharedChainPool().then(data=>{if(currentKey()===key)quickPool={key,at:Date.now(),data};return data;}).catch(()=>null).finally(()=>{if(quickPoolFlight?.promise===promise)quickPoolFlight=null;});
+    quickPoolFlight={key,promise};return promise;
+  }
+  // Resolve as soon as an eligible response arrives, not when the slowest request finishes.
+  function firstEligible(batch,enemyId){
+    return new Promise(resolve=>{let remaining=batch.length,errors=0,done=false;
+      for(const row of batch)apiGet('user/'+row.playerId+'/profile').then(profile=>{
+        if(!done&&Core.chainEligible(profile,row.playerId,enemyId,Math.floor(Date.now()/1000))){done=true;resolve({id:row.playerId});}
+      }).catch(()=>{errors++;}).finally(()=>{if(--remaining===0&&!done){done=true;resolve({id:null,allFailed:errors===batch.length});}});
+    });
+  }
   async function quickFind(mode){
-    if(quickBusy)return;quickBusy=true;const key=currentKey();
+    if(quickBusy)return;quickBusy=true;const key=currentKey();const started=performance.now();
     try{
       if(!state.settings.enabled)throw Error('Enable War Targets in Settings.');
       if(!key)throw Error('Set your Torn API key in Settings.');
       quickMessage('Checking membership and targets…');
-      if(!await verifyMembership(true))throw Error(state.statusText);
+      const verified=store.get('gkw_member',null);
+      const recent=verified&&verified.tag===Core.keyTag(key)&&Date.now()-verified.checkedAt>=0&&Date.now()-verified.checkedAt<60000;
+      if(!await verifyMembership(!recent))throw Error(state.statusText);
       // Independent reads in parallel; reuse recent personal stats, never stale target availability.
-      const warRequest=cachedGet('quick-wars','faction/wars',15000,false);
+      const warRequest=cachedGet('wars','faction/wars',15000,false);
       const personal=loadMe(false);
       const planRequest=mode==='chain'?Promise.resolve():loadPlan(false);
-      const poolRequest=mode==='chain'?sharedChainPool().catch(()=>null):Promise.resolve(null);
+      const poolRequest=mode==='chain'?getQuickPool(key):Promise.resolve(null);
       const rosterRequest=warRequest.then(wars=>{
         const enemy=Core.enemyFromWars(wars,Date.now());
         if(!enemy||!Number.isSafeInteger(enemy.id)||enemy.id<=0)throw Error('No current ranked-war opponent verified.');
-        return mode==='chain'?{enemy}:{enemy,roster: null,request:cachedGet('quick-enemy:'+enemy.id,'faction/'+enemy.id+'/members',5000,false)};
+        return mode==='chain'?{enemy}:{enemy,roster: null,request:cachedGet('enemy:'+enemy.id,'faction/'+enemy.id+'/members',5000,false)};
       }).then(async result=>{if(result.request)result.roster=await result.request;return result;});
       const [result,,,shared]=await Promise.all([rosterRequest,personal,planRequest,poolRequest]);
       if(!(state.me&&state.me.total>0))throw Error('Set your battle stats in Settings.');
@@ -1473,14 +1492,12 @@
         const pool=shared&&Array.isArray(shared.rows)&&shared.rows.length?shared.rows:store.get('gkw_chain_pool',[]);
         if(!Array.isArray(pool)||!pool.length)throw Error('HQ has no shared candidates yet. Ask leadership to publish a pool or import a local CSV.');
         const cap=Math.min(1000000,state.me.total*0.1);
-        const candidates=pool.filter(row=>{const p=Core.parseStat(row.bsp);return row.playerId&&p&&p.high<=cap;}).sort((a,b)=>Core.parseStat(a.bsp).high-Core.parseStat(b.bsp).high);
+        const candidates=pool.map(row=>({row,stat:Core.parseStat(row.bsp)})).filter(x=>x.row.playerId&&x.stat&&x.stat.high<=cap).sort((a,b)=>a.stat.high-b.stat.high).map(x=>x.row);
         for(let i=0;i<Math.min(8,candidates.length);i+=3){
           const batch=candidates.slice(i,Math.min(i+3,8));
-          const outcomes=await Promise.allSettled(batch.map(row=>apiGet('user/'+row.playerId+'/profile')));
-          const at=Math.floor(Date.now()/1000);
-          const j=outcomes.findIndex((out,k)=>out.status==='fulfilled'&&Core.chainEligible(out.value,batch[k].playerId,enemy.id,at));
-          if(j>=0){id=batch[j].playerId;break;}
-          if(outcomes.every(o=>o.status==='rejected'))throw Error('Could not verify chain candidates. Check API access or rate limit.');
+          const outcome=await firstEligible(batch,enemy.id);
+          if(outcome.id){id=outcome.id;break;}
+          if(outcome.allFailed)throw Error('Could not verify chain candidates. Check API access or rate limit.');
         }
         if(!id)throw Error('No verified inactive, low-stat candidate in this search. Add more candidates.');
       }else{
@@ -1494,7 +1511,7 @@
       }
       if(!isActivelyViewing()||key!==currentKey()||!state.member||!state.settings.enabled)throw Error('Search cancelled.');
       if(!Number.isSafeInteger(Number(id))||Number(id)<=0)throw Error('Invalid target ID.');
-      quickMessage('Target found. Opening attack page…');
+      quickMessage('Target found in '+Math.round(performance.now()-started)+' ms. Opening attack page…');
       location.assign('https://www.torn.com/page.php?sid=attack&user2ID='+Number(id));
     }catch(e){quickMessage(e.message||'Target search failed.');}finally{quickBusy=false;}
   }
