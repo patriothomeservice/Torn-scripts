@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll War Targets
 // @namespace    grassy-knoll-14821
-// @version      1.2.7
+// @version      1.2.8
 // @description  Grassy Knoll [14821] only: reads the leaders' war plan from Grassy Knoll HQ (or a CSV you import) and colour-codes ranked-war targets for you by estimated fair fight and win chance. Display only. Talks only to api.torn.com and Grassy Knoll HQ.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -48,7 +48,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '1.2.7';
+    const VERSION = '1.2.8';
     const HQ_ORIGIN = 'https://grassy-knoll-hq.grassyknoll.workers.dev';
     const HQ_PLAN_PATH = '/api/script/war-plan';
     const API_LIMIT = 20;                        // self-imposed cap, well under Torn's 100/min/user
@@ -335,6 +335,16 @@
       return !!(t && t.row && Number.isSafeInteger(Number(t.row.playerId)) && Number(t.row.playerId)>0 &&
         t.stat && Number.isFinite(t.pLow) && t.pLow>=minimum && t.status && t.status.state==='Okay' && !t.unavailable);
     }
+    function liveWarEligible(data,id,enemyId,at){
+      const p=data&&(data.profile||data);
+      if(!p||Number(p.id)!==Number(id)||Number(p.faction?.id)!==Number(enemyId)||p.status?.state!=='Okay')return false;
+      if(Number(p.status.until)>at||/hospital|jail|travel|abroad|federal/i.test(String(p.status.description||'')))return false;
+      return true;
+    }
+    function rotateWarTargets(list,recent,currentId,at){
+      const used=new Set((recent||[]).filter(x=>Number.isFinite(x.at)&&at-x.at>=0&&at-x.at<180000).map(x=>Number(x.id)));
+      return list.filter(t=>Number(t.row.playerId)!==Number(currentId)&&!used.has(Number(t.row.playerId)));
+    }
     function selectFairFight(ranked, settings) {
       const cfg=settings||DEFAULT_SETTINGS;
       return (ranked||[]).filter(t=>confidentTarget(t,Math.max(0.70,cfg.greenWin)) &&
@@ -591,7 +601,7 @@
       MEMBERSHIP_TTL_MS, BASIC_TTL_MS, STATS_TTL_MS, WARS_TTL_MS, PLAN_TTL_MS, PLAN_RETRY_MS, NO_ACCESS_RETRY_MS, DEFAULT_SETTINGS, COLORS,
       mergeSettings, parseStat, formatStat, scoreFromStats, scoreFromTotal, fairFight, winChance, winLabel, baseRespect,
       isUnavailable, assignedToMe, evaluateTarget, compareTargets, rankTargets, topTargets, myStatsFromApi, myStatsFromManual,
-      confidentTarget, selectFairFight, chainEligible, normalizeSitePlan, parseCsv, parsePlanCsv, evaluateFaction, enemyFromWars, statusMapFromMembers, keyTag,
+      confidentTarget, selectFairFight, liveWarEligible, rotateWarTargets, chainEligible, normalizeSitePlan, parseCsv, parsePlanCsv, evaluateFaction, enemyFromWars, statusMapFromMembers, keyTag,
       membershipCacheValid, shouldDropKey, noAccess, allowApiCall, cacheFresh, allowedApiPath, xidFromHref, enemyIdFromSearch, nameKey, badgeText, diagLine, safeScanPath, formatPageScan, tooltip
     };
   })();
@@ -681,7 +691,7 @@
   function apiError(msg, code) { const e = new Error(msg); e.code = code; return e; }
 
   // ---- api.torn.com: GET only, allow-listed paths, key in header, never logged ----
-  function apiGet(path) {
+  function apiGet(path, fresh=false) {
     const key = currentKey();
     if (!key) return Promise.reject(new Error('No API key set'));
     if (!Core.allowedApiPath(path)) return Promise.reject(new Error('Blocked path'));
@@ -691,7 +701,7 @@
     const gate = Core.allowApiCall(state.apiHistory, now);
     state.apiHistory = gate.history;
     if (!gate.ok) return Promise.reject(new Error('Local rate limit (max ' + Core.API_LIMIT + '/min)'));
-    const url = 'https://api.torn.com/v2/' + path + '?comment=GKWarTargets';
+    const url = 'https://api.torn.com/v2/' + path + '?comment=GKWarTargets'+(fresh?'&timestamp='+Date.now():'');
     if (new URL(url).hostname !== 'api.torn.com') return Promise.reject(new Error('Blocked host'));
     return httpGet(url, { Accept: 'application/json', Authorization: 'ApiKey ' + key }, 15000).then((res) => {
       if(key!==currentKey())throw Error('Key changed');
@@ -1505,9 +1515,23 @@
         const roster=result.roster;
         const statuses=Core.statusMapFromMembers(roster);
         const ranked=Core.rankTargets(state.plan.rows,state.me,statuses,state.settings);
-        const target=mode==='fair'?Core.selectFairFight(ranked,state.settings):ranked.find(t=>Core.confidentTarget(t,Math.max(0.8,state.settings.greenWin)));
-        if(!target)throw Error(mode==='fair'?'No available opponent meets both your fair-fight and win-confidence thresholds.':'No available war target meets the confidence threshold.');
-        id=target.row.playerId;
+        const eligible=mode==='fair'?ranked.filter(t=>Core.selectFairFight([t],state.settings)).sort((a,b)=>b.ffLow-a.ffLow||b.pLow-a.pLow||b.value-a.value):ranked.filter(t=>Core.confidentTarget(t,Math.max(0.8,state.settings.greenWin)));
+        const recentKey='gkw_recent_war_'+enemy.id+'_'+(state.me.id||Core.keyTag(key));
+        const recent=store.get(recentKey,[]);
+        const currentId=new URLSearchParams(location.search).get('user2ID');
+        const candidates=Core.rotateWarTargets(eligible,Array.isArray(recent)?recent:[],currentId,Date.now());
+        // Live profile checks are mandatory even if the cached roster says Okay.
+        for(let i=0;i<Math.min(6,candidates.length);i+=2){
+          const batch=candidates.slice(i,Math.min(i+2,6));
+          const checked=await Promise.allSettled(batch.map(t=>apiGet('user/'+t.row.playerId+'/profile',true)));
+          const match=checked.findIndex((x,j)=>x.status==='fulfilled'&&Core.liveWarEligible(x.value,batch[j].row.playerId,enemy.id,Math.floor(Date.now()/1000)));
+          if(match>=0){id=batch[match].row.playerId;break;}
+          if(checked.every(x=>x.status==='rejected'))throw Error('Live opponent verification failed; check API access or rate limit.');
+        }
+        if(!id)throw Error('No fresh eligible opponent found. Recently selected targets are skipped for 3 minutes.');
+        if(key!==currentKey()||!state.member||!isActivelyViewing())throw Error('Search cancelled.');
+        const history=(Array.isArray(recent)?recent:[]).filter(x=>Date.now()-x.at<180000).slice(-49);
+        history.push({id:Number(id),at:Date.now()});store.set(recentKey,history);
       }
       if(!isActivelyViewing()||key!==currentKey()||!state.member||!state.settings.enabled)throw Error('Search cancelled.');
       if(!Number.isSafeInteger(Number(id))||Number(id)<=0)throw Error('Invalid target ID.');
