@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll War Targets
 // @namespace    grassy-knoll-14821
-// @version      1.2.1
+// @version      1.2.2
 // @description  Grassy Knoll [14821] only: reads the leaders' war plan from Grassy Knoll HQ (or a CSV you import) and colour-codes ranked-war targets for you by estimated fair fight and win chance. Display only. Talks only to api.torn.com and Grassy Knoll HQ.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -48,7 +48,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '1.2.1';
+    const VERSION = '1.2.2';
     const HQ_ORIGIN = 'https://grassy-knoll-hq.grassyknoll.workers.dev';
     const HQ_PLAN_PATH = '/api/script/war-plan';
     const API_LIMIT = 20;                        // self-imposed cap, well under Torn's 100/min/user
@@ -788,15 +788,17 @@
 
   async function loadMe(force) {
     const s = state.settings;
+    const manual = Core.myStatsFromManual(s.manualTotal);
+    const statsRequest = s.preferManual&&manual ? null : cachedGet('stats','user/battlestats',Core.STATS_TTL_MS,force).then(data=>({data}),error=>({error}));
     try {
       const basic = await cachedGet('basic', 'user/basic', Core.BASIC_TTL_MS, force);
       const p = basic && basic.profile;
       if (p) state.me = Object.assign({}, state.me || {}, { id: Number(p.id), name: String(p.name || '') });
     } catch (e) { /* name is only used for "assigned to you" */ }
-    const manual = Core.myStatsFromManual(s.manualTotal);
     if (s.preferManual && manual) { state.me = Object.assign({}, state.me || {}, manual); state.statsNote = 'Using the total stats you entered.'; return; }
     try {
-      const st = Core.myStatsFromApi(await cachedGet('stats', 'user/battlestats', Core.STATS_TTL_MS, force));
+      const response=await statsRequest;if(response.error)throw response.error;
+      const st = Core.myStatsFromApi(response.data);
       if (st) { state.me = Object.assign({}, state.me || {}, st); state.statsNote = 'Battle stats read from the Torn API.'; return; }
       throw new Error('No battle stats in the response');
     } catch (e) {
@@ -841,7 +843,7 @@
     recompute();
     updateChip();
     schedule();
-    [1500, 4000, 9000, 20000].forEach((ms) => setTimeout(schedule, ms));   // late-loading lists (faction profile members can be slow)
+    if(force) [1500, 4000].forEach((ms) => setTimeout(schedule, ms));   // late-loading lists (faction profile members can be slow)
   }
 
   // ---- Page decoration (only what is already on the page you are viewing) ----
@@ -989,13 +991,11 @@
       byRow.forEach((rec) => {
         if (rec.ids.size) return;
         const text = Core.nameKey(rec.row.textContent || '');
-        Object.keys(state.byName).forEach((name) => {
-          if (name.length >= 2 && text === name && state.byName[name]) rec.names.add(name);
-        });
+        if(text.length>=2 && state.byName[text])rec.names.add(text);
       });
     }
     const raw = Array.from(byRow.values());
-    const collapsed = raw.filter((r) => !raw.some((o) => o !== r && o.row.contains(r.row)));
+    const collapsed = raw.filter(r=>{for(let p=r.row.parentElement;p;p=p.parentElement){if(byRow.has(p))return false;}return true;});
     const seenId = new Set();
     const out = [];
     collapsed.forEach((r) => {
@@ -1428,10 +1428,18 @@
       if(!key)throw Error('Set your Torn API key in Settings.');
       quickMessage('Checking membership and targets…');
       if(!await verifyMembership(true))throw Error(state.statusText);
-      await loadMe(true);
+      // Independent reads in parallel; reuse recent personal stats, never stale target availability.
+      const warRequest=cachedGet('quick-wars','faction/wars',15000,false);
+      const personal=loadMe(false);
+      const planRequest=mode==='chain'?Promise.resolve():loadPlan(false);
+      const rosterRequest=warRequest.then(wars=>{
+        const enemy=Core.enemyFromWars(wars,Date.now());
+        if(!enemy||!Number.isSafeInteger(enemy.id)||enemy.id<=0)throw Error('No current ranked-war opponent verified.');
+        return mode==='chain'?{enemy}:{enemy,roster: null,request:cachedGet('quick-enemy:'+enemy.id,'faction/'+enemy.id+'/members',5000,false)};
+      }).then(async result=>{if(result.request)result.roster=await result.request;return result;});
+      const [result]=await Promise.all([rosterRequest,personal,planRequest]);
       if(!(state.me&&state.me.total>0))throw Error('Set your battle stats in Settings.');
-      const wars=await apiGet('faction/wars');
-      const enemy=Core.enemyFromWars(wars,Date.now());
+      const enemy=result.enemy;
       if(!enemy||!Number.isSafeInteger(enemy.id)||enemy.id<=0)throw Error('No current ranked-war opponent verified.');
       let id=null;
       if(mode==='chain'){
@@ -1439,15 +1447,18 @@
         if(!Array.isArray(pool)||!pool.length)throw Error('Import Chain Save candidates in Settings first.');
         const cap=Math.min(1000000,state.me.total*0.1);
         const candidates=pool.filter(row=>{const p=Core.parseStat(row.bsp);return row.playerId&&p&&p.high<=cap;}).sort((a,b)=>Core.parseStat(a.bsp).high-Core.parseStat(b.bsp).high);
-        for(const row of candidates.slice(0,8)){
-          const profile=await apiGet('user/'+row.playerId+'/profile');
-          if(Core.chainEligible(profile,row.playerId,enemy.id,Math.floor(Date.now()/1000))){id=row.playerId;break;}
+        for(let i=0;i<Math.min(8,candidates.length);i+=3){
+          const batch=candidates.slice(i,Math.min(i+3,8));
+          const outcomes=await Promise.allSettled(batch.map(row=>apiGet('user/'+row.playerId+'/profile')));
+          const at=Math.floor(Date.now()/1000);
+          const j=outcomes.findIndex((out,k)=>out.status==='fulfilled'&&Core.chainEligible(out.value,batch[k].playerId,enemy.id,at));
+          if(j>=0){id=batch[j].playerId;break;}
+          if(outcomes.every(o=>o.status==='rejected'))throw Error('Could not verify chain candidates. Check API access or rate limit.');
         }
         if(!id)throw Error('No verified inactive, low-stat candidate in this search. Add more candidates.');
       }else{
-        await loadPlan(true);
         if(!state.plan)throw Error(state.planNote||'War plan unavailable.');
-        const roster=await apiGet('faction/'+enemy.id+'/members');
+        const roster=result.roster;
         const statuses=Core.statusMapFromMembers(roster);
         const ranked=Core.rankTargets(state.plan.rows,state.me,statuses,state.settings);
         const target=mode==='fair'?Core.selectFairFight(ranked,state.settings):ranked.find(t=>Core.confidentTarget(t,Math.max(0.8,state.settings.greenWin)));
@@ -1549,7 +1560,7 @@
     if (!networkAvailable) { state.statusText='Userscript network permission unavailable'; updateChip(); return; }
     if (typeof GM_registerMenuCommand === 'function') GM_registerMenuCommand('Grassy Knoll War Targets settings', openSettings);
     window.addEventListener('hashchange', schedule);
-    window.addEventListener('scroll', schedule, { passive: true });
+    // Mutation observer handles newly rendered rows; scrolling alone does not require a full scan.
     document.addEventListener('click', (ev) => {
       if (ev.target && ev.target.closest && ev.target.closest(OURS)) return;
       schedule();
