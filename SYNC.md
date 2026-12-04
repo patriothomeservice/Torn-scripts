@@ -4,3 +4,5 @@ Published userscripts are maintained in this repository on `main`. Use the raw G
 
 - `gk-war-targets.user.js` — Greasy Fork 608703
 - `gk-oc-assistant.user.js` — Greasy Fork 608704
+
+Webhook configuration requires `application/json` and push events.
