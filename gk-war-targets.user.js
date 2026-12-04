@@ -1,0 +1,1477 @@
+// ==UserScript==
+// @name         Grassy Knoll War Targets
+// @namespace    grassy-knoll-14821
+// @version      1.0.5
+// @description  Grassy Knoll [14821] only: reads the leaders' war plan from Grassy Knoll HQ (or a CSV you import) and colour-codes ranked-war targets for you by estimated fair fight and win chance. Display only. Talks only to api.torn.com and Grassy Knoll HQ.
+// @author       Grassy Knoll (faction 14821)
+// @license      MIT
+// @match        https://www.torn.com/factions.php*
+// @match        https://www.torn.com/profiles.php*
+// @match        https://www.torn.com/loader.php?sid=attack*
+// @run-at       document-idle
+// @noframes
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_deleteValue
+// @grant        GM_xmlhttpRequest
+// @grant        GM_registerMenuCommand
+// @connect      api.torn.com
+// @connect      grassy-knoll-hq.grassyknoll.workers.dev
+// ==/UserScript==
+//
+// Follows Torn's scripting rules and API Terms of Service as far as the author can tell.
+// It has NOT been reviewed or approved by Torn staff.
+//
+// Compliance notes (Torn Scripting Abuse rule + API ToS):
+//   * Data comes only from the official API (api.torn.com, read-only GET), from Grassy Knoll HQ
+//     (the faction's own site, read-only GET of the war plan), from a CSV you paste in, or from
+//     the page you have manually opened and are actively viewing. No requests to www.torn.com.
+//   * Display only. It never clicks, attacks, joins, fills in or submits anything. It only adds
+//     colours and labels. The attack page gets an information badge, nothing more.
+//   * API calls are made only while the tab is visible, are cached, are capped at 20 per minute
+//     (Torn allows 100), and stop if Torn says the key is bad (error codes 1, 2, 10, 13, 18).
+//   * The key is sent in the Authorization header, never in a URL, and never logged.
+//   * Fails closed: nothing is shown unless Torn confirms you are in faction 14821.
+//   * No remote code, no @updateURL, no notifications, no sounds, nothing for background tabs.
+//   * Endpoints (all GET): api.torn.com/v2 user/faction, user/basic, user/battlestats (needs a
+//     Limited Access key; otherwise enter your total stats by hand), faction/wars and
+//     faction/{enemyId}/members. HQ: /api/script/war-plan.
+//   * Torn PDA: works with PDA's GM_* shims, or falls back to PDA_httpGet + localStorage.
+//
+// Estimates, not facts: the plan's stat numbers are guesses, the win chance is a rough
+// heuristic from a stat ratio, and fair fight here is estimated from those guesses.
+
+(function () {
+  'use strict';
+
+  // =====================================================================
+  // CORE: pure logic, no DOM, no network. Unit tested in node.
+  // =====================================================================
+  const Core = (function () {
+    const FACTION_ID = 14821;
+    const VERSION = '1.0.5';
+    const HQ_ORIGIN = 'https://grassy-knoll-hq.grassyknoll.workers.dev';
+    const HQ_PLAN_PATH = '/api/script/war-plan';
+    const API_LIMIT = 20;                        // self-imposed cap, well under Torn's 100/min/user
+    const API_WINDOW_MS = 60 * 1000;
+    const DROP_KEY_CODES = [1, 2, 10, 13, 18];
+    const NO_ACCESS_CODES = [7, 16];
+    const MEMBERSHIP_TTL_MS = 6 * 60 * 60 * 1000;
+    const BASIC_TTL_MS = 6 * 60 * 60 * 1000;
+    const STATS_TTL_MS = 30 * 60 * 1000;
+    const WARS_TTL_MS = 5 * 60 * 1000;
+    const PLAN_TTL_MS = 10 * 60 * 1000;
+    const NO_ACCESS_RETRY_MS = 30 * 60 * 1000;
+    const UNAVAILABLE_STATES = ['Hospital', 'Jail', 'Federal', 'Traveling', 'Fallen'];
+
+    const DEFAULT_SETTINGS = {
+      enabled: true,
+      planSource: 'site',          // 'site' | 'local'
+      manualTotal: '',             // e.g. "1.2b"; used when the key cannot read battle stats
+      preferManual: false,
+      ffModel: 'score',            // 'score' (battle stat score, default) | 'total' (simplified linear on totals)
+      greenFF: 2.5,                // Best: FF at least this...
+      greenWin: 0.70,              // ...and win chance at least this
+      yellowWin: 0.55,             // below this is Risky (orange)
+      redWin: 0.35,                // below this is Avoid (red)
+      steepness: 2.0,              // win-chance curve: p = 1 / (1 + (target/me)^steepness)
+      downgradeUncertain: true,    // Best -> Decent when the estimate is very uncertain
+      prioritizeAssigned: true,    // targets the plan assigns to you go first
+      excludeUnavailable: true,    // hide hospital/jail/travelling targets from the Top list
+      topN: 10,
+      statusRefreshSec: 60,        // enemy status refresh while you are looking (min 30)
+      highlight: true,
+      compactBadges: true,         // short icon+FF pill in the name cell (default); off = slightly longer but still contained
+      showOnProfiles: true,
+      showOnAttack: true,
+      usePdaKey: false             // Torn PDA only: use the key PDA injects instead of a saved one
+    };
+
+    const COLORS = {
+      green: { label: 'Best', icon: '\u2714\u2714', bg: 'rgba(0,158,115,0.22)', border: '#009E73', style: 'solid' },
+      yellow: { label: 'Decent', icon: '\u2714', bg: 'rgba(240,228,66,0.22)', border: '#F0E442', style: 'solid' },
+      orange: { label: 'Risky', icon: '!', bg: 'rgba(230,159,0,0.22)', border: '#E69F00', style: 'dashed' },
+      red: { label: 'Avoid', icon: '\u2716', bg: 'rgba(213,94,0,0.25)', border: '#D55E00', style: 'double' },
+      gray: { label: 'Unknown', icon: '?', bg: 'rgba(153,153,153,0.20)', border: '#999999', style: 'dotted' }
+    };
+
+    const WIN_LABELS = [
+      [0.85, 'Very likely win'],
+      [0.65, 'Likely win'],
+      [0.40, 'Toss-up'],
+      [0.20, 'Unlikely win'],
+      [-1, 'Very unlikely win']
+    ];
+
+    function isPlainObject(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
+    function clampNum(v, min, max, fallback) {
+      const n = Number(v);
+      return Number.isFinite(n) && n >= min && n <= max ? n : fallback;
+    }
+
+    function mergeSettings(saved) {
+      const s = Object.assign({}, DEFAULT_SETTINGS);
+      if (!isPlainObject(saved)) return s;
+      for (const k of ['enabled', 'preferManual', 'downgradeUncertain', 'prioritizeAssigned', 'excludeUnavailable', 'highlight', 'compactBadges', 'showOnProfiles', 'showOnAttack', 'usePdaKey']) {
+        if (typeof saved[k] === 'boolean') s[k] = saved[k];
+      }
+      if (saved.planSource === 'site' || saved.planSource === 'local') s.planSource = saved.planSource;
+      if (saved.ffModel === 'score' || saved.ffModel === 'total') s.ffModel = saved.ffModel;
+      if (typeof saved.manualTotal === 'string') s.manualTotal = saved.manualTotal.slice(0, 40);
+      s.greenFF = clampNum(saved.greenFF, 1, 3, s.greenFF);
+      s.greenWin = clampNum(saved.greenWin, 0.05, 0.99, s.greenWin);
+      s.yellowWin = clampNum(saved.yellowWin, 0.05, 0.99, s.yellowWin);
+      s.redWin = clampNum(saved.redWin, 0.01, 0.99, s.redWin);
+      s.steepness = clampNum(saved.steepness, 0.5, 6, s.steepness);
+      s.topN = Math.round(clampNum(saved.topN, 1, 50, s.topN));
+      s.statusRefreshSec = Math.round(clampNum(saved.statusRefreshSec, 30, 600, s.statusRefreshSec));
+      // Keep the win cut-offs in order: red < yellow <= green.
+      if (!(s.redWin < s.yellowWin && s.yellowWin <= s.greenWin)) {
+        s.greenWin = DEFAULT_SETTINGS.greenWin; s.yellowWin = DEFAULT_SETTINGS.yellowWin; s.redWin = DEFAULT_SETTINGS.redWin;
+      }
+      return s;
+    }
+
+    // ---- Stat parsing: "3.2b", "450m", "12k", "1,234,567", "1.2b-1.8b", "~2b", "<500m", "spy 1.1b" ----
+    const SUFFIX = { k: 1e3, m: 1e6, b: 1e9, t: 1e12 };
+    function suffixOf(word) {
+      const w = String(word || '').toLowerCase();
+      if (!w) return '';
+      if (w === 'k' || w === 'thousand') return 'k';
+      if (w === 'm' || w === 'mil' || w === 'mill' || w === 'million' || w === 'mm') return 'm';
+      if (w === 'b' || w === 'bn' || w === 'bil' || w === 'bill' || w === 'billion') return 'b';
+      if (w === 't' || w === 'tn' || w === 'tril' || w === 'trillion') return 't';
+      return null;
+    }
+    function parseAmount(text, impliedSuffix) {
+      const m = String(text).trim().match(/^(\d+(?:[.,]\d+)*)\s*([a-z]*)$/i);
+      if (!m) return NaN;
+      let digits = m[1];
+      // "1,234,567" (thousands commas) vs "3,2" (decimal comma)
+      if (/^\d{1,3}(,\d{3})+$/.test(digits)) digits = digits.replace(/,/g, '');
+      else if (/^\d+,\d+$/.test(digits)) digits = digits.replace(',', '.');
+      else digits = digits.replace(/,/g, '');
+      const n = Number(digits);
+      if (!Number.isFinite(n)) return NaN;
+      let suf = suffixOf(m[2]);
+      if (suf === null) return NaN;
+      if (!suf && impliedSuffix) suf = impliedSuffix;
+      return suf ? n * SUFFIX[suf] : n;
+    }
+
+    function parseStat(input) {
+      if (input == null) return null;
+      if (typeof input === 'number') return Number.isFinite(input) && input > 0 ? { value: input, low: input, high: input, uncertainty: 'medium', raw: String(input) } : null;
+      const raw = String(input).trim();
+      if (!raw) return null;
+      let t = raw.toLowerCase().replace(/\$/g, '').replace(/\s+/g, ' ').trim();
+      if (/^(n\/?a|none|unknown|\?+|-+|tbd|\u2014)$/.test(t)) return null;
+      let uncertainty = 'medium';
+      if (/\bspy\b|\bexact\b|\bconfirmed\b/.test(t)) uncertainty = 'low';
+      if (/[~?]|\best\b|\bapprox|\babout\b|\bguess/.test(t)) uncertainty = 'high';
+      t = t.replace(/\b(spy|exact|confirmed|est|estimate|approx|approximately|about|guess|bsp|tbs|total|stats?)\b[:.]?/g, ' ').replace(/[~?()]/g, ' ').replace(/\s+/g, ' ').trim();
+      let open = null;
+      if (/^(<|under|below|less than)\s*/.test(t)) { open = 'lt'; t = t.replace(/^(<|under|below|less than)\s*/, ''); }
+      else if (/^(>|over|above|more than)\s*/.test(t)) { open = 'gt'; t = t.replace(/^(>|over|above|more than)\s*/, ''); }
+      else if (/\+$/.test(t)) { open = 'gt'; t = t.replace(/\+$/, '').trim(); }
+      const range = t.split(/\s*(?:-|\u2013|\bto\b)\s*/).filter(Boolean);
+      if (range.length === 2) {
+        const sufHi = (range[1].match(/[a-z]+$/i) || [''])[0];
+        const imp = suffixOf(sufHi) || '';
+        let a = parseAmount(range[0], imp);
+        let b = parseAmount(range[1], '');
+        if (!(a > 0) || !(b > 0)) return null;
+        if (a > b) { const x = a; a = b; b = x; }
+        const spread = b / a;
+        return { value: (a + b) / 2, low: a, high: b, uncertainty: spread >= 2 ? 'high' : (uncertainty === 'high' ? 'high' : 'medium'), raw };
+      }
+      if (range.length !== 1) return null;
+      const v = parseAmount(range[0], '');
+      if (!(v > 0)) return null;
+      if (open === 'lt') return { value: v * 0.75, low: v * 0.5, high: v, uncertainty: 'high', raw };
+      if (open === 'gt') return { value: v * 1.25, low: v, high: v * 2, uncertainty: 'high', raw };
+      // A single guess: widen by +-25% (medium) or +-50% (high); a spy reading by +-5%.
+      const w = uncertainty === 'low' ? 0.05 : uncertainty === 'high' ? 0.5 : 0.25;
+      return { value: v, low: v * (1 - w), high: v * (1 + w), uncertainty, raw };
+    }
+
+    function formatStat(n) {
+      const v = Number(n);
+      if (!Number.isFinite(v) || v <= 0) return '?';
+      const units = [[1e12, 't'], [1e9, 'b'], [1e6, 'm'], [1e3, 'k']];
+      for (const [d, u] of units) {
+        if (v >= d) { const x = v / d; return (x >= 100 ? x.toFixed(0) : x >= 10 ? x.toFixed(1) : x.toFixed(2)).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '') + u; }
+      }
+      return String(Math.round(v));
+    }
+
+    // ---- Fair fight ----
+    // Battle stat score = sqrt(str) + sqrt(def) + sqrt(spd) + sqrt(dex). From a total alone we assume
+    // balanced stats (4 x sqrt(total/4) = 2 x sqrt(total)).
+    function scoreFromStats(st) {
+      if (!st) return NaN;
+      const parts = ['strength', 'defense', 'speed', 'dexterity'].map((k) => Number(st[k]));
+      if (parts.every((x) => Number.isFinite(x) && x >= 0) && parts.some((x) => x > 0)) return parts.reduce((a, x) => a + Math.sqrt(x), 0);
+      return NaN;
+    }
+    function scoreFromTotal(total) {
+      const t = Number(total);
+      return Number.isFinite(t) && t > 0 ? 2 * Math.sqrt(t) : NaN;
+    }
+    // FF = 1 + (8/3) x (defender score / attacker score), limited to 1.00 - 3.00.
+    // model 'total' uses totals in place of scores (the simplified version many sheets use).
+    function fairFight(me, targetTotal, model) {
+      const tt = Number(targetTotal);
+      if (!me || !(tt > 0)) return NaN;
+      let ratio;
+      if (model === 'total') {
+        if (!(me.total > 0)) return NaN;
+        ratio = tt / me.total;
+      } else {
+        const ms = me.score > 0 ? me.score : scoreFromTotal(me.total);
+        if (!(ms > 0)) return NaN;
+        ratio = scoreFromTotal(tt) / ms;
+      }
+      const ff = 1 + (8 / 3) * ratio;
+      return Math.round(Math.min(3, Math.max(1, ff)) * 100) / 100;
+    }
+
+    // ---- Win likelihood (heuristic, not Torn's fight engine) ----
+    // p = 1 / (1 + (targetTotal / myTotal)^k). Equal stats -> 50%. Monotonic: a stronger target is
+    // always a lower chance. k (steepness) is adjustable. Ignores weapons, armour, drugs, perks, etc.
+    function winChance(myTotal, targetTotal, k) {
+      const m = Number(myTotal); const t = Number(targetTotal);
+      if (!(m > 0) || !(t > 0)) return NaN;
+      const steep = Number.isFinite(Number(k)) && Number(k) > 0 ? Number(k) : DEFAULT_SETTINGS.steepness;
+      return 1 / (1 + Math.pow(t / m, steep));
+    }
+    function winLabel(p) {
+      if (!Number.isFinite(p)) return 'Win chance unknown';
+      for (const [cut, label] of WIN_LABELS) if (p >= cut) return label;
+      return WIN_LABELS[WIN_LABELS.length - 1][1];
+    }
+
+    function baseRespect(level) {
+      const l = Number(level);
+      return Number.isFinite(l) && l >= 1 && l <= 100 ? 1 + l / 200 : 1.25; // unknown level: mid-range guess
+    }
+
+    function isUnavailable(state) { return UNAVAILABLE_STATES.indexOf(String(state || '')) !== -1; }
+
+    function normName(s) { return String(s || '').trim().toLowerCase(); }
+    function assignedToMe(attackers, me) {
+      if (!attackers || !me) return false;
+      const parts = String(attackers).split(/\s*(?:[,;/&|+\n]|\band\b)\s*/i).map((x) => x.trim()).filter(Boolean);
+      const myName = normName(me.name);
+      const myId = me.id != null ? String(me.id) : '';
+      return parts.some((p) => {
+        const n = normName(p.replace(/\s*\[\d+\]\s*$/, ''));
+        const id = (p.match(/\[?(\d{1,10})\]?$/) || [])[1];
+        return (myName && n === myName) || (myId && id === myId) || /^(all|everyone|anyone)$/.test(n);
+      });
+    }
+
+    // me = {total, score, id, name}; status = {state, description, until} | null
+    function evaluateTarget(row, me, status, settings) {
+      const s = settings || DEFAULT_SETTINGS;
+      const stat = parseStat(row && row.bsp);
+      const out = {
+        row, stat, status: status || null,
+        ff: NaN, ffLow: NaN, ffHigh: NaN, p: NaN, pLow: NaN, pHigh: NaN,
+        winText: 'Win chance unknown', uncertainty: stat ? stat.uncertainty : 'unknown',
+        color: 'gray', label: COLORS.gray.label, reason: '', value: 0,
+        assigned: assignedToMe(row && row.attackers, me), unavailable: false
+      };
+      if (status && isUnavailable(status.state)) {
+        out.unavailable = true;
+        out.label = 'Unavailable';
+        out.reason = (status.description || status.state) + (status.until ? '' : '');
+      }
+      if (!me || !(me.total > 0)) { out.reason = out.reason || 'Your battle stats are not set (Settings)'; return out; }
+      if (!stat) { out.reason = out.reason || 'No stat estimate in the plan'; return out; }
+      out.ff = fairFight(me, stat.value, s.ffModel);
+      out.ffLow = fairFight(me, stat.low, s.ffModel);
+      out.ffHigh = fairFight(me, stat.high, s.ffModel);
+      out.p = winChance(me.total, stat.value, s.steepness);
+      out.pLow = winChance(me.total, stat.high, s.steepness);   // stronger end of the guess
+      out.pHigh = winChance(me.total, stat.low, s.steepness);
+      const lo = winLabel(out.pLow); const hi = winLabel(out.pHigh);
+      out.winText = lo === hi ? lo : hi + ' to ' + lo.replace(/ win$/, '').toLowerCase();
+      out.value = (Number.isFinite(out.p) ? out.p : 0) * (Number.isFinite(out.ff) ? out.ff : 1) * baseRespect(row && row.level);
+      if (out.unavailable) return out;   // grey, but keep the numbers for the tooltip
+      let color;
+      if (out.p < s.redWin) { color = 'red'; out.reason = 'Target likely stronger than you'; }
+      else if (out.p < s.yellowWin) { color = 'orange'; out.reason = 'Could go either way'; }
+      else if (out.ff >= s.greenFF && out.p >= s.greenWin) { color = 'green'; out.reason = 'High fair fight and a likely win'; }
+      else { color = 'yellow'; out.reason = out.ff < s.greenFF ? 'Likely win but lower fair fight' : 'Decent, win chance moderate'; }
+      if (color === 'green' && s.downgradeUncertain && stat.uncertainty === 'high' && out.pLow < s.greenWin) {
+        color = 'yellow'; out.reason = 'Looks good, but the stat estimate is very rough';
+      }
+      out.color = color;
+      out.label = COLORS[color].label;
+      return out;
+    }
+
+    function priorityOf(row) { const n = Number(row && row.priority); return Number.isFinite(n) && n > 0 ? n : 1000; }
+
+    // Sort: assigned to you (optional), then colour band, then value, then the plan's priority.
+    const BAND = { green: 0, yellow: 1, orange: 2, red: 3, gray: 4 };
+    function compareTargets(a, b, settings) {
+      const s = settings || DEFAULT_SETTINGS;
+      if (a.unavailable !== b.unavailable) return a.unavailable ? 1 : -1;
+      if (s.prioritizeAssigned && a.assigned !== b.assigned) return a.assigned ? -1 : 1;
+      if (BAND[a.color] !== BAND[b.color]) return BAND[a.color] - BAND[b.color];
+      if (b.value !== a.value) return b.value - a.value;
+      return priorityOf(a.row) - priorityOf(b.row);
+    }
+
+    function rankTargets(rows, me, statusById, settings) {
+      const s = settings || DEFAULT_SETTINGS;
+      const list = (rows || []).filter((r) => r && (r.playerId || r.name)).map((r) => evaluateTarget(r, me, statusById ? statusById[String(r.playerId)] : null, s));
+      list.sort((a, b) => compareTargets(a, b, s));
+      return list;
+    }
+    function topTargets(ranked, settings) {
+      const s = settings || DEFAULT_SETTINGS;
+      const kept = ranked.filter((t) => !(s.excludeUnavailable && t.unavailable) && t.color !== 'gray');
+      return { top: kept.slice(0, s.topN), excluded: ranked.filter((t) => t.unavailable).length, unknown: ranked.filter((t) => !t.unavailable && t.color === 'gray').length };
+    }
+
+    // ---- My stats ----
+    function myStatsFromApi(json) {
+      const b = json && json.battlestats;
+      if (!b) return null;
+      const val = (k) => Number(b[k] && typeof b[k] === 'object' ? b[k].value : b[k]);
+      const st = { strength: val('strength'), defense: val('defense'), speed: val('speed'), dexterity: val('dexterity') };
+      let total = Number(b.total);
+      const sum = st.strength + st.defense + st.speed + st.dexterity;
+      if (!(total > 0) && sum > 0) total = sum;
+      if (!(total > 0)) return null;
+      const score = scoreFromStats(st);
+      return { total, score: score > 0 ? score : scoreFromTotal(total), source: 'api' };
+    }
+    function myStatsFromManual(text) {
+      const p = parseStat(text);
+      return p ? { total: p.value, score: scoreFromTotal(p.value), source: 'manual' } : null;
+    }
+
+    // ---- Plan data ----
+    function cleanText(v, max) { return String(v == null ? '' : v).replace(/<[^>]*>/g, ' ').replace(/[\u0000-\u001F\u007F<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max); }
+    function wholeOrNull(v, min, max) { const t = String(v == null ? '' : v).trim(); if (!/^\d+$/.test(t)) return null; const n = Number(t); return n >= min && n <= max ? n : null; }
+    function cleanRow(r) {
+      return {
+        playerId: wholeOrNull(r.playerId, 1, 999999999), name: cleanText(r.name, 40), level: wholeOrNull(r.level, 1, 100),
+        bsp: cleanText(r.bsp, 40), attackers: cleanText(r.attackers, 200), priority: wholeOrNull(r.priority, 1, 999),
+        notes: cleanText(r.notes, 500), phase: cleanText(r.phase, 80)
+      };
+    }
+    function normalizeSitePlan(json) {
+      if (!json || typeof json !== 'object' || !Array.isArray(json.rows)) return { ok: false, rows: [], reason: (json && json.error) || 'HQ returned no plan' };
+      const rows = json.rows.slice(0, 2000).map(cleanRow).filter((r) => r.playerId || r.name);
+      return { ok: true, rows, updated: Number(json.updated) || null, source: 'site' };
+    }
+
+    // Same column names the HQ War plan import understands (CSV template headers + synonyms).
+    const SYNONYMS = {
+      playerId: ['id', 'player id', 'torn id', 'user id', 'target id', 'userid', 'player_id', 'torn player id'],
+      name: ['name', 'target', 'target name', 'player', 'player name', 'username'],
+      level: ['level', 'lvl', 'lv'],
+      bsp: ['bsp', 'stats', 'stat estimate', 'battle stats', 'estimate', 'total stats', 'bs'],
+      attackers: ['attacker', 'attackers', 'assigned', 'assigned to', 'assigned attackers', 'hitters', 'hitter', 'team'],
+      priority: ['priority', 'order', 'rank', 'prio'],
+      notes: ['notes', 'note', 'comment', 'comments'],
+      phase: ['phase', 'time', 'time phase', 'wave', 'timing', 'when', 'slot', 'window']
+    };
+    const FIELD_ORDER = ['playerId', 'name', 'level', 'bsp', 'attackers', 'priority', 'notes', 'phase'];
+    function normHeader(v) { return String(v == null ? '' : v).toLowerCase().replace(/[_./#|-]+/g, ' ').replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim(); }
+    function headerMatches(h, field) {
+      const x = normHeader(h);
+      if (!x) return false;
+      return SYNONYMS[field].some((syn) => { const n = normHeader(syn); return x === n || (n.length >= 3 && (' ' + x + ' ').indexOf(' ' + n + ' ') !== -1); });
+    }
+    function mapHeader(row) {
+      const used = new Set(); const map = {}; let score = 0;
+      for (const f of FIELD_ORDER) {
+        const idx = row.findIndex((c, i) => !used.has(i) && headerMatches(c, f));
+        map[f] = idx;
+        if (idx >= 0) { used.add(idx); score++; }
+      }
+      return { map, score };
+    }
+    function parseCsv(text) {
+      const s = String(text == null ? '' : text).replace(/^\uFEFF/, '');
+      if (!s.trim()) return [];
+      const sample = s.slice(0, 8000);
+      const count = (ch) => sample.split(ch).length - 1;
+      const delim = count(';') > count(',') && count(';') >= count('\t') ? ';' : count('\t') > count(',') ? '\t' : ',';
+      const rows = []; let row = []; let cell = ''; let q = false;
+      for (let i = 0; i < s.length; i++) {
+        const c = s[i];
+        if (q) {
+          if (c === '"') { if (s[i + 1] === '"') { cell += '"'; i++; } else q = false; }
+          else cell += c;
+        } else if (c === '"') q = true;
+        else if (c === delim) { row.push(cell); cell = ''; }
+        else if (c === '\n' || c === '\r') {
+          if (c === '\r' && s[i + 1] === '\n') i++;
+          row.push(cell); rows.push(row); row = []; cell = '';
+        } else cell += c;
+      }
+      if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
+      return rows.filter((r) => r.some((c) => String(c).trim()));
+    }
+    function parsePlanCsv(text) {
+      const grid = parseCsv(text);
+      if (!grid.length) return { ok: false, rows: [], reason: 'The CSV is empty' };
+      let best = -1; let bestMap = null; let bestScore = 0;
+      for (let i = 0; i < Math.min(grid.length, 20); i++) {
+        const m = mapHeader(grid[i]);
+        if (m.score > bestScore) { best = i; bestMap = m.map; bestScore = m.score; }
+      }
+      if (best < 0 || (bestMap.playerId < 0 && bestMap.name < 0)) return { ok: false, rows: [], reason: 'No header row with a Target name or Torn player ID column' };
+      const rows = grid.slice(best + 1, best + 1 + 2000).map((r) => {
+        const raw = {};
+        for (const f of FIELD_ORDER) raw[f] = bestMap[f] >= 0 ? r[bestMap[f]] : '';
+        return cleanRow(raw);
+      }).filter((r) => r.playerId || r.name);
+      return rows.length ? { ok: true, rows, source: 'local', columns: bestMap } : { ok: false, rows: [], reason: 'No target rows found under the header' };
+    }
+
+    // ---- Torn API helpers ----
+    function evaluateFaction(json) {
+      if (!json || typeof json !== 'object') return { ok: false, reason: 'No response from Torn API' };
+      if (json.error) return { ok: false, reason: 'Torn API error ' + (json.error.code != null ? json.error.code : '') };
+      const f = json.faction;
+      if (!f || typeof f !== 'object') return { ok: false, reason: 'You are not in a faction' };
+      if (Number(f.id) !== FACTION_ID) return { ok: false, reason: 'Grassy Knoll members only' };
+      return { ok: true, reason: 'Verified Grassy Knoll member' };
+    }
+    function enemyFromWars(json, now) {
+      const r = json && json.wars && json.wars.ranked;
+      if (!r || !Array.isArray(r.factions)) return null;
+      const t = Math.floor((now || Date.now()) / 1000);
+      if (r.end && Number(r.end) > 0 && Number(r.end) < t) return null;
+      const other = r.factions.find((f) => Number(f.id) !== FACTION_ID);
+      return other ? { id: Number(other.id), name: String(other.name || ''), warId: Number(r.war_id) || null, start: Number(r.start) || null } : null;
+    }
+    function statusMapFromMembers(json) {
+      const out = {};
+      let list = json && json.members;
+      if (list && !Array.isArray(list) && typeof list === 'object') list = Object.keys(list).map((id) => Object.assign({ id: Number(id) }, list[id]));
+      if (!Array.isArray(list)) return out;
+      for (const m of list) {
+        if (!m || m.id == null) continue;
+        const st = m.status || {};
+        out[String(m.id)] = { state: String(st.state || ''), description: String(st.description || ''), until: Number(st.until) || null, lastAction: m.last_action ? String(m.last_action.status || '') : '', name: String(m.name || ''), level: Number(m.level) || null };
+      }
+      return out;
+    }
+    function keyTag(key) {
+      let h = 0x811c9dc5; const s = String(key || '');
+      for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+      return (h >>> 0).toString(16).slice(0, 6);
+    }
+    function membershipCacheValid(cache, now, tag) {
+      return !!(cache && cache.ok === true && cache.tag === tag && Number.isFinite(cache.checkedAt) && now - cache.checkedAt >= 0 && now - cache.checkedAt < MEMBERSHIP_TTL_MS);
+    }
+    function shouldDropKey(code) { return DROP_KEY_CODES.indexOf(Number(code)) !== -1; }
+    function noAccess(code) { return NO_ACCESS_CODES.indexOf(Number(code)) !== -1; }
+    function allowApiCall(history, now, limit, windowMs) {
+      const cap = limit == null ? API_LIMIT : limit; const win = windowMs == null ? API_WINDOW_MS : windowMs;
+      const recent = (history || []).filter((t) => now - t >= 0 && now - t < win);
+      if (recent.length >= cap) { const retryAfter = win - (now - recent[0]); return { ok: false, retryAfter: retryAfter > 0 ? retryAfter : win, history: recent }; }
+      return { ok: true, history: recent.concat(now) };
+    }
+    function cacheFresh(entry, now, ttl) { return !!(entry && Number.isFinite(entry.at) && now - entry.at >= 0 && now - entry.at < ttl); }
+    // Allow-list of API paths. Anything else is refused before a request is built.
+    function allowedApiPath(path) {
+      return path === 'user/faction' || path === 'user/basic' || path === 'user/battlestats' || path === 'faction/wars' || /^faction\/\d{1,10}\/members$/.test(path);
+    }
+    // Any href containing XID=<digits> (absolute, relative, with or without /profiles.php).
+    function xidFromHref(href) {
+      const m = String(href || '').match(/[?&#/]XID=(\d{1,10})/i);
+      return m ? m[1] : null;
+    }
+    // Opponent faction id from a factions.php?step=profile&ID=<id> address.
+    function enemyIdFromSearch(search) {
+      if (!/step=profile/i.test(String(search || ''))) return null;
+      const m = String(search).match(/[?&]ID=(\d{1,10})/);
+      return m && Number(m[1]) !== FACTION_ID ? Number(m[1]) : null;
+    }
+    // Name key for the fallback match: lower case, no "[123]" id suffix, single spaces.
+    function nameKey(s) {
+      return String(s == null ? '' : s).replace(/\s*\[\d+\]\s*$/, '').replace(/\s+/g, ' ').trim().toLowerCase();
+    }
+    // One-line status shown next to the GK War button and in Settings.
+    // info: {hasKey, member, statusText, planRows, planNote, meOk, kind, found, matched, inPlan}
+    function badgeText(t, compact) {
+      if (t && t.unavailable) return '\u23F8 n/a';
+      const c = COLORS[(t && t.color) || 'gray'] || COLORS.gray;
+      const ff = Number.isFinite(t && t.ff) ? t.ff.toFixed(1) : 'n/a';
+      if (compact !== false) return c.icon + ' ' + ff;
+      return c.icon + ' ' + c.label + ' ' + ff + (t && t.assigned ? ' yours' : '');
+    }
+    function diagLine(i) {
+      if (!i.hasKey) return 'no API key (open Settings)';
+      if (!i.member) return i.statusText || 'not verified as faction 14821';
+      if (i.planRows == null) return i.planNote || 'no plan loaded';
+      const head = 'plan ' + i.planRows;
+      const tail = i.meOk ? '' : ' | my stats unknown';
+      if (i.kind === 'profile' || i.kind === 'attack') return head + ' | ' + (i.inPlan ? 'this player is in the plan' : 'this player is not in the plan') + tail;
+      if (!i.found) {
+        if (i.factionProfile && i.membersListMissing) return head + ' | open the Members list on this page' + tail;
+        if (i.factionProfile || typeof i.links === 'number') return head + ' | links ' + (i.links || 0) + ' | rows 0' + tail;
+        return head + ' | no enemy rows found on this page yet' + tail;
+      }
+      if (!i.matched) return head + ' | rows ' + i.found + ' | marked 0 (no IDs or names match the plan)' + tail;
+      return head + ' | rows ' + i.found + ' | marked ' + i.matched + tail;
+    }
+    // Privacy-safe path for the page scan: path plus only step and ID.
+    function safeScanPath(pathname, search) {
+      const keep = [];
+      String(search || '').replace(/^\?/, '').split('&').forEach((p) => {
+        if (!p) return;
+        const k = p.split('=')[0];
+        if (k === 'step' || k === 'ID') keep.push(p);
+      });
+      return String(pathname || '') + (keep.length ? '?' + keep.join('&') : '');
+    }
+    function formatPageScan(info) {
+      const lines = [
+        'GK War Targets ' + (info.version || VERSION),
+        'url: ' + (info.path || '/'),
+        'hash: ' + (info.hash || '(none)'),
+        'anchors: ' + info.anchors,
+        'xidAnchors: ' + info.xidAnchors,
+        'uniqueIds: ' + info.uniqueIds,
+        'planRows: ' + (info.planRows == null ? 'none' : info.planRows),
+        'matched: ' + info.matched,
+        'samples:'
+      ];
+      (info.samples || []).forEach((s, i) => {
+        lines.push((i + 1) + '. ' + s.html);
+        if (s.ancestors) lines.push('   ' + s.ancestors);
+      });
+      return lines.join('\n');
+    }
+    function tooltip(t) {
+      const parts = [COLORS[t.color].label + (t.unavailable ? ' (unavailable)' : '') + ': ' + (t.reason || '')];
+      if (Number.isFinite(t.ff)) parts.push('Fair fight ~' + t.ff.toFixed(2) + (t.ffLow !== t.ffHigh ? ' (' + t.ffLow.toFixed(2) + '-' + t.ffHigh.toFixed(2) + ')' : ''));
+      parts.push(t.winText + (Number.isFinite(t.p) ? ' (~' + Math.round(t.p * 100) + '%, heuristic)' : ''));
+      if (t.stat) parts.push('Plan estimate ' + t.stat.raw + ' = ' + formatStat(t.stat.value) + ', uncertainty ' + t.uncertainty);
+      if (t.row.level) parts.push('Level ' + t.row.level);
+      if (t.row.priority) parts.push('Plan priority ' + t.row.priority);
+      if (t.row.phase) parts.push('When: ' + t.row.phase);
+      if (t.row.attackers) parts.push('Assigned: ' + t.row.attackers + (t.assigned ? ' (you)' : ''));
+      if (t.row.notes) parts.push('Notes: ' + t.row.notes);
+      if (t.status && t.status.description) parts.push('Status: ' + t.status.description);
+      parts.push('Estimates only. Not a guarantee.');
+      return parts.join('\n');
+    }
+
+    return {
+      FACTION_ID, VERSION, HQ_ORIGIN, HQ_PLAN_PATH, API_LIMIT, API_WINDOW_MS, DROP_KEY_CODES, NO_ACCESS_CODES,
+      MEMBERSHIP_TTL_MS, BASIC_TTL_MS, STATS_TTL_MS, WARS_TTL_MS, PLAN_TTL_MS, NO_ACCESS_RETRY_MS, DEFAULT_SETTINGS, COLORS,
+      mergeSettings, parseStat, formatStat, scoreFromStats, scoreFromTotal, fairFight, winChance, winLabel, baseRespect,
+      isUnavailable, assignedToMe, evaluateTarget, compareTargets, rankTargets, topTargets, myStatsFromApi, myStatsFromManual,
+      normalizeSitePlan, parseCsv, parsePlanCsv, evaluateFaction, enemyFromWars, statusMapFromMembers, keyTag,
+      membershipCacheValid, shouldDropKey, noAccess, allowApiCall, cacheFresh, allowedApiPath, xidFromHref, enemyIdFromSearch, nameKey, badgeText, diagLine, safeScanPath, formatPageScan, tooltip
+    };
+  })();
+
+  // Node test hook (never true inside a userscript manager).
+  if (typeof module !== 'undefined' && module.exports) { module.exports = Core; return; }
+  if (typeof window === 'undefined') return;
+
+  // =====================================================================
+  // BROWSER PART
+  // =====================================================================
+  const TAG = '[GK War]';
+  // Tampermonkey / Violentmonkey: GM_* APIs. Torn PDA: uses GM_* if its userscript shims provide them,
+  // otherwise falls back to localStorage (storage) and PDA_httpGet (network, GET only).
+  const hasGM = typeof GM_getValue === 'function' && typeof GM_setValue === 'function';
+  const gmXhr = (typeof GM_xmlhttpRequest === 'function') ? GM_xmlhttpRequest : (typeof GM !== 'undefined' && (GM.xmlHttpRequest || GM.xmlhttpRequest)) || null;
+  const pdaGet = (typeof PDA_httpGet === 'function') ? PDA_httpGet : null;
+  // Torn PDA replaces this placeholder with the user's PDA key. Used only if the user ticks "Use my Torn PDA key".
+  const PDA_KEY = '###PDA-APIKEY###';
+  const pdaKeyAvailable = /^[A-Za-z0-9]{16}$/.test(PDA_KEY);
+  if (!gmXhr && !pdaGet) {
+    console.warn(TAG, 'Needs Tampermonkey (GM_xmlhttpRequest) or Torn PDA (PDA_httpGet).');
+    return;
+  }
+  const LS = 'gkw:';
+  const store = {
+    get: (k, d) => {
+      try {
+        if (hasGM) { const v = GM_getValue(k); return v === undefined ? d : v; }
+        const raw = window.localStorage.getItem(LS + k); return raw == null ? d : JSON.parse(raw);
+      } catch (e) { return d; }
+    },
+    set: (k, v) => { try { if (hasGM) GM_setValue(k, v); else window.localStorage.setItem(LS + k, JSON.stringify(v)); } catch (e) { /* ignore */ } },
+    del: (k) => { try { if (hasGM) { if (typeof GM_deleteValue === 'function') GM_deleteValue(k); else GM_setValue(k, undefined); } else window.localStorage.removeItem(LS + k); } catch (e) { /* ignore */ } }
+  };
+  function currentKey() {
+    const saved = store.get('gkw_api_key', '');
+    if (saved) return saved;
+    return (state.settings.usePdaKey && pdaKeyAvailable) ? PDA_KEY : '';
+  }
+  // One GET helper for both managers. Never sends cookies (anonymous) where the manager supports it.
+  function httpGet(url, headers, timeout) {
+    if (gmXhr) {
+      return new Promise((resolve, reject) => {
+        gmXhr({ method: 'GET', url, timeout, anonymous: true, headers,
+          onload: (res) => resolve({ status: res.status, text: res.responseText || '' }),
+          onerror: () => reject(new Error('Network error')),
+          ontimeout: () => reject(new Error('Timed out')) });
+      });
+    }
+    return Promise.resolve(pdaGet(url, headers)).then((res) => ({ status: Number(res && res.status) || 0, text: String((res && (res.responseText != null ? res.responseText : res.body)) || '') }));
+  }
+
+  const state = {
+    settings: Core.mergeSettings(store.get('gkw_settings', null)),
+    member: false,
+    statusText: 'Not checked yet',
+    me: null,              // {id, name, total, score, source}
+    statsNote: '',
+    plan: null,            // {rows, updated, source}
+    planNote: '',
+    enemy: null,
+    statusById: {},
+    ranked: [],
+    byId: {},
+    byName: {},
+    diag: { found: 0, matched: 0, inPlan: false },
+    apiHistory: [],
+    backoffUntil: 0,
+    cache: {},
+    inflight: {}
+  };
+
+  function isActivelyViewing() { return typeof document !== 'undefined' && !!document && document.visibilityState === 'visible'; }
+
+  function dropStoredKey(reason) {
+    store.del('gkw_api_key');
+    store.del('gkw_member');
+    if (state.settings.usePdaKey) { state.settings = Core.mergeSettings(Object.assign({}, state.settings, { usePdaKey: false })); store.set('gkw_settings', state.settings); }
+    state.member = false;
+    state.statusText = reason || 'API key removed';
+    clearDecorations();
+  }
+
+  function apiError(msg, code) { const e = new Error(msg); e.code = code; return e; }
+
+  // ---- api.torn.com: GET only, allow-listed paths, key in header, never logged ----
+  function apiGet(path) {
+    const key = currentKey();
+    if (!key) return Promise.reject(new Error('No API key set'));
+    if (!Core.allowedApiPath(path)) return Promise.reject(new Error('Blocked path'));
+    if (!isActivelyViewing()) return Promise.reject(new Error('Tab not visible'));
+    const now = Date.now();
+    if (now < state.backoffUntil) return Promise.reject(new Error('Backing off after a rate-limit error'));
+    const gate = Core.allowApiCall(state.apiHistory, now);
+    state.apiHistory = gate.history;
+    if (!gate.ok) return Promise.reject(new Error('Local rate limit (max ' + Core.API_LIMIT + '/min)'));
+    const url = 'https://api.torn.com/v2/' + path + '?comment=GKWarTargets';
+    if (new URL(url).hostname !== 'api.torn.com') return Promise.reject(new Error('Blocked host'));
+    return httpGet(url, { Accept: 'application/json', Authorization: 'ApiKey ' + key }, 15000).then((res) => {
+      let json;
+      try { json = JSON.parse(res.text || '{}'); } catch (e) { throw new Error('Bad API response'); }
+      if (json && json.error) {
+        const code = Number(json.error.code);
+        if (Core.shouldDropKey(code)) dropStoredKey('Torn rejected the API key (error ' + code + '). It was removed. Enter a new key in Settings.');
+        if (code === 5) state.backoffUntil = Date.now() + 60000;
+        throw apiError('Torn API error ' + code, code);
+      }
+      return json;
+    });
+  }
+
+  async function cachedGet(name, path, ttl, force) {
+    const now = Date.now();
+    const hit = state.cache[name];
+    if (!force && hit && Core.cacheFresh(hit, now, hit.err ? Math.max(ttl, Core.NO_ACCESS_RETRY_MS) : ttl)) {
+      if (hit.err) throw apiError(hit.err, hit.code);
+      return hit.data;
+    }
+    if (state.inflight[name]) return state.inflight[name];
+    const p = apiGet(path).then((data) => { state.cache[name] = { at: Date.now(), data }; return data; }, (e) => {
+      if (Core.noAccess(e.code)) state.cache[name] = { at: Date.now(), err: e.message, code: e.code };
+      throw e;
+    }).finally(() => { delete state.inflight[name]; });
+    state.inflight[name] = p;
+    return p;
+  }
+
+  async function verifyMembership(force) {
+    const key = currentKey();
+    if (!key) { state.member = false; state.statusText = 'Enter your Torn API key in Settings'; return false; }
+    const tag = Core.keyTag(key);
+    const cache = store.get('gkw_member', null);
+    if (!force && Core.membershipCacheValid(cache, Date.now(), tag)) { state.member = true; state.statusText = 'Verified Grassy Knoll member'; return true; }
+    try {
+      const res = Core.evaluateFaction(await apiGet('user/faction'));
+      state.member = res.ok; state.statusText = res.reason;
+      if (res.ok) store.set('gkw_member', { ok: true, tag, checkedAt: Date.now() }); else store.del('gkw_member');
+    } catch (e) {
+      state.member = false;
+      if (!currentKey()) return false;
+      state.statusText = 'Could not verify membership: ' + e.message;
+      store.del('gkw_member');
+    }
+    return state.member;
+  }
+
+  // ---- Grassy Knoll HQ: read-only GET of the shared war plan ----
+  function hqGetPlan() {
+    const key = currentKey();
+    if (!key) return Promise.reject(new Error('No API key set'));
+    if (!isActivelyViewing()) return Promise.reject(new Error('Tab not visible'));
+    const url = Core.HQ_ORIGIN + Core.HQ_PLAN_PATH;
+    if (new URL(url).origin !== Core.HQ_ORIGIN) return Promise.reject(new Error('Blocked host'));
+    return httpGet(url, { Accept: 'application/json', Authorization: 'ApiKey ' + key }, 20000).then((res) => {
+      let json = null;
+      try { json = JSON.parse(res.text || '{}'); } catch (e) { throw new Error('HQ returned something unexpected (HTTP ' + res.status + ')'); }
+      if (res.status !== 200) throw new Error((json && json.error) || ('HQ HTTP ' + res.status));
+      return json;
+    }, () => { throw new Error('Could not reach Grassy Knoll HQ'); });
+  }
+
+  async function loadPlan(force) {
+    const s = state.settings;
+    const local = store.get('gkw_local_plan', null);
+    const useLocal = () => {
+      if (local && Array.isArray(local.rows) && local.rows.length) {
+        state.plan = { rows: local.rows, updated: local.savedAt ? Math.floor(local.savedAt / 1000) : null, source: 'local' };
+        return true;
+      }
+      return false;
+    };
+    if (s.planSource === 'local') {
+      if (!useLocal()) { state.plan = null; state.planNote = 'No CSV imported yet (Settings > Import CSV).'; }
+      else state.planNote = 'Using your imported CSV.';
+      return;
+    }
+    const hit = state.cache.plan;
+    if (!force && hit && Core.cacheFresh(hit, Date.now(), Core.PLAN_TTL_MS)) return;
+    if (state.inflight.plan) return state.inflight.plan;
+    state.inflight.plan = hqGetPlan().then((json) => {
+      const plan = Core.normalizeSitePlan(json);
+      if (!plan.ok) throw new Error(plan.reason);
+      state.plan = plan; state.planNote = 'War plan from Grassy Knoll HQ.';
+      state.cache.plan = { at: Date.now() };
+    }).catch((e) => {
+      state.cache.plan = { at: Date.now() };    // do not hammer HQ after an error
+      state.planNote = 'HQ plan unavailable: ' + e.message + (useLocal() ? ' Showing your imported CSV instead.' : '');
+      if (!state.plan || state.plan.source !== 'local') { if (!useLocal()) state.plan = null; }
+    }).finally(() => { delete state.inflight.plan; });
+    return state.inflight.plan;
+  }
+
+  async function loadMe(force) {
+    const s = state.settings;
+    try {
+      const basic = await cachedGet('basic', 'user/basic', Core.BASIC_TTL_MS, force);
+      const p = basic && basic.profile;
+      if (p) state.me = Object.assign({}, state.me || {}, { id: Number(p.id), name: String(p.name || '') });
+    } catch (e) { /* name is only used for "assigned to you" */ }
+    const manual = Core.myStatsFromManual(s.manualTotal);
+    if (s.preferManual && manual) { state.me = Object.assign({}, state.me || {}, manual); state.statsNote = 'Using the total stats you entered.'; return; }
+    try {
+      const st = Core.myStatsFromApi(await cachedGet('stats', 'user/battlestats', Core.STATS_TTL_MS, force));
+      if (st) { state.me = Object.assign({}, state.me || {}, st); state.statsNote = 'Battle stats read from the Torn API.'; return; }
+      throw new Error('No battle stats in the response');
+    } catch (e) {
+      if (manual) { state.me = Object.assign({}, state.me || {}, manual); state.statsNote = 'Your key cannot read battle stats (' + e.message + '). Using the total you entered.'; }
+      else { if (state.me) { delete state.me.total; delete state.me.score; } state.statsNote = 'Your key cannot read battle stats (' + e.message + '). Use a Limited Access key, or enter your total stats in Settings.'; }
+    }
+  }
+
+  async function loadEnemyStatus(force) {
+    state.enemy = null;
+    const urlId = Core.enemyIdFromSearch(location.search);
+    if (urlId) state.enemy = { id: urlId, name: '', warId: null, start: null };   // opponent profile page: use its ID
+    else {
+      try {
+        const wars = await cachedGet('wars', 'faction/wars', Core.WARS_TTL_MS, force);
+        state.enemy = Core.enemyFromWars(wars, Date.now());
+      } catch (e) { state.enemy = null; }
+    }
+    if (!state.enemy) { state.statusById = {}; return; }   // no war yet: plan rows still highlight, just without status
+    try {
+      const members = await cachedGet('enemy:' + state.enemy.id, 'faction/' + state.enemy.id + '/members', state.settings.statusRefreshSec * 1000, force);
+      state.statusById = Core.statusMapFromMembers(members);
+    } catch (e) { /* keep the last statuses we had */ }
+  }
+
+  function recompute() {
+    const rows = state.plan ? state.plan.rows : [];
+    state.ranked = Core.rankTargets(rows, state.me, state.statusById, state.settings);
+    state.byId = {};
+    state.byName = {};
+    for (const t of state.ranked) {
+      if (t.row.playerId) state.byId[String(t.row.playerId)] = t;
+      const k = Core.nameKey(t.row.name);
+      if (k && !state.byName[k]) state.byName[k] = t;
+    }
+  }
+
+  async function refresh(force) {
+    if (!isActivelyViewing() || !state.member || !state.settings.enabled) return;
+    await Promise.all([loadPlan(force), loadMe(force)]);
+    await loadEnemyStatus(force);
+    recompute();
+    updateChip();
+    schedule();
+    [1500, 4000, 9000, 20000].forEach((ms) => setTimeout(schedule, ms));   // late-loading lists (faction profile members can be slow)
+  }
+
+  // ---- Page decoration (only what is already on the page you are viewing) ----
+  const OURS = '.gkw-badge, .gkw-tint, .gkw-pop, .gkw-row, #gkw-settings, .gkw-banner, #gkw-btn, #gkw-chip';
+  const SKIP_PAGE = '#chatRoot, [class*="chat-box"], #sidebarroot, #sidebar, header, footer';
+  function contentRoot() { return document.querySelector('#mainContainer .content-wrapper') || document.querySelector('.content-wrapper') || document.querySelector('#mainContainer') || document.body; }
+  const REF_SEL = 'a[href*="XID="], a[href*="profiles.php"], a[class*="linkWrap"]';
+  const LIST_ROW_SEL = 'li, tr, [class*="tableRow"], [class*="table-row"]';
+  const ROW_SEL = LIST_ROW_SEL + ', [class*="member"], [class*="enemy"]';
+  const FALLBACK_ROW_SEL = LIST_ROW_SEL + ', [class*="row"], [class*="member"], [class*="table"]';
+  const MEMBER_CELL_SEL = '[class*="member"], [class*="userName"], [class*="user-name"], [class*="honor"], [class*="name"]';
+  const OTHER_CELL_RE = /score|status|attack|fairfight|fair-fight|respect/i;
+  function skipped(n) { return !n || (n.closest && (n.closest(OURS) || n.closest(SKIP_PAGE))); }
+  function countRefs(n) {
+    const ids = new Set();
+    n.querySelectorAll(REF_SEL).forEach((a) => { const id = Core.xidFromHref(a.getAttribute('href')); if (id) ids.add('id:' + id); });
+    n.querySelectorAll('[data-user-id], [data-userid], [data-id]').forEach((el) => {
+      const v = el.getAttribute('data-user-id') || el.getAttribute('data-userid') || el.getAttribute('data-id');
+      if (/^\d{1,10}$/.test(v || '')) ids.add('id:' + v);
+    });
+    if (ids.size) return ids.size;
+    return n.querySelectorAll('.honor-text').length;
+  }
+  // Prefer the list row (li / tr / tableRow) so nested member wrappers are not counted separately.
+  function idFromAnchor(a) {
+    if (!a) return null;
+    return Core.xidFromHref(a.getAttribute('href') || a.getAttribute('data-href') || a.href || '');
+  }
+  function listRow(el, loose) {
+    const sels = loose ? FALLBACK_ROW_SEL : ROW_SEL;
+    let n = el;
+    for (let i = 0; n && n.parentElement && i < 14; i++, n = n.parentElement) {
+      if (n === document.body || n.id === 'mainContainer') break;
+      if (n.matches && n.matches(LIST_ROW_SEL) && countRefs(n) <= 1) return n;
+    }
+    n = el;
+    for (let i = 0; n && n.parentElement && i < 12; i++, n = n.parentElement) {
+      if (n === document.body || n.id === 'mainContainer') break;
+      if (n.matches && n.matches(sels) && countRefs(n) <= 1) return n;
+    }
+    if (loose) return el.parentElement || el;
+    let best = el.parentElement;
+    for (let i = 0, p = el.parentElement; p && i < 6 && p !== document.body && countRefs(p) <= 1; i++, p = p.parentElement) best = p;
+    return best || el;
+  }
+  function textsOf(el) {
+    const out = [];
+    ['alt', 'title', 'aria-label'].forEach((k) => { const v = el.getAttribute && el.getAttribute(k); if (v) out.push(v); });
+    if (!el.children || el.children.length === 0) out.push(el.textContent);
+    return out;
+  }
+  function memberCell(row, refEl) {
+    if (!row) return refEl;
+    let n = refEl;
+    let best = null;
+    while (n && n !== row) {
+      const cls = String(n.className || '');
+      if (OTHER_CELL_RE.test(cls)) return null;
+      if (n.matches && (n.matches(MEMBER_CELL_SEL) || n.matches('td, th'))) {
+        if (!OTHER_CELL_RE.test(n.getAttribute('aria-label') || '')) best = n;
+      }
+      n = n.parentElement;
+    }
+    if (best && best !== row) return best;
+    const kids = Array.prototype.slice.call(row.children || []);
+    for (let i = 0; i < kids.length; i++) {
+      const c = kids[i];
+      const cls = String(c.className || '');
+      if (OTHER_CELL_RE.test(cls)) continue;
+      if (c === refEl || (c.contains && c.contains(refEl)) || (c.querySelector && (c.querySelector(REF_SEL) || c.querySelector('.honor-text')))) {
+        const inner = c.querySelector && c.querySelector(MEMBER_CELL_SEL);
+        return inner && inner !== row ? inner : c;
+      }
+    }
+    return (refEl.parentElement && row.contains(refEl.parentElement) && refEl.parentElement !== row) ? refEl.parentElement : null;
+  }
+  function placeBadge(row, refEl, badgeEl) {
+    const cell = memberCell(row, refEl);
+    if (cell && cell !== row) {
+      if (cell.matches && cell.matches('a')) {
+        cell.parentElement.insertBefore(badgeEl, cell.nextSibling);
+        return;
+      }
+      cell.appendChild(badgeEl);
+      return;
+    }
+    const anchor = (refEl.closest && refEl.closest(REF_SEL)) || refEl;
+    if (anchor && anchor.parentElement) {
+      anchor.parentElement.insertBefore(badgeEl, anchor.nextSibling);
+      return;
+    }
+    row.appendChild(badgeEl);
+  }
+  function statusFromRow(row) {
+    const canon = { hospital: 'Hospital', jail: 'Jail', federal: 'Federal', traveling: 'Traveling', travelling: 'Traveling', fallen: 'Fallen' };
+    const nodes = row.querySelectorAll('[class*="status"], td, th, span, div');
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (n.closest && n.closest(OURS)) continue;
+      if (n.querySelector && n.querySelector(REF_SEL)) continue;
+      const text = String(n.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!text || text.length > 80) continue;
+      const m = text.match(/\b(Hospital|Jail|Federal|Traveling|Travelling|Fallen)\b/i);
+      if (m) return { state: canon[m[1].toLowerCase()] || m[1], description: text };
+    }
+    return null;
+  }
+  function collectCands(root) {
+    const cands = [];
+    root.querySelectorAll(REF_SEL).forEach((a) => {
+      if (skipped(a)) return;
+      const id = idFromAnchor(a);
+      if (id) cands.push({ el: a, id: id });
+    });
+    root.querySelectorAll('[data-user-id], [data-userid], [data-id]').forEach((n) => {
+      if (skipped(n)) return;
+      const v = n.getAttribute('data-user-id') || n.getAttribute('data-userid') || n.getAttribute('data-id');
+      if (/^\d{1,10}$/.test(v || '')) cands.push({ el: n, id: v });
+    });
+    root.querySelectorAll('.honor-text, img[alt], img[title], [class*="userName"], [class*="user-name"], [class*="name"], a.user').forEach((n) => {
+      if (skipped(n)) return;
+      for (const t of textsOf(n)) {
+        const k = Core.nameKey(t);
+        if (k && k.length >= 2 && k.length <= 40) {
+          const id = (state.byName[k] && state.byName[k].row.playerId) ? String(state.byName[k].row.playerId) : '';
+          cands.push({ el: n, id: id, name: k });
+          return;
+        }
+      }
+    });
+    return cands;
+  }
+  function rowsFromCands(cands, loose) {
+    const byRow = new Map();
+    cands.forEach((c) => {
+      const row = listRow(c.el, loose);
+      if (!row || skipped(row)) return;
+      if (!loose && !(row.matches(LIST_ROW_SEL) || (row.matches && row.matches('[class*="member"], [class*="enemy"]')))) return;
+      let rec = byRow.get(row);
+      if (!rec) { rec = { row: row, ids: new Set(), names: new Set(), el: c.el }; byRow.set(row, rec); }
+      if (c.id) rec.ids.add(c.id);
+      if (c.name) rec.names.add(c.name);
+    });
+    if (loose && state.byName) {
+      byRow.forEach((rec) => {
+        if (rec.ids.size) return;
+        const text = Core.nameKey(rec.row.textContent || '');
+        Object.keys(state.byName).forEach((name) => {
+          if (name.length >= 2 && text.indexOf(name) !== -1) rec.names.add(name);
+        });
+      });
+    }
+    const raw = Array.from(byRow.values());
+    const collapsed = raw.filter((r) => !raw.some((o) => o !== r && o.row.contains(r.row)));
+    const seenId = new Set();
+    const out = [];
+    collapsed.forEach((r) => {
+      const id = Array.from(r.ids)[0] || '';
+      if (id && seenId.has(id)) return;
+      if (id) seenId.add(id);
+      out.push(r);
+    });
+    return out;
+  }
+  function uniquePlayerRows(root) {
+    const primary = rowsFromCands(collectCands(root || contentRoot()), false);
+    if (primary.length) return primary;
+    return rowsFromCands(collectCands(document), true);
+  }
+  function countXidAnchors(root) {
+    let n = 0;
+    const ids = new Set();
+    (root || document).querySelectorAll(REF_SEL).forEach((a) => {
+      if (skipped(a)) return;
+      n++;
+      const id = idFromAnchor(a);
+      if (id) ids.add(id);
+    });
+    return { anchors: (root || document).querySelectorAll('a').length, xidAnchors: n, uniqueIds: ids.size };
+  }
+  function isFactionProfilePage() {
+    return pageKind() === 'factions' && /[?&]step=profile\b/i.test(location.search || '');
+  }
+  function membersListMissing() {
+    if (!isFactionProfilePage()) return false;
+    const containers = document.querySelectorAll('#faction-info-members, #react-root-faction-info, .faction-info-wrap .members-list, .f-war-list.members-list, .members-list .table-body');
+    if (!containers.length) return true;
+    for (let i = 0; i < containers.length; i++) {
+      if (containers[i].querySelector('a[href*="XID="], a[href*="profiles.php"], li.table-row, .table-row')) return false;
+    }
+    return true;
+  }
+  function trimHtml(n, max) {
+    let html = '';
+    try { html = n.outerHTML || ''; } catch (e) { html = ''; }
+    if (html.length <= max) return html;
+    return html.slice(0, max) + '…';
+  }
+  function ancestorChain(el, depth) {
+    const parts = [];
+    let n = el && el.parentElement;
+    for (let i = 0; n && i < depth; i++, n = n.parentElement) {
+      const tag = n.tagName || '';
+      const id = n.id ? '#' + n.id : '';
+      const raw = typeof n.className === 'string' ? n.className : '';
+      const cls = raw.split(/\s+/).filter(Boolean).slice(0, 5);
+      parts.push(tag + id + (cls.length ? '.' + cls.join('.') : ''));
+    }
+    return parts.join(' > ');
+  }
+  function buildPageScan() {
+    const counts = countXidAnchors(document);
+    const samples = [];
+    const seen = new Set();
+    document.querySelectorAll(REF_SEL).forEach((a) => {
+      if (samples.length >= 8 || skipped(a)) return;
+      const id = idFromAnchor(a);
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      samples.push({ html: trimHtml(a, 200), ancestors: ancestorChain(a, 4) });
+    });
+    return Core.formatPageScan({
+      version: Core.VERSION,
+      path: Core.safeScanPath(location.pathname, location.search),
+      hash: location.hash || '(none)',
+      anchors: counts.anchors,
+      xidAnchors: counts.xidAnchors,
+      uniqueIds: counts.uniqueIds,
+      planRows: state.plan ? state.plan.rows.length : null,
+      matched: state.diag.matched || 0,
+      samples: samples
+    });
+  }
+  function closePop() {
+    document.querySelectorAll('.gkw-pop').forEach((n) => n.remove());
+    document.removeEventListener('pointerdown', onPopDoc, true);
+  }
+  function onPopDoc(ev) {
+    const pop = document.querySelector('.gkw-pop');
+    if (!pop) return;
+    if (pop.contains(ev.target) || (ev.target.closest && ev.target.closest('.gkw-badge'))) return;
+    closePop();
+  }
+  function openPop(badgeEl, t, ev) {
+    if (ev) { ev.preventDefault(); ev.stopPropagation(); }
+    closePop();
+    const pop = el('div', { class: 'gkw-pop', role: 'dialog', 'aria-label': 'Target details' });
+    const close = el('button', { type: 'button', class: 'gkw-pop-x', title: 'Close', text: '\u00d7' });
+    close.onclick = (e) => { e.preventDefault(); e.stopPropagation(); closePop(); };
+    pop.appendChild(close);
+    pop.appendChild(el('div', { text: Core.tooltip(t) }));
+    document.body.appendChild(pop);
+    const r = badgeEl.getBoundingClientRect();
+    const w = pop.offsetWidth || 200;
+    const h = pop.offsetHeight || 120;
+    let top = r.bottom + 4;
+    let left = r.left;
+    if (left + w > window.innerWidth - 8) left = Math.max(8, window.innerWidth - w - 8);
+    if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - 4);
+    pop.style.top = top + 'px';
+    pop.style.left = left + 'px';
+    document.addEventListener('pointerdown', onPopDoc, true);
+  }
+  function badge(t) {
+    const color = t.unavailable ? 'gray' : t.color;
+    const compact = state.settings.compactBadges !== false;
+    const span = document.createElement('span');
+    span.className = 'gkw-badge gkw-' + color + (compact ? ' gkw-compact' : ' gkw-full');
+    const tip = Core.tooltip(t);
+    span.title = tip;
+    span.setAttribute('aria-label', tip);
+    span.setAttribute('role', 'button');
+    span.tabIndex = 0;
+    span.textContent = Core.badgeText(t, compact);
+    span.addEventListener('click', (ev) => { ev.preventDefault(); ev.stopPropagation(); openPop(span, t, ev); });
+    span.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); ev.stopPropagation(); openPop(span, t, ev); } });
+    return span;
+  }
+  function applyTint(row, t, mark) {
+    const c = Core.COLORS[t.unavailable ? 'gray' : t.color];
+    row.classList.add('gkw-row');
+    row.setAttribute('data-gkw', mark);
+    row.style.setProperty('--gkw-border', c.border);
+    row.style.setProperty('--gkw-bg', c.bg);
+    row.style.setProperty('--gkw-line', c.style);
+    const tint = document.createElement('span');
+    tint.className = 'gkw-tint';
+    tint.setAttribute('aria-hidden', 'true');
+    row.insertBefore(tint, row.firstChild);
+  }
+  function clearDecorations() {
+    closePop();
+    document.querySelectorAll('.gkw-badge, .gkw-banner, .gkw-tint, .gkw-pop').forEach((n) => n.remove());
+    document.querySelectorAll('[data-gkw], .gkw-row').forEach((n) => {
+      n.removeAttribute('data-gkw');
+      n.classList.remove('gkw-row');
+      n.style.removeProperty('--gkw-border');
+      n.style.removeProperty('--gkw-bg');
+      n.style.removeProperty('--gkw-line');
+      n.style.removeProperty('box-shadow');
+      n.style.removeProperty('background-color');
+      n.style.removeProperty('outline');
+    });
+  }
+  function decorateLinks() {
+    const root = contentRoot();
+    let rows = uniquePlayerRows(root);
+    if (!rows.length) rows = uniquePlayerRows(document);
+    const doneRows = new Set();
+    const doneIds = new Set();
+    let matched = 0;
+    rows.forEach((r) => {
+      let t = null;
+      r.ids.forEach((id) => { if (!t && state.byId[id]) t = state.byId[id]; });
+      if (!t) r.names.forEach((name) => { if (!t && state.byName[name]) t = state.byName[name]; });
+      if (!t) return;
+      const pageStatus = statusFromRow(r.row);
+      if (pageStatus && Core.isUnavailable(pageStatus.state) && !t.unavailable) {
+        t = Core.evaluateTarget(t.row, state.me, pageStatus, state.settings);
+      }
+      const idKey = t.row && t.row.playerId ? String(t.row.playerId) : '';
+      if ((idKey && doneIds.has(idKey)) || doneRows.has(r.row)) return;
+      let nested = false;
+      doneRows.forEach((d) => { if (d.contains(r.row) || r.row.contains(d)) nested = true; });
+      if (nested) return;
+      doneRows.add(r.row);
+      if (idKey) doneIds.add(idKey);
+      matched++;
+      if (!state.settings.highlight) return;
+      const mark = t.color + (t.unavailable ? 'u' : '');
+      const hasTint = Array.prototype.some.call(r.row.querySelectorAll('.gkw-tint'), (n) => n.parentElement === r.row);
+      if (r.row.getAttribute('data-gkw') === mark && hasTint && r.row.querySelector('.gkw-badge')) return;
+      r.row.querySelectorAll('.gkw-badge, .gkw-tint').forEach((n) => n.remove());
+      applyTint(r.row, t, mark);
+      placeBadge(r.row, r.el, badge(t));
+    });
+    const counts = countXidAnchors(document);
+    state.diag = { found: rows.length, matched: matched, inPlan: false, links: counts.xidAnchors, membersListMissing: membersListMissing(), factionProfile: isFactionProfilePage() };
+    updateChip();
+  }
+  function bannerFor(id, where) {
+    const t = state.byId[id];
+    document.querySelectorAll('.gkw-banner').forEach((n) => { if (n.getAttribute('data-id') !== id) n.remove(); });
+    if (!t || document.querySelector('.gkw-banner[data-id="' + id + '"]')) return;
+    const c = Core.COLORS[t.unavailable ? 'gray' : t.color];
+    const div = document.createElement('div');
+    div.className = 'gkw-banner';
+    div.setAttribute('data-id', id);
+    div.setAttribute('role', 'note');
+    div.style.cssText = 'border:2px ' + c.style + ' ' + c.border + ';background:' + c.bg + ';';
+    const title = document.createElement('strong');
+    title.textContent = 'GK war plan: ';
+    div.appendChild(title);
+    div.appendChild(badge(t));
+    const why = document.createElement('div');
+    why.className = 'gkw-why';
+    why.textContent = Core.tooltip(t);
+    div.appendChild(why);
+    const host = where === 'attack' ? (document.querySelector('[class*="playersModelWrap"]') || contentRoot()) : contentRoot();
+    host.insertBefore(div, host.firstChild);
+  }
+
+  function pageKind() {
+    if (location.pathname === '/factions.php') return 'factions';
+    if (location.pathname === '/profiles.php') return 'profile';
+    if (location.pathname === '/loader.php' && /[?&]sid=attack\b/.test(location.search)) return 'attack';
+    return '';
+  }
+
+  let scheduled = null;
+  function schedule() {
+    if (scheduled || !isActivelyViewing()) return;
+    scheduled = setTimeout(() => { scheduled = null; try { paint(); } catch (e) { console.warn(TAG, 'Paint failed', e && e.message); } }, 250);
+  }
+  function paint() {
+    if (!isActivelyViewing()) return;
+    if (!state.member || !state.settings.enabled) { updateChip(); return; }
+    const kind = pageKind();
+    if (kind === 'factions') { decorateLinks(); }
+    else if (kind === 'profile' && state.settings.showOnProfiles) { const id = (location.search.match(/[?&]XID=(\d+)/i) || [])[1]; if (id) { bannerFor(id, 'profile'); state.diag = { found: 0, matched: 0, inPlan: !!state.byId[id] }; updateChip(); } }
+    else if (kind === 'attack' && state.settings.showOnAttack) { const id = (location.search.match(/[?&]user2ID=(\d+)/i) || [])[1]; if (id) { bannerFor(id, 'attack'); state.diag = { found: 0, matched: 0, inPlan: !!state.byId[id] }; updateChip(); } }
+  }
+
+  function el(tag, attrs, children) {
+    const n = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) { if (k === 'text') n.textContent = v; else if (k === 'class') n.className = v; else n.setAttribute(k, v); }
+    (children || []).forEach((c) => n.appendChild(typeof c === 'string' ? document.createTextNode(c) : c));
+    return n;
+  }
+
+  function formatShort(t) { return Core.formatStat(t.stat.value) + (t.uncertainty === 'high' ? ' (rough)' : t.uncertainty === 'low' ? ' (spy)' : ' (est.)'); }
+  function legend() {
+    const wrap = el('div', { class: 'gkw-legend' });
+    ['green', 'yellow', 'orange', 'red', 'gray'].forEach((k) => {
+      const c = Core.COLORS[k];
+      const sw = el('span', { class: 'gkw-sw', text: c.icon + ' ' + c.label });
+      sw.style.cssText = 'border:2px ' + c.style + ' ' + c.border + ';background:' + c.bg;
+      wrap.appendChild(sw);
+    });
+    return wrap;
+  }
+
+  function tosTable() {
+    const rows = [
+      ['Data Storage', 'Only locally, in userscript storage: your key, settings, the membership check (6 hours), and any CSV you import. Kept in page memory only until the tab closes: the HQ war plan (10 min), your name (6 h), your battle stats (30 min), the current ranked war (5 min) and the enemy members\' status (1 min by default).'],
+      ['Data Sharing', 'Your key is also sent to Grassy Knoll HQ (grassy-knoll-hq.grassyknoll.workers.dev, the faction\'s own site) so HQ can confirm with Torn that you are in faction 14821 before giving you the war plan. HQ does not store the key. Nothing else is shared.'],
+      ['Purpose of Use', 'Other: quality-of-life for the key owner in Grassy Knoll ranked wars (colour-coding war-plan targets by estimated fair fight and win chance).'],
+      ['Key Storage & Sharing', 'Stored locally. Sent only to api.torn.com and to Grassy Knoll HQ (for the membership check, not stored there), in the Authorization header. Never logged or put in a URL.'],
+      ['Key Access Level', 'Limited Access lets the script read your battle stats (user/battlestats). Minimal Access also works if you type your total stats in Settings. Endpoints used: user/faction, user/basic, user/battlestats, faction/wars, faction/{id}/members. Do not use a Full Access key.']
+    ];
+    const table = el('table', { class: 'gkw-tos' });
+    table.appendChild(el('caption', { text: 'API Terms of Service (required when a key is stored)' }));
+    rows.forEach(([k, v]) => table.appendChild(el('tr', {}, [el('th', { text: k }), el('td', { text: v })])));
+    const links = el('p', { class: 'gkw-hint' });
+    links.appendChild(document.createTextNode('See Torn\'s '));
+    links.appendChild(el('a', { href: 'https://www.torn.com/rules.php', target: '_blank', rel: 'noopener', text: 'Game Rules (Scripting Abuse)' }));
+    links.appendChild(document.createTextNode(' and '));
+    links.appendChild(el('a', { href: 'https://www.torn.com/api.html', target: '_blank', rel: 'noopener', text: 'API Terms of Service' }));
+    links.appendChild(document.createTextNode('. Follows Torn\'s scripting rules as far as the author can tell; not reviewed or approved by Torn staff. Version ' + Core.VERSION + '. Updates are manual.'));
+    return el('div', {}, [table, links]);
+  }
+
+  function numInput(id, label, value, step, min, max) {
+    const input = el('input', { id, type: 'number', step: String(step), min: String(min), max: String(max), value: String(value) });
+    return { input, wrap: el('label', { class: 'gkw-field', for: id }, [label + ' ', input]) };
+  }
+
+  function openSettings() {
+    document.getElementById('gkw-settings')?.remove();
+    const s = state.settings;
+    const panel = el('div', { id: 'gkw-settings', class: 'gkw-modal', role: 'dialog', 'aria-label': 'Grassy Knoll War Targets settings' });
+    const xBtn = el('button', { type: 'button', class: 'gkw-x', title: 'Close', 'aria-label': 'Close settings', text: '\u00d7' });
+    xBtn.onclick = (e) => { e.preventDefault(); panel.remove(); };
+    panel.appendChild(xBtn);
+    panel.appendChild(el('h3', { text: 'Grassy Knoll War Targets v' + Core.VERSION }));
+    panel.appendChild(el('p', { text: 'Status: ' + state.statusText }));
+    panel.appendChild(el('p', { id: 'gkw-diag', class: 'gkw-note', text: 'Now: ' + diagText() }));
+    panel.appendChild(el('p', { class: 'gkw-note', text: [state.planNote, state.statsNote].filter(Boolean).join(' ') }));
+    panel.appendChild(tosTable());
+    const key = el('input', { type: 'password', autocomplete: 'off', placeholder: store.get('gkw_api_key', '') ? 'Key saved (enter a new one to replace)' : 'Limited or Minimal Access API key' });
+    panel.appendChild(el('label', { class: 'gkw-field' }, ['Torn API key ', key]));
+    if (pdaKeyAvailable) {
+      const cbPda = el('input', { type: 'checkbox' }); cbPda.checked = !!s.usePdaKey;
+      cbPda.onchange = () => { state.settings = Core.mergeSettings(Object.assign({}, state.settings, { usePdaKey: cbPda.checked })); store.set('gkw_settings', state.settings); };
+      panel.appendChild(el('label', { class: 'gkw-check' }, [cbPda, ' Use my Torn PDA key (not stored by this script; also sent to Grassy Knoll HQ for the membership check)']));
+    }
+    const removeKey = el('button', { type: 'button', text: 'Remove saved key' });
+    removeKey.onclick = () => { dropStoredKey('API key removed'); openSettings(); };
+    panel.appendChild(removeKey);
+
+    const source = el('select', { id: 'gkw-source' }, [el('option', { value: 'site', text: 'Grassy Knoll HQ war plan' }), el('option', { value: 'local', text: 'A CSV I import here' })]);
+    source.value = s.planSource;
+    panel.appendChild(el('label', { class: 'gkw-field', for: 'gkw-source' }, ['Plan source ', source]));
+    const csv = el('textarea', { rows: '4', placeholder: 'Paste the war plan CSV (same columns as the HQ template: Torn player ID, Target name, Level, BSP, Assigned attackers, Priority, Notes, Time / phase)' });
+    const file = el('input', { type: 'file', accept: '.csv,text/csv' });
+    file.onchange = () => { const f = file.files && file.files[0]; if (!f) return; const r = new FileReader(); r.onload = () => { csv.value = String(r.result || ''); }; r.readAsText(f); };
+    const importBtn = el('button', { type: 'button', text: 'Import CSV' });
+    const importMsg = el('span', { class: 'gkw-note' });
+    importBtn.onclick = () => {
+      const res = Core.parsePlanCsv(csv.value);
+      if (!res.ok) { importMsg.textContent = res.reason; return; }
+      store.set('gkw_local_plan', { rows: res.rows, savedAt: Date.now() });
+      importMsg.textContent = 'Imported ' + res.rows.length + ' targets.';
+    };
+    const clearBtn = el('button', { type: 'button', text: 'Clear imported CSV' });
+    clearBtn.onclick = () => { store.del('gkw_local_plan'); importMsg.textContent = 'Cleared.'; };
+    panel.appendChild(el('div', { class: 'gkw-box' }, [el('strong', { text: 'Local CSV (works without HQ)' }), csv, file, importBtn, clearBtn, importMsg]));
+
+    const scanBox = el('div', { class: 'gkw-box' });
+    scanBox.appendChild(el('strong', { text: 'Page scan (for troubleshooting)' }));
+    scanBox.appendChild(el('p', { class: 'gkw-note', text: 'If highlights are missing, copy this and send it. It lists link counts and a few anonymised tag chains, not your API key.' }));
+    const scanTa = el('textarea', { id: 'gkw-scan', rows: '8', readonly: 'readonly' });
+    scanTa.setAttribute('readonly', 'readonly');
+    const scanMsg = el('span', { class: 'gkw-note' });
+    const scanBtn = el('button', { type: 'button', text: 'Copy page scan' });
+    scanBtn.onclick = () => {
+      const text = buildPageScan();
+      scanTa.value = text;
+      const done = (ok) => { scanMsg.textContent = ok ? 'Copied. Paste it in a message.' : 'Copy failed — select the text below and copy it yourself.'; };
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(() => done(true), () => done(false));
+          return;
+        }
+      } catch (e) {}
+      try { scanTa.focus(); scanTa.select(); } catch (e2) {}
+      done(false);
+    };
+    scanBox.appendChild(scanBtn);
+    scanBox.appendChild(scanMsg);
+    scanBox.appendChild(scanTa);
+    panel.appendChild(scanBox);
+
+    const manual = el('input', { type: 'text', value: s.manualTotal, placeholder: 'e.g. 1.2b' });
+    panel.appendChild(el('label', { class: 'gkw-field' }, ['My total battle stats (if the key cannot read them) ', manual]));
+    const toggles = {};
+    [['enabled', 'Script on'], ['preferManual', 'Always use the total I typed'], ['highlight', 'Highlight names on faction pages'],
+      ['compactBadges', 'Compact badges (icon and fair fight only, so they stay in the name cell)'],
+      ['showOnProfiles', 'Badge on profile pages'], ['showOnAttack', 'Badge on the attack page (information only)'], ['prioritizeAssigned', 'Put targets assigned to me first'],
+      ['excludeUnavailable', 'Hide hospital/jail/travelling targets from the Top list'], ['downgradeUncertain', 'Do not mark very rough estimates as Best']].forEach(([k, label]) => {
+      const cb = el('input', { type: 'checkbox' });
+      cb.checked = !!s[k]; toggles[k] = cb;
+      panel.appendChild(el('label', { class: 'gkw-check' }, [cb, ' ' + label]));
+    });
+    const ffModel = el('select', {}, [el('option', { value: 'score', text: 'Battle stat score (recommended)' }), el('option', { value: 'total', text: 'Simple total-stats ratio' })]);
+    ffModel.value = s.ffModel;
+    panel.appendChild(el('label', { class: 'gkw-field' }, ['Fair fight estimate ', ffModel]));
+    const nums = {
+      greenFF: numInput('gkw-gff', 'Best needs FF at least', s.greenFF, 0.05, 1, 3),
+      greenWin: numInput('gkw-gw', 'Best needs win chance at least (0-1)', s.greenWin, 0.01, 0.05, 0.99),
+      yellowWin: numInput('gkw-yw', 'Below this win chance is Risky (0-1)', s.yellowWin, 0.01, 0.05, 0.99),
+      redWin: numInput('gkw-rw', 'Below this win chance is Avoid (0-1)', s.redWin, 0.01, 0.01, 0.99),
+      steepness: numInput('gkw-k', 'Win-chance curve steepness', s.steepness, 0.1, 0.5, 6),
+      statusRefreshSec: numInput('gkw-r', 'Enemy status refresh, seconds (30+)', s.statusRefreshSec, 5, 30, 600)
+    };
+    Object.values(nums).forEach((n) => panel.appendChild(n.wrap));
+    const save = el('button', { type: 'button', class: 'gkw-primary', text: 'Save' });
+    const close = el('button', { type: 'button', text: 'Close' });
+    close.onclick = () => panel.remove();
+    save.onclick = async () => {
+      const next = { planSource: source.value, manualTotal: manual.value.trim(), ffModel: ffModel.value, usePdaKey: state.settings.usePdaKey };
+      Object.keys(toggles).forEach((k) => { next[k] = toggles[k].checked; });
+      Object.keys(nums).forEach((k) => { next[k] = Number(nums[k].input.value); });
+      state.settings = Core.mergeSettings(next);
+      store.set('gkw_settings', state.settings);
+      const newKey = key.value.trim();
+      if (newKey) {
+        if (!/^[A-Za-z0-9]{16}$/.test(newKey)) { alertInline(panel, 'That does not look like a 16-character Torn API key.'); return; }
+        store.set('gkw_api_key', newKey); store.del('gkw_member'); state.cache = {};
+      }
+      panel.remove();
+      clearDecorations();
+      await boot(true);
+    };
+    panel.appendChild(el('div', { class: 'gkw-actions' }, [save, close]));
+    document.body.appendChild(panel);
+    const onKey = (e) => { if (e.key === 'Escape') { panel.remove(); } if (!panel.isConnected) document.removeEventListener('keydown', onKey, true); };
+    document.addEventListener('keydown', onKey, true);
+  }
+  function alertInline(panel, text) { let n = panel.querySelector('.gkw-err'); if (!n) { n = el('p', { class: 'gkw-err', role: 'alert' }); panel.appendChild(n); } n.textContent = text; }
+
+  function diagText() {
+    return Core.diagLine({
+      hasKey: !!currentKey(), member: state.member, statusText: state.statusText,
+      planRows: state.plan ? state.plan.rows.length : null,
+      planNote: state.planNote, meOk: !!(state.me && state.me.total > 0), kind: pageKind(),
+      found: state.diag.found, matched: state.diag.matched, inPlan: state.diag.inPlan,
+      links: state.diag.links, factionProfile: state.diag.factionProfile || isFactionProfilePage(),
+      membersListMissing: state.diag.membersListMissing
+    });
+  }
+  function updateChip() {
+    const c = document.getElementById('gkw-chip');
+    const t = diagText();
+    if (c) { c.textContent = t; c.title = t; }
+    const s = document.getElementById('gkw-diag');
+    if (s) s.textContent = 'Now: ' + t;
+  }
+  function ensureButton() {
+    if (document.getElementById('gkw-btn')) return;
+    const b = el('button', { id: 'gkw-btn', type: 'button', title: 'Grassy Knoll War Targets settings', text: 'GK War' });
+    b.onclick = openSettings;
+    document.body.appendChild(el('div', { id: 'gkw-chip', role: 'status' }));
+    document.body.appendChild(b);
+    updateChip();
+  }
+
+  function injectCss() {
+    const css = `
+      .gkw-row,.gkw-row[data-gkw]{position:relative;box-shadow:inset 4px 0 0 var(--gkw-border,#999);outline:1px var(--gkw-line,dotted) var(--gkw-border,#999);outline-offset:-1px}
+      .gkw-tint{position:absolute;inset:0;background:var(--gkw-bg,rgba(153,153,153,.2));pointer-events:none;z-index:0}
+      .gkw-row>:not(.gkw-tint){position:relative;z-index:1}
+      .gkw-badge{display:inline-flex;align-items:center;justify-content:center;position:relative;flex:0 0 auto;margin-left:4px;padding:0 4px;border-radius:8px;font-size:10px;line-height:14px;font-weight:bold;color:#111;white-space:nowrap;max-width:64px;overflow:hidden;text-overflow:ellipsis;vertical-align:middle;pointer-events:auto;cursor:pointer;z-index:2}
+      .gkw-badge.gkw-full{max-width:100%}
+      .gkw-badge.gkw-green{background:#009E73;color:#fff}.gkw-badge.gkw-yellow{background:#F0E442;color:#111}.gkw-badge.gkw-orange{background:#E69F00;color:#111}
+      .gkw-badge.gkw-red{background:#D55E00;color:#fff}.gkw-badge.gkw-gray{background:#999;color:#111}
+      .gkw-pop{position:fixed;z-index:100001;max-width:min(240px,70vw);background:#1d1f21;color:#eee;border:1px solid #4c8a5a;border-radius:6px;padding:8px 24px 8px 10px;font:11px/1.35 Arial,sans-serif;white-space:pre-line;box-shadow:0 2px 10px rgba(0,0,0,.4);pointer-events:auto}
+      .gkw-pop-x{position:absolute;top:2px;right:4px;background:transparent;color:#eee;border:0;font-size:16px;line-height:1;cursor:pointer;padding:2px 4px}
+      .gkw-mini{font-size:11px;padding:1px 6px;cursor:pointer}
+      .gkw-list{margin:6px 0;padding-left:20px}.gkw-list li{margin:3px 0;padding:3px 5px;border-radius:3px}
+      .gkw-tag{display:inline-block;min-width:62px;font-weight:bold;margin-right:4px}.gkw-sub{font-size:11px;opacity:.9}
+      .gkw-note{font-size:11px;opacity:.85;margin:4px 0}.gkw-legend{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}
+      .gkw-sw{font-size:10px;padding:0 4px;border-radius:3px;color:#eee}
+      .gkw-banner{margin:6px 0;padding:6px 8px;border-radius:4px;font:12px/1.4 Arial,sans-serif;color:inherit}
+      .gkw-why{white-space:pre-line;font-size:11px;margin-top:4px;opacity:.9}
+      #gkw-chip{position:fixed;right:76px;bottom:10px;z-index:99999;max-width:min(56vw,260px);background:#1d1f21;color:#cfd8d2;border:1px solid #4c8a5a;border-radius:4px;padding:4px 6px;font:10px Arial,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+      #gkw-btn{position:fixed;right:10px;bottom:10px;z-index:99999;background:#2f5d3a;color:#fff;border:1px solid #4c8a5a;border-radius:4px;padding:4px 8px;font:12px Arial,sans-serif;cursor:pointer}
+      .gkw-modal{position:fixed;top:5vh;left:50%;transform:translateX(-50%);z-index:100000;width:min(640px,94vw);max-height:90vh;overflow:auto;background:#1d1f21;color:#eee;border:1px solid #4c8a5a;border-radius:6px;padding:12px;font:12px/1.4 Arial,sans-serif}
+      .gkw-x{position:sticky;top:0;float:right;z-index:2;width:44px;height:44px;font-size:26px;line-height:1;background:#4c8a5a;color:#fff;border:0;border-radius:6px;cursor:pointer}
+      .gkw-actions{position:sticky;bottom:-12px;background:#1d1f21;padding:8px 0;display:flex;gap:8px}
+      .gkw-modal input,.gkw-modal select,.gkw-modal textarea{background:#2a2c2e;color:#eee;border:1px solid #555;padding:2px 4px;max-width:100%}
+      .gkw-modal textarea{width:100%;box-sizing:border-box}#gkw-scan{font:11px/1.35 monospace;min-height:8em;background:#111;color:#cfd8d2}
+      .gkw-field,.gkw-check{display:block;margin:5px 0}.gkw-box{border:1px solid #444;padding:6px;margin:8px 0}
+      .gkw-tos{width:100%;border-collapse:collapse;margin:8px 0;font-size:11px}
+      .gkw-tos th,.gkw-tos td{border:1px solid #4c8a5a;padding:4px 6px;text-align:left;vertical-align:top}
+      .gkw-tos th{width:28%;color:#9fd3a8}.gkw-tos caption{text-align:left;margin-bottom:4px;color:#9fd3a8}
+      .gkw-hint a{color:#9fd3a8}.gkw-actions{margin-top:8px;display:flex;gap:8px}.gkw-err{color:#ffb4a2}`;
+    const st = document.createElement('style');
+    st.textContent = css;
+    document.head.appendChild(st);
+  }
+
+  let observer = null;
+  function resumePageWork() {
+    if (observer) return;
+    observer = new MutationObserver((muts) => {
+      const ours = (n) => n.nodeType === 1 && n.matches && (n.matches(OURS) || n.closest(OURS));
+      const nodes = (m) => Array.from(m.addedNodes).concat(Array.from(m.removedNodes));
+      if (muts.every((m) => (m.target.closest && m.target.closest(OURS)) || (nodes(m).length && nodes(m).every(ours)))) return;
+      schedule();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    schedule();
+  }
+  function pausePageWork() {
+    if (observer) { observer.disconnect(); observer = null; }
+    if (scheduled) { clearTimeout(scheduled); scheduled = null; }
+  }
+
+  async function boot(force) {
+    if (!isActivelyViewing() && !force) return;
+    if (!state.settings.enabled) { clearDecorations(); updateChip(); return; }
+    await verifyMembership(force);
+    if (!state.member) { clearDecorations(); updateChip(); console.info(TAG, 'Inactive:', state.statusText); return; }
+    await refresh(force);
+  }
+
+  function start() {
+    if (!pageKind()) return;
+    injectCss();
+    ensureButton();
+    if (typeof GM_registerMenuCommand === 'function') GM_registerMenuCommand('Grassy Knoll War Targets settings', openSettings);
+    window.addEventListener('hashchange', schedule);
+    window.addEventListener('scroll', schedule, { passive: true });
+    document.addEventListener('click', (ev) => {
+      if (ev.target && ev.target.closest && ev.target.closest(OURS)) return;
+      schedule();
+      setTimeout(schedule, 800);
+      setTimeout(schedule, 2500);
+    }, true);
+    document.addEventListener('visibilitychange', () => {
+      if (isActivelyViewing()) { resumePageWork(); boot(false); } else pausePageWork();
+    });
+    // Status refresh only while you are looking at the page; every call is cached and capped.
+    setInterval(() => { if (isActivelyViewing() && state.member) refresh(false); }, Math.max(30, state.settings.statusRefreshSec) * 1000);
+    if (isActivelyViewing()) resumePageWork();
+    boot(false);
+  }
+
+  start();
+})();
