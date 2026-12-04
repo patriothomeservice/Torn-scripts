@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll War Targets
 // @namespace    grassy-knoll-14821
-// @version      1.2.4
+// @version      1.2.5
 // @description  Grassy Knoll [14821] only: reads the leaders' war plan from Grassy Knoll HQ (or a CSV you import) and colour-codes ranked-war targets for you by estimated fair fight and win chance. Display only. Talks only to api.torn.com and Grassy Knoll HQ.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -48,7 +48,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '1.2.4';
+    const VERSION = '1.2.5';
     const HQ_ORIGIN = 'https://grassy-knoll-hq.grassyknoll.workers.dev';
     const HQ_PLAN_PATH = '/api/script/war-plan';
     const API_LIMIT = 20;                        // self-imposed cap, well under Torn's 100/min/user
@@ -1337,7 +1337,7 @@
         if(key!==currentKey())throw Error('Key changed');
         let data;try{data=JSON.parse(res.text);}catch{throw Error('HQ returned an unexpected response');}
         if(res.status!==200||!data.ok)throw Error(data.error||'FFScouter operation failed');
-        chainInfo.textContent=mode==='test'?'FFScouter connected. Found '+data.discovered+' candidates.':'Discovered '+data.discovered+'; low-stat estimates '+data.estimatedLowStats+'; shared pool '+data.count+'. Live checks still required.';
+        chainInfo.textContent=mode==='test'?'FFScouter connected. Found '+data.discovered+' candidates.':'Level '+(data.levelBand||'?')+' | Discovered '+data.discovered+' | Low-stat '+data.estimatedLowStats+' | Missing estimates '+(data.missing??'?')+' | Too strong '+(data.excessive??'?')+' | New '+(data.added??'?')+' | Shared pool '+data.count+'. Live checks still required.';
       }catch(e){chainInfo.textContent=e.message;}finally{button.disabled=false;}
     };
     const ffTest=el('button',{type:'button',text:'Test FFScouter (admin)'});
