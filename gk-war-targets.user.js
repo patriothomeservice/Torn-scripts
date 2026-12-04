@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll War Targets
 // @namespace    grassy-knoll-14821
-// @version      1.1.0
+// @version      1.1.1
 // @description  Grassy Knoll [14821] only: reads the leaders' war plan from Grassy Knoll HQ (or a CSV you import) and colour-codes ranked-war targets for you by estimated fair fight and win chance. Display only. Talks only to api.torn.com and Grassy Knoll HQ.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -49,7 +49,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '1.1.0';
+    const VERSION = '1.1.1';
     const HQ_ORIGIN = 'https://grassy-knoll-hq.grassyknoll.workers.dev';
     const HQ_PLAN_PATH = '/api/script/war-plan';
     const API_LIMIT = 20;                        // self-imposed cap, well under Torn's 100/min/user
@@ -816,7 +816,7 @@
     for (const t of state.ranked) {
       if (t.row.playerId) state.byId[String(t.row.playerId)] = t;
       const k = Core.nameKey(t.row.name);
-      if (k) state.byName[k] = Object.hasOwn(state.byName,k) ? null : t;
+      if (k) state.byName[k] = Object.prototype.hasOwnProperty.call(state.byName,k) ? null : t;
     }
   }
 
@@ -831,7 +831,7 @@
   }
 
   // ---- Page decoration (only what is already on the page you are viewing) ----
-  const OURS = '.gkw-badge, .gkw-tint, .gkw-pop, .gkw-row, #gkw-settings, .gkw-banner, #gkw-btn, #gkw-chip';
+  const OURS = '.gkw-badge, .gkw-tint, .gkw-pop, #gkw-settings, .gkw-banner, #gkw-btn, #gkw-chip';
   const SKIP_PAGE = '#chatRoot, [class*="chat-box"], #sidebarroot, #sidebar, header, footer';
   function contentRoot() { return document.querySelector('#mainContainer .content-wrapper') || document.querySelector('.content-wrapper') || document.querySelector('#mainContainer') || document.body; }
   const REF_SEL = 'a[href*="XID="], a[href*="profiles.php"], a[class*="linkWrap"]';
@@ -952,8 +952,8 @@
       for (const t of textsOf(n)) {
         const k = Core.nameKey(t);
         if (k && k.length >= 2 && k.length <= 40) {
-          const id = (state.byName[k] && state.byName[k].row.playerId) ? String(state.byName[k].row.playerId) : '';
-          cands.push({ el: n, id: id, name: k });
+          if (!state.byName[k]) continue;
+          cands.push({ el: n, id: '', name: k });
           return;
         }
       }
@@ -976,7 +976,7 @@
         if (rec.ids.size) return;
         const text = Core.nameKey(rec.row.textContent || '');
         Object.keys(state.byName).forEach((name) => {
-          if (name.length >= 2 && text === name) rec.names.add(name);
+          if (name.length >= 2 && text === name && state.byName[name]) rec.names.add(name);
         });
       });
     }
@@ -1142,7 +1142,7 @@
     rows.forEach((r) => {
       let t = null;
       r.ids.forEach((id) => { if (!t && state.byId[id]) t = state.byId[id]; });
-      if (!t && !r.ids.size) r.names.forEach((name) => { if (!t && state.byName[name]) t = state.byName[name]; });
+      if (!t) { const candidates = Array.from(r.names).map(name=>state.byName[name]).filter(Boolean); const unique = Array.from(new Set(candidates)); if(unique.length===1 && (!unique[0].row.playerId || !r.ids.size || r.ids.has(String(unique[0].row.playerId)))) t=unique[0]; }
       if (!t) return;
       const pageStatus = statusFromRow(r.row);
       if (pageStatus && Core.isUnavailable(pageStatus.state) && !t.unavailable) {
