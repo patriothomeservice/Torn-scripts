@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll War Targets
 // @namespace    grassy-knoll-14821
-// @version      1.2.9
+// @version      2.0.0
 // @description  Grassy Knoll [14821] only: reads the leaders' war plan from Grassy Knoll HQ (or a CSV you import) and colour-codes ranked-war targets for you by estimated fair fight and win chance. Display only. Talks only to api.torn.com and Grassy Knoll HQ.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -48,7 +48,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '1.2.9';
+    const VERSION = '2.0.0';
     const HQ_ORIGIN = 'https://grassy-knoll-hq.grassyknoll.workers.dev';
     const HQ_PLAN_PATH = '/api/script/war-plan';
     const API_LIMIT = 20;                        // self-imposed cap, well under Torn's 100/min/user
@@ -345,6 +345,14 @@
       const used=new Set((recent||[]).filter(x=>Number.isFinite(x.at)&&at-x.at>=0&&at-x.at<180000).map(x=>Number(x.id)));
       return list.filter(t=>Number(t.row.playerId)!==Number(currentId)&&!used.has(Number(t.row.playerId)));
     }
+    function modeTargets(ranked,mode,settings){
+      const cfg=settings||DEFAULT_SETTINGS;
+      const limits={war:[Math.max(.8,cfg.greenWin),1],fair:[Math.max(.7,cfg.greenWin),cfg.greenFF],safe:[.95,1],balanced:[.85,2],respect:[.70,3],training:[cfg.greenWin,cfg.greenFF]};
+      const [win,ff]=limits[mode]||limits.war;
+      const out=ranked.filter(t=>confidentTarget(t,win)&&Number.isFinite(t.ffLow)&&t.ffLow>=ff);
+      if(mode==='fair'||mode==='respect')out.sort((a,b)=>b.ffLow-a.ffLow||b.pLow-a.pLow||b.value-a.value);
+      return out;
+    }
     function selectFairFight(ranked, settings) {
       const cfg=settings||DEFAULT_SETTINGS;
       return (ranked||[]).filter(t=>confidentTarget(t,Math.max(0.70,cfg.greenWin)) &&
@@ -601,7 +609,7 @@
       MEMBERSHIP_TTL_MS, BASIC_TTL_MS, STATS_TTL_MS, WARS_TTL_MS, PLAN_TTL_MS, PLAN_RETRY_MS, NO_ACCESS_RETRY_MS, DEFAULT_SETTINGS, COLORS,
       mergeSettings, parseStat, formatStat, scoreFromStats, scoreFromTotal, fairFight, winChance, winLabel, baseRespect,
       isUnavailable, assignedToMe, evaluateTarget, compareTargets, rankTargets, topTargets, myStatsFromApi, myStatsFromManual,
-      confidentTarget, selectFairFight, liveWarEligible, rotateWarTargets, chainEligible, normalizeSitePlan, parseCsv, parsePlanCsv, evaluateFaction, enemyFromWars, statusMapFromMembers, keyTag,
+      confidentTarget, modeTargets, selectFairFight, liveWarEligible, rotateWarTargets, chainEligible, normalizeSitePlan, parseCsv, parsePlanCsv, evaluateFaction, enemyFromWars, statusMapFromMembers, keyTag,
       membershipCacheValid, shouldDropKey, noAccess, allowApiCall, cacheFresh, allowedApiPath, xidFromHref, enemyIdFromSearch, nameKey, badgeText, diagLine, safeScanPath, formatPageScan, tooltip
     };
   })();
@@ -1222,6 +1230,7 @@
     why.className = 'gkw-why';
     why.textContent = Core.tooltip(t);
     div.appendChild(why);
+    if(where==='attack'){const next=el('button',{type:'button',text:'Find Next Target'});next.onclick=()=>{if(!document.getElementById('gkw-quick'))toggleQuickMenu();quickFind(store.get('gkw_last_mode','war'));};div.appendChild(next);}
     const host = where === 'attack' ? (document.querySelector('[class*="playersModelWrap"]') || contentRoot()) : contentRoot();
     host.insertBefore(div, host.firstChild);
   }
@@ -1455,8 +1464,11 @@
   function toggleQuickMenu(){
     const existing=document.getElementById('gkw-quick');if(existing){existing.remove();return;}
     const menu=el('div',{id:'gkw-quick',role:'dialog','aria-label':'GK War quick actions'});
-    menu.appendChild(el('strong',{text:'GK War • Quick actions'}));
-    for(const [label,action] of [['Find War Target',()=>quickFind('war')],['Find Fair Fight',()=>quickFind('fair')],['Chain Save',()=>quickFind('chain')],['Settings',()=>{menu.remove();openSettings();}]]){
+    menu.appendChild(el('strong',{text:'GK WAR COMMAND · '+Core.VERSION}));
+    const summary=el('p',{id:'gkw-command-summary',class:'gkw-note',text:'Target estimates · manual combat'});
+    menu.appendChild(summary);
+    const actions=[['Find War Target',()=>quickFind('war')],['Find Fair Fight',()=>quickFind('fair')],['Chain Save',()=>quickFind('chain')],['Next Target',()=>quickFind(store.get('gkw_last_mode','war'))],['Safe Hit · 95%',()=>quickFind('safe')],['Balanced · 85%',()=>quickFind('balanced')],['Maximum Respect · 3×',()=>quickFind('respect')],['Custom / Training',()=>quickFind('training')],['Target Intel',()=>showTargetIntel(summary)],['Settings',()=>{menu.remove();openSettings();}]];
+    for(const [label,action] of actions){
       const b=el('button',{type:'button',text:label});b.onclick=action;menu.appendChild(b);
     }
     menu.appendChild(el('p',{id:'gkw-quick-note',role:'status',text:'Targets are estimates. You start the fight manually.'}));
@@ -1476,6 +1488,28 @@
     if(x<r.right&&x+mw>r.left)y=r.bottom+mh+8<=top+h?r.bottom+8:r.top-mh-8;
     for(const [k,val] of Object.entries({left:Math.max(left+8,Math.min(x,left+w-mw-8))+'px',top:Math.max(top+8,Math.min(y,top+h-mh-8))+'px',right:'auto',bottom:'auto',transform:'none'}))menu.style.setProperty(k,val,'important');
   }
+  async function commandRequest(mode,id){
+    const key=currentKey();if(!key||!isActivelyViewing())throw Error('HQ unavailable');
+    const posting=id!==undefined;
+    const url=Core.HQ_ORIGIN+'/api/script/war-command'+(posting?'?target='+Number(id)+'&mode='+encodeURIComponent(mode):'');
+    const res=await httpGet(url,{Accept:'application/json',Authorization:'ApiKey '+key,...(posting?{'Content-Type':'application/json'}:{})},5000,posting?'{}':undefined);
+    if(key!==currentKey())throw Error('Key changed');
+    if(res.status===409)return {reserved:true};
+    if(res.status!==200)throw Error('HQ reservations unavailable');
+    const data=JSON.parse(res.text);return data;
+  }
+  async function tryClaim(mode,id){
+    try{const x=await commandRequest(mode,id);return x.reserved!==true;}catch{return true;} // advisory, never blocks combat during HQ outage
+  }
+  async function showTargetIntel(node){
+    if(!isActivelyViewing()||!currentKey())return;
+    node.textContent='Checking HQ…';
+    try{if(!await verifyMembership(true))throw Error(state.statusText);const data=await commandRequest();
+      const available=state.ranked.filter(t=>Core.confidentTarget(t,.8)&&!data.reserved.includes(Number(t.row.playerId))).length;
+      const now=Math.floor(Date.now()/1000),hosp=state.ranked.filter(t=>t.status?.state==='Hospital'&&Number(t.status.until)>now).sort((a,b)=>a.status.until-b.status.until)[0];
+      node.textContent='Shared chain pool: '+data.poolCount+' · Active claims: '+data.reserved.length+' · Cached suitable war targets: '+available+(hosp?' · Next hospital exit: '+Math.ceil((hosp.status.until-now)/60)+'m':'');
+    }catch(e){node.textContent=e.message;}
+  }
   let quickPool=null,quickPoolFlight=null;
   function getQuickPool(key){
     if(quickPool&&quickPool.key===key&&Date.now()-quickPool.at<60000)return Promise.resolve(quickPool.data);
@@ -1486,7 +1520,7 @@
   // Resolve as soon as an eligible response arrives, not when the slowest request finishes.
   function firstEligible(batch,enemyId){
     return new Promise(resolve=>{let remaining=batch.length,errors=0,done=false;
-      for(const row of batch)apiGet('user/'+row.playerId+'/profile').then(profile=>{
+      for(const row of batch)apiGet('user/'+row.playerId+'/profile',true).then(profile=>{
         if(!done&&Core.chainEligible(profile,row.playerId,enemyId,Math.floor(Date.now()/1000))){done=true;resolve({id:row.playerId});}
       }).catch(()=>{errors++;}).finally(()=>{if(--remaining===0&&!done){done=true;resolve({id:null,allFailed:errors===batch.length});}});
     });
@@ -1510,7 +1544,9 @@
         if(!enemy||!Number.isSafeInteger(enemy.id)||enemy.id<=0)throw Error('No current ranked-war opponent verified.');
         return mode==='chain'?{enemy}:{enemy,roster: null,request:cachedGet('enemy:'+enemy.id,'faction/'+enemy.id+'/members',5000,false)};
       }).then(async result=>{if(result.request)result.roster=await result.request;return result;});
-      const [result,,,shared]=await Promise.all([rosterRequest,personal,planRequest,poolRequest]);
+      const claimsRequest=commandRequest().catch(()=>({reserved:[]}));
+      const [result,,,shared,claims]=await Promise.all([rosterRequest,personal,planRequest,poolRequest,claimsRequest]);
+      const reserved=new Set(Array.isArray(claims.reserved)?claims.reserved.map(Number):[]);
       if(!(state.me&&state.me.total>0))throw Error('Set your battle stats in Settings.');
       const enemy=result.enemy;
       if(!enemy||!Number.isSafeInteger(enemy.id)||enemy.id<=0)throw Error('No current ranked-war opponent verified.');
@@ -1519,20 +1555,26 @@
         const pool=shared&&Array.isArray(shared.rows)&&shared.rows.length?shared.rows:store.get('gkw_chain_pool',[]);
         if(!Array.isArray(pool)||!pool.length)throw Error('HQ has no shared candidates yet. Ask leadership to publish a pool or import a local CSV.');
         const cap=Math.min(1000000,state.me.total*0.1);
-        const candidates=pool.map(row=>({row,stat:Core.parseStat(row.bsp)})).filter(x=>x.row.playerId&&x.stat&&x.stat.high<=cap).sort((a,b)=>a.stat.high-b.stat.high).map(x=>x.row);
+        const chainHistoryKey='gkw_recent_chain_'+(state.me.id||Core.keyTag(key));
+        const chainHistory=store.get(chainHistoryKey,[]);
+        const used=new Set((Array.isArray(chainHistory)?chainHistory:[]).filter(x=>Date.now()-x.at<180000&&Date.now()>=x.at).map(x=>Number(x.id)));
+        const candidates=pool.map(row=>({row,stat:Core.parseStat(row.bsp)})).filter(x=>x.row.playerId&&x.stat&&x.stat.high<=cap&&!used.has(Number(x.row.playerId))&&!reserved.has(Number(x.row.playerId))).sort((a,b)=>a.stat.high-b.stat.high).map(x=>x.row);
+        // Rotate the weakest eligible candidates so members do not always start at the same ID.
+        if(candidates.length>1){const offset=Math.floor(Math.random()*Math.min(candidates.length,20));candidates.push(...candidates.splice(0,offset));}
         for(let i=0;i<Math.min(8,candidates.length);i+=3){
           const batch=candidates.slice(i,Math.min(i+3,8));
           const outcome=await firstEligible(batch,enemy.id);
-          if(outcome.id){id=outcome.id;break;}
+          if(outcome.id&&await tryClaim('chain',outcome.id)){id=outcome.id;break;}
           if(outcome.allFailed)throw Error('Could not verify chain candidates. Check API access or rate limit.');
         }
-        if(!id)throw Error('No verified inactive, low-stat candidate in this search. Add more candidates.');
+        if(!id)throw Error('No verified inactive, low-stat candidate in this search. Try again or ask leadership to expand the pool.');
+        store.set(chainHistoryKey,[...(Array.isArray(chainHistory)?chainHistory:[]).filter(x=>Date.now()-x.at<180000).slice(-49),{id:Number(id),at:Date.now()}]);
       }else{
         if(!state.plan)throw Error(state.planNote||'War plan unavailable.');
         const roster=result.roster;
         const statuses=Core.statusMapFromMembers(roster);
         const ranked=Core.rankTargets(state.plan.rows,state.me,statuses,state.settings);
-        const eligible=mode==='fair'?ranked.filter(t=>Core.selectFairFight([t],state.settings)).sort((a,b)=>b.ffLow-a.ffLow||b.pLow-a.pLow||b.value-a.value):ranked.filter(t=>Core.confidentTarget(t,Math.max(0.8,state.settings.greenWin)));
+        const eligible=Core.modeTargets(ranked,mode,state.settings).filter(t=>!reserved.has(Number(t.row.playerId)));
         const recentKey='gkw_recent_war_'+enemy.id+'_'+(state.me.id||Core.keyTag(key));
         const recent=store.get(recentKey,[]);
         const currentId=new URLSearchParams(location.search).get('user2ID');
@@ -1542,7 +1584,7 @@
           const batch=candidates.slice(i,Math.min(i+2,6));
           const checked=await Promise.allSettled(batch.map(t=>apiGet('user/'+t.row.playerId+'/profile',true)));
           const match=checked.findIndex((x,j)=>x.status==='fulfilled'&&Core.liveWarEligible(x.value,batch[j].row.playerId,enemy.id,Math.floor(Date.now()/1000)));
-          if(match>=0){id=batch[match].row.playerId;break;}
+          if(match>=0){for(let j=match;j<batch.length;j++){const x=checked[j],candidate=batch[j].row.playerId;if(x.status==='fulfilled'&&Core.liveWarEligible(x.value,candidate,enemy.id,Math.floor(Date.now()/1000))&&await tryClaim(mode,candidate)){id=candidate;break;}}if(id)break;}
           if(checked.every(x=>x.status==='rejected'))throw Error('Live opponent verification failed; check API access or rate limit.');
         }
         if(!id)throw Error('No fresh eligible opponent found. Recently selected targets are skipped for 3 minutes.');
@@ -1552,6 +1594,7 @@
       }
       if(!isActivelyViewing()||key!==currentKey()||!state.member||!state.settings.enabled)throw Error('Search cancelled.');
       if(!Number.isSafeInteger(Number(id))||Number(id)<=0)throw Error('Invalid target ID.');
+      store.set('gkw_last_mode',mode);store.set('gkw_last_latency',Math.round(performance.now()-started));
       quickMessage('Target found in '+Math.round(performance.now()-started)+' ms. Opening attack page…');
       location.assign('https://www.torn.com/page.php?sid=attack&user2ID='+Number(id));
     }catch(e){quickMessage(e.message||'Target search failed.');}finally{quickBusy=false;}
