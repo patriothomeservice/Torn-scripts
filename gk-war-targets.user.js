@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll War Targets
 // @namespace    grassy-knoll-14821
-// @version      1.2.2
+// @version      1.2.3
 // @description  Grassy Knoll [14821] only: reads the leaders' war plan from Grassy Knoll HQ (or a CSV you import) and colour-codes ranked-war targets for you by estimated fair fight and win chance. Display only. Talks only to api.torn.com and Grassy Knoll HQ.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -48,7 +48,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '1.2.2';
+    const VERSION = '1.2.3';
     const HQ_ORIGIN = 'https://grassy-knoll-hq.grassyknoll.workers.dev';
     const HQ_PLAN_PATH = '/api/script/war-plan';
     const API_LIMIT = 20;                        // self-imposed cap, well under Torn's 100/min/user
@@ -633,16 +633,17 @@
     return (state.settings.usePdaKey && pdaKeyAvailable) ? PDA_KEY : '';
   }
   // One GET helper for both managers. Never sends cookies (anonymous) where the manager supports it.
-  function httpGet(url, headers, timeout) {
+  function httpGet(url, headers, timeout, body) {
     if (!networkAvailable) return Promise.reject(new Error('Userscript network permission unavailable'));
     if (gmXhr) {
       return new Promise((resolve, reject) => {
-        gmXhr({ method: 'GET', url, timeout, anonymous: true, headers,
+        gmXhr({ method: body===undefined?'GET':'POST', url, timeout, anonymous: true, headers, ...(body===undefined?{}:{data:body}),
           onload: (res) => resolve({ status: res.status, text: res.responseText || '' }),
           onerror: () => reject(new Error('Network error')),
           ontimeout: () => reject(new Error('Timed out')) });
       });
     }
+    if(body!==undefined)return Promise.reject(new Error('Publishing requires a manager with GM_xmlhttpRequest'));
     return Promise.resolve(pdaGet(url, headers)).then((res) => ({ status: Number(res && res.status) || 0, text: String((res && (res.responseText != null ? res.responseText : res.body)) || '') }));
   }
 
@@ -755,6 +756,15 @@
     }, () => { throw new Error('Could not reach Grassy Knoll HQ'); });
   }
 
+  async function sharedChainPool(rows){
+    const key=currentKey();if(!key||!isActivelyViewing())throw Error('Enter your key and keep Torn visible.');
+    const posting=rows!==undefined;
+    const res=await httpGet(Core.HQ_ORIGIN+'/api/script/chain-pool',{Accept:'application/json',Authorization:'ApiKey '+key,...(posting?{'Content-Type':'application/json'}:{})},12000,posting?JSON.stringify({rows}):undefined);
+    if(key!==currentKey())throw Error('Key changed');
+    let data;try{data=JSON.parse(res.text);}catch{throw Error('HQ chain pool unavailable');}
+    if(res.status!==200)throw Error(data.error||'HQ chain pool unavailable');
+    return data;
+  }
   async function loadPlan(force) {
     const s = state.settings;
     const local = store.get('gkw_local_plan', null);
@@ -1250,7 +1260,7 @@
       ['Data Sharing', 'Your key is also sent to Grassy Knoll HQ (grassy-knoll-hq.grassyknoll.workers.dev, the faction\'s own site) so HQ can confirm with Torn that you are in faction 14821 before giving you the war plan. HQ does not store the key. Nothing else is shared.'],
       ['Purpose of Use', 'Other: quality-of-life for the key owner in Grassy Knoll ranked wars (colour-coding war-plan targets by estimated fair fight and win chance).'],
       ['Key Storage & Sharing', 'Stored in userscript storage when available; otherwise memory only until the page closes. Sent only to api.torn.com and to Grassy Knoll HQ (for the membership check, not stored there), in the Authorization header. Never logged or put in a URL.'],
-      ['Key Access Level', 'Limited Access lets the script read your battle stats (user/battlestats). Minimal Access also works if you type your total stats in Settings. Endpoints used: user/faction, user/basic, user/battlestats, faction/wars, faction/{id}/members. Do not use a Full Access key.']
+      ['Key Access Level', 'Limited Access lets the script read your battle stats (user/battlestats). Minimal Access also works if you type your total stats in Settings. Endpoints used: user/faction, user/basic, user/battlestats, faction/wars, faction/{id}/members, user/{id}/profile for Chain Save. HQ /api/script/chain-pool shares administrator-imported candidate IDs and estimates with faction members. Do not use a Full Access key.']
     ];
     const table = el('table', { class: 'gkw-tos' });
     table.appendChild(el('caption', { text: 'API Terms of Service (required when a key is stored)' }));
@@ -1260,7 +1270,7 @@
     links.appendChild(el('a', { href: 'https://www.torn.com/rules.php', target: '_blank', rel: 'noopener', text: 'Game Rules (Scripting Abuse)' }));
     links.appendChild(document.createTextNode(' and '));
     links.appendChild(el('a', { href: 'https://www.torn.com/api.html', target: '_blank', rel: 'noopener', text: 'API Terms of Service' }));
-    links.appendChild(document.createTextNode('. Follows Torn\'s scripting rules as far as the author can tell; not reviewed or approved by Torn staff. Version ' + Core.VERSION + '. Updates are distributed through Greasy Fork. Quick actions open an attack page only after a user click; they never start combat. Chain candidates are imported locally.'));
+    links.appendChild(document.createTextNode('. Follows Torn\'s scripting rules as far as the author can tell; not reviewed or approved by Torn staff. Version ' + Core.VERSION + '. Updates are distributed through Greasy Fork. Quick actions open an attack page only after a user click; they never start combat. Chain candidates are imported locally or shared by the HQ administrator. Publishing sends candidate IDs and estimated stats to HQ for faction use; HQ receives your key for verification, not storage.'));
     return el('div', {}, [table, links]);
   }
 
@@ -1317,8 +1327,10 @@
     const chainInfo=el('p',{class:'gkw-note',text:'Saved candidates: '+store.get('gkw_chain_pool',[]).length});
     const chainImport=el('button',{type:'button',text:'Import Chain Save CSV'});
     chainImport.onclick=()=>{const p=Core.parsePlanCsv(chainText.value);if(!p.ok){chainInfo.textContent=p.reason;return;}const rows=p.rows.filter(x=>x.playerId&&Core.parseStat(x.bsp));store.set('gkw_chain_pool',rows);chainInfo.textContent='Saved candidates: '+rows.length;};
+    const publish=el('button',{type:'button',text:'Publish imported pool to HQ (admin only)'});
+    publish.onclick=async()=>{const rows=store.get('gkw_chain_pool',[]);if(!rows.length||!confirm('Replace the shared faction Chain Save pool with '+rows.length+' candidates?'))return;publish.disabled=true;try{const data=await sharedChainPool(rows.map(x=>({playerId:x.playerId,bsp:x.bsp})));chainInfo.textContent='Published '+data.count+' shared candidates.';}catch(e){chainInfo.textContent=e.message;}finally{publish.disabled=false;}};
     const chainClear=el('button',{type:'button',text:'Clear candidates'});chainClear.onclick=()=>{store.del('gkw_chain_pool');chainInfo.textContent='Saved candidates: 0';};
-    chainBox.append(chainText,chainImport,chainClear,chainInfo);panel.appendChild(chainBox);
+    chainBox.append(chainText,chainImport,publish,chainClear,chainInfo);panel.appendChild(chainBox);
     const scanBox = el('div', { class: 'gkw-box' });
     scanBox.appendChild(el('strong', { text: 'Page scan (for troubleshooting)' }));
     scanBox.appendChild(el('p', { class: 'gkw-note', text: 'If highlights are missing, copy this and send it. It lists link counts and a few anonymised tag chains, not your API key.' }));
@@ -1432,19 +1444,20 @@
       const warRequest=cachedGet('quick-wars','faction/wars',15000,false);
       const personal=loadMe(false);
       const planRequest=mode==='chain'?Promise.resolve():loadPlan(false);
+      const poolRequest=mode==='chain'?sharedChainPool().catch(()=>null):Promise.resolve(null);
       const rosterRequest=warRequest.then(wars=>{
         const enemy=Core.enemyFromWars(wars,Date.now());
         if(!enemy||!Number.isSafeInteger(enemy.id)||enemy.id<=0)throw Error('No current ranked-war opponent verified.');
         return mode==='chain'?{enemy}:{enemy,roster: null,request:cachedGet('quick-enemy:'+enemy.id,'faction/'+enemy.id+'/members',5000,false)};
       }).then(async result=>{if(result.request)result.roster=await result.request;return result;});
-      const [result]=await Promise.all([rosterRequest,personal,planRequest]);
+      const [result,,,shared]=await Promise.all([rosterRequest,personal,planRequest,poolRequest]);
       if(!(state.me&&state.me.total>0))throw Error('Set your battle stats in Settings.');
       const enemy=result.enemy;
       if(!enemy||!Number.isSafeInteger(enemy.id)||enemy.id<=0)throw Error('No current ranked-war opponent verified.');
       let id=null;
       if(mode==='chain'){
-        const pool=store.get('gkw_chain_pool',[]);
-        if(!Array.isArray(pool)||!pool.length)throw Error('Import Chain Save candidates in Settings first.');
+        const pool=shared&&Array.isArray(shared.rows)&&shared.rows.length?shared.rows:store.get('gkw_chain_pool',[]);
+        if(!Array.isArray(pool)||!pool.length)throw Error('HQ has no shared candidates yet. Ask leadership to publish a pool or import a local CSV.');
         const cap=Math.min(1000000,state.me.total*0.1);
         const candidates=pool.filter(row=>{const p=Core.parseStat(row.bsp);return row.playerId&&p&&p.high<=cap;}).sort((a,b)=>Core.parseStat(a.bsp).high-Core.parseStat(b.bsp).high);
         for(let i=0;i<Math.min(8,candidates.length);i+=3){
