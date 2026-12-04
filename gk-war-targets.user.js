@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll War Targets
 // @namespace    grassy-knoll-14821
-// @version      1.0.5
+// @version      1.1.0
 // @description  Grassy Knoll [14821] only: reads the leaders' war plan from Grassy Knoll HQ (or a CSV you import) and colour-codes ranked-war targets for you by estimated fair fight and win chance. Display only. Talks only to api.torn.com and Grassy Knoll HQ.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -49,7 +49,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '1.0.5';
+    const VERSION = '1.1.0';
     const HQ_ORIGIN = 'https://grassy-knoll-hq.grassyknoll.workers.dev';
     const HQ_PLAN_PATH = '/api/script/war-plan';
     const API_LIMIT = 20;                        // self-imposed cap, well under Torn's 100/min/user
@@ -61,6 +61,7 @@
     const STATS_TTL_MS = 30 * 60 * 1000;
     const WARS_TTL_MS = 5 * 60 * 1000;
     const PLAN_TTL_MS = 10 * 60 * 1000;
+    const PLAN_RETRY_MS = 60 * 1000;
     const NO_ACCESS_RETRY_MS = 30 * 60 * 1000;
     const UNAVAILABLE_STATES = ['Hospital', 'Jail', 'Federal', 'Traveling', 'Fallen'];
 
@@ -571,7 +572,7 @@
 
     return {
       FACTION_ID, VERSION, HQ_ORIGIN, HQ_PLAN_PATH, API_LIMIT, API_WINDOW_MS, DROP_KEY_CODES, NO_ACCESS_CODES,
-      MEMBERSHIP_TTL_MS, BASIC_TTL_MS, STATS_TTL_MS, WARS_TTL_MS, PLAN_TTL_MS, NO_ACCESS_RETRY_MS, DEFAULT_SETTINGS, COLORS,
+      MEMBERSHIP_TTL_MS, BASIC_TTL_MS, STATS_TTL_MS, WARS_TTL_MS, PLAN_TTL_MS, PLAN_RETRY_MS, NO_ACCESS_RETRY_MS, DEFAULT_SETTINGS, COLORS,
       mergeSettings, parseStat, formatStat, scoreFromStats, scoreFromTotal, fairFight, winChance, winLabel, baseRespect,
       isUnavailable, assignedToMe, evaluateTarget, compareTargets, rankTargets, topTargets, myStatsFromApi, myStatsFromManual,
       normalizeSitePlan, parseCsv, parsePlanCsv, evaluateFaction, enemyFromWars, statusMapFromMembers, keyTag,
@@ -600,15 +601,18 @@
     return;
   }
   const LS = 'gkw:';
+  let sessionKey = ''; // PDA fallback: never persist API credentials in ordinary page storage
+  if (!hasGM) { try { window.localStorage.removeItem(LS+'gkw_api_key'); } catch {} }
   const store = {
     get: (k, d) => {
       try {
+        if (!hasGM && k === 'gkw_api_key') return sessionKey || d;
         if (hasGM) { const v = GM_getValue(k); return v === undefined ? d : v; }
         const raw = window.localStorage.getItem(LS + k); return raw == null ? d : JSON.parse(raw);
       } catch (e) { return d; }
     },
-    set: (k, v) => { try { if (hasGM) GM_setValue(k, v); else window.localStorage.setItem(LS + k, JSON.stringify(v)); } catch (e) { /* ignore */ } },
-    del: (k) => { try { if (hasGM) { if (typeof GM_deleteValue === 'function') GM_deleteValue(k); else GM_setValue(k, undefined); } else window.localStorage.removeItem(LS + k); } catch (e) { /* ignore */ } }
+    set: (k, v) => { try { if (!hasGM && k === 'gkw_api_key') { sessionKey = v; return; } if (hasGM) GM_setValue(k, v); else window.localStorage.setItem(LS + k, JSON.stringify(v)); } catch (e) { /* ignore */ } },
+    del: (k) => { try { if (!hasGM && k === 'gkw_api_key') sessionKey = ''; if (hasGM) { if (typeof GM_deleteValue === 'function') GM_deleteValue(k); else GM_setValue(k, undefined); } else window.localStorage.removeItem(LS + k); } catch (e) { /* ignore */ } }
   };
   function currentKey() {
     const saved = store.get('gkw_api_key', '');
@@ -753,7 +757,7 @@
       return;
     }
     const hit = state.cache.plan;
-    if (!force && hit && Core.cacheFresh(hit, Date.now(), Core.PLAN_TTL_MS)) return;
+    if (!force && hit && Core.cacheFresh(hit, Date.now(), hit.failed ? Core.PLAN_RETRY_MS : Core.PLAN_TTL_MS)) return;
     if (state.inflight.plan) return state.inflight.plan;
     state.inflight.plan = hqGetPlan().then((json) => {
       const plan = Core.normalizeSitePlan(json);
@@ -761,7 +765,7 @@
       state.plan = plan; state.planNote = 'War plan from Grassy Knoll HQ.';
       state.cache.plan = { at: Date.now() };
     }).catch((e) => {
-      state.cache.plan = { at: Date.now() };    // do not hammer HQ after an error
+      state.cache.plan = { at: Date.now(), failed: true }; // retry after one minute
       state.planNote = 'HQ plan unavailable: ' + e.message + (useLocal() ? ' Showing your imported CSV instead.' : '');
       if (!state.plan || state.plan.source !== 'local') { if (!useLocal()) state.plan = null; }
     }).finally(() => { delete state.inflight.plan; });
@@ -808,11 +812,11 @@
     const rows = state.plan ? state.plan.rows : [];
     state.ranked = Core.rankTargets(rows, state.me, state.statusById, state.settings);
     state.byId = {};
-    state.byName = {};
+    state.byName = Object.create(null);
     for (const t of state.ranked) {
       if (t.row.playerId) state.byId[String(t.row.playerId)] = t;
       const k = Core.nameKey(t.row.name);
-      if (k && !state.byName[k]) state.byName[k] = t;
+      if (k) state.byName[k] = Object.hasOwn(state.byName,k) ? null : t;
     }
   }
 
@@ -972,7 +976,7 @@
         if (rec.ids.size) return;
         const text = Core.nameKey(rec.row.textContent || '');
         Object.keys(state.byName).forEach((name) => {
-          if (name.length >= 2 && text.indexOf(name) !== -1) rec.names.add(name);
+          if (name.length >= 2 && text === name) rec.names.add(name);
         });
       });
     }
@@ -1138,7 +1142,7 @@
     rows.forEach((r) => {
       let t = null;
       r.ids.forEach((id) => { if (!t && state.byId[id]) t = state.byId[id]; });
-      if (!t) r.names.forEach((name) => { if (!t && state.byName[name]) t = state.byName[name]; });
+      if (!t && !r.ids.size) r.names.forEach((name) => { if (!t && state.byName[name]) t = state.byName[name]; });
       if (!t) return;
       const pageStatus = statusFromRow(r.row);
       if (pageStatus && Core.isUnavailable(pageStatus.state) && !t.unavailable) {
@@ -1153,7 +1157,7 @@
       if (idKey) doneIds.add(idKey);
       matched++;
       if (!state.settings.highlight) return;
-      const mark = t.color + (t.unavailable ? 'u' : '');
+      const mark = [t.row.playerId,t.color,t.unavailable,t.ff,t.p,Core.tooltip(t),state.settings.compactBadges].join('|');
       const hasTint = Array.prototype.some.call(r.row.querySelectorAll('.gkw-tint'), (n) => n.parentElement === r.row);
       if (r.row.getAttribute('data-gkw') === mark && hasTint && r.row.querySelector('.gkw-badge')) return;
       r.row.querySelectorAll('.gkw-badge, .gkw-tint').forEach((n) => n.remove());
@@ -1231,7 +1235,7 @@
       ['Data Storage', 'Only locally, in userscript storage: your key, settings, the membership check (6 hours), and any CSV you import. Kept in page memory only until the tab closes: the HQ war plan (10 min), your name (6 h), your battle stats (30 min), the current ranked war (5 min) and the enemy members\' status (1 min by default).'],
       ['Data Sharing', 'Your key is also sent to Grassy Knoll HQ (grassy-knoll-hq.grassyknoll.workers.dev, the faction\'s own site) so HQ can confirm with Torn that you are in faction 14821 before giving you the war plan. HQ does not store the key. Nothing else is shared.'],
       ['Purpose of Use', 'Other: quality-of-life for the key owner in Grassy Knoll ranked wars (colour-coding war-plan targets by estimated fair fight and win chance).'],
-      ['Key Storage & Sharing', 'Stored locally. Sent only to api.torn.com and to Grassy Knoll HQ (for the membership check, not stored there), in the Authorization header. Never logged or put in a URL.'],
+      ['Key Storage & Sharing', 'Stored in userscript storage when available; otherwise memory only until the page closes. Sent only to api.torn.com and to Grassy Knoll HQ (for the membership check, not stored there), in the Authorization header. Never logged or put in a URL.'],
       ['Key Access Level', 'Limited Access lets the script read your battle stats (user/battlestats). Minimal Access also works if you type your total stats in Settings. Endpoints used: user/faction, user/basic, user/battlestats, faction/wars, faction/{id}/members. Do not use a Full Access key.']
     ];
     const table = el('table', { class: 'gkw-tos' });
@@ -1396,10 +1400,10 @@
       .gkw-row,.gkw-row[data-gkw]{position:relative;box-shadow:inset 4px 0 0 var(--gkw-border,#999);outline:1px var(--gkw-line,dotted) var(--gkw-border,#999);outline-offset:-1px}
       .gkw-tint{position:absolute;inset:0;background:var(--gkw-bg,rgba(153,153,153,.2));pointer-events:none;z-index:0}
       .gkw-row>:not(.gkw-tint){position:relative;z-index:1}
-      .gkw-badge{display:inline-flex;align-items:center;justify-content:center;position:relative;flex:0 0 auto;margin-left:4px;padding:0 4px;border-radius:8px;font-size:10px;line-height:14px;font-weight:bold;color:#111;white-space:nowrap;max-width:64px;overflow:hidden;text-overflow:ellipsis;vertical-align:middle;pointer-events:auto;cursor:pointer;z-index:2}
+      .gkw-badge{display:inline-flex;align-items:center;justify-content:center;position:relative;flex:0 0 auto;margin-left:4px;padding:0 4px;border-radius:8px;font-size:12px;line-height:18px;font-weight:bold;color:#111;white-space:nowrap;max-width:64px;overflow:hidden;text-overflow:ellipsis;vertical-align:middle;pointer-events:auto;cursor:pointer;z-index:2}
       .gkw-badge.gkw-full{max-width:100%}
-      .gkw-badge.gkw-green{background:#009E73;color:#fff}.gkw-badge.gkw-yellow{background:#F0E442;color:#111}.gkw-badge.gkw-orange{background:#E69F00;color:#111}
-      .gkw-badge.gkw-red{background:#D55E00;color:#fff}.gkw-badge.gkw-gray{background:#999;color:#111}
+      .gkw-badge.gkw-green{background:#006b50;color:#fff}.gkw-badge.gkw-yellow{background:#F0E442;color:#111}.gkw-badge.gkw-orange{background:#E69F00;color:#111}
+      .gkw-badge.gkw-red{background:#a74400;color:#fff}.gkw-badge.gkw-gray{background:#999;color:#111}
       .gkw-pop{position:fixed;z-index:100001;max-width:min(240px,70vw);background:#1d1f21;color:#eee;border:1px solid #4c8a5a;border-radius:6px;padding:8px 24px 8px 10px;font:11px/1.35 Arial,sans-serif;white-space:pre-line;box-shadow:0 2px 10px rgba(0,0,0,.4);pointer-events:auto}
       .gkw-pop-x{position:absolute;top:2px;right:4px;background:transparent;color:#eee;border:0;font-size:16px;line-height:1;cursor:pointer;padding:2px 4px}
       .gkw-mini{font-size:11px;padding:1px 6px;cursor:pointer}
@@ -1422,7 +1426,19 @@
       .gkw-tos th{width:28%;color:#9fd3a8}.gkw-tos caption{text-align:left;margin-bottom:4px;color:#9fd3a8}
       .gkw-hint a{color:#9fd3a8}.gkw-actions{margin-top:8px;display:flex;gap:8px}.gkw-err{color:#ffb4a2}`;
     const st = document.createElement('style');
-    st.textContent = css;
+    st.textContent = css + `
+      #gkw-settings,#gkw-settings label,#gkw-settings h3,#gkw-settings strong,#gkw-settings p,#gkw-settings th,#gkw-settings td{color:#e7edf0!important}
+      #gkw-settings{background:#131d24!important;border-color:#527b69!important;font-size:14px}
+      #gkw-settings button,#gkw-settings input,#gkw-settings select,#gkw-settings textarea{color:#eef5f1!important;background:#24343c!important;border:1px solid #617b79!important;font-size:14px}
+      #gkw-settings a{color:#a9e4c0!important;text-decoration:underline}
+      #gkw-settings button{min-height:36px;padding:6px 10px}#gkw-settings .gkw-x{min-height:44px}
+      .gkw-note,.gkw-hint,.gkw-why,.gkw-tos,.gkw-sub,.gkw-pop{font-size:13px!important;opacity:1!important}
+      .gkw-pop{color:#f1f5f4!important}.gkw-badge{max-width:84px}.gkw-badge.gkw-full{max-width:100%}
+      .gkw-row[data-gkw^="yellow"],.gkw-row[data-gkw*="|yellow|"]{outline-color:#b7a300!important}
+      .gkw-row[data-gkw*="|yellow|"] .gkw-tint{background:rgba(240,228,66,.10)!important}
+      #gkw-chip{font-size:12px;max-width:min(50vw,300px)}
+      @media(max-width:420px){#gkw-chip{right:10px;bottom:48px;max-width:calc(100vw - 20px)}#gkw-settings{width:94vw;box-sizing:border-box}.gkw-pop{max-width:80vw}}
+    `;
     document.head.appendChild(st);
   }
 
@@ -1468,7 +1484,7 @@
       if (isActivelyViewing()) { resumePageWork(); boot(false); } else pausePageWork();
     });
     // Status refresh only while you are looking at the page; every call is cached and capped.
-    setInterval(() => { if (isActivelyViewing() && state.member) refresh(false); }, Math.max(30, state.settings.statusRefreshSec) * 1000);
+    setInterval(() => { if (isActivelyViewing() && state.member) boot(false); }, Math.max(30, state.settings.statusRefreshSec) * 1000);
     if (isActivelyViewing()) resumePageWork();
     boot(false);
   }
