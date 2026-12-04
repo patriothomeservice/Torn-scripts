@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll OC Assistant
 // @namespace    grassy-knoll-14821
-// @version      1.3.0
+// @version      1.3.1
 // @description  Grassy Knoll [14821] only: CPR vs faction minimums on OC slots, item reminders, best-seat suggestions that keep crimes filling, a faction OC pulse, a leader view, ready-time reminders, and a Join Guard. Talks only to api.torn.com.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -31,7 +31,7 @@
 //   * Page highlighting is paused when the tab is hidden (not "actively viewing").
 //   * No remote code, no @updateURL, no third-party hosts, no alerts for background tabs.
 //   * Fails closed if the key is missing, the API errors, or the player is not in 14821.
-//   * v1.3.0 endpoints (all GET, all api.torn.com/v2, all cached, all inside the same
+//   * v1.3.1 endpoints (all GET, all api.torn.com/v2, all cached, all inside the same
 //     20 calls/minute cap): user/faction, user/organizedcrimes, user/organizedcrime,
 //     user/basic, torn/organizedcrimes, faction/crimes?cat=available, faction/members,
 //     faction/crimeexp. Faction endpoints are optional: if the key or the player lacks
@@ -50,7 +50,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '1.3.0';
+    const VERSION = '1.3.1';
     const MEMBERSHIP_TTL_MS = 6 * 60 * 60 * 1000;
     const OC_DATA_TTL_MS = 90 * 1000;              // refresh your slot CPRs while the tab is visible
     const OC_CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
@@ -1196,6 +1196,12 @@
       .gk-why{font-size:11px;color:#c5d6c8}`;
     document.head.appendChild(el('style', { id: 'gk-css' }));
     document.getElementById('gk-css').textContent = css + `
+      @media (max-width: 820px), (pointer: coarse) {
+        #gk-fab{top:calc(50% + 28px)!important;bottom:auto!important;right:max(8px,env(safe-area-inset-right))!important;transform:translateY(-50%)!important;min-height:44px!important;min-width:64px!important;z-index:100010!important;box-sizing:border-box!important;display:block!important;visibility:visible!important}
+        #gk-panel{top:50%!important;bottom:auto!important;right:max(80px,calc(env(safe-area-inset-right) + 76px))!important;transform:translateY(-50%);width:min(300px,calc(100vw - 92px));max-height:60vh;z-index:100009!important}
+        .gk-overlay{z-index:100020!important}
+      }
+
       .gk-modal,.gk-panel,.gk-modal label,.gk-modal p,.gk-modal h3,.gk-modal th,.gk-modal td,.gk-panel h4{color:#e7edf0!important}
       .gk-modal,.gk-panel{background:#131d24!important;border-color:#527b69!important;font-size:14px}
       .gk-modal input:not([type=checkbox]),.gk-modal textarea,.gk-modal select,.gk-modal button{color:#eef5f1!important;background:#24343c!important;border:1px solid #617b79!important;font-size:14px}
