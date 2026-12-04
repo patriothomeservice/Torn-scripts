@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll War Targets
 // @namespace    grassy-knoll-14821
-// @version      1.2.8
+// @version      1.2.9
 // @description  Grassy Knoll [14821] only: reads the leaders' war plan from Grassy Knoll HQ (or a CSV you import) and colour-codes ranked-war targets for you by estimated fair fight and win chance. Display only. Talks only to api.torn.com and Grassy Knoll HQ.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -48,7 +48,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '1.2.8';
+    const VERSION = '1.2.9';
     const HQ_ORIGIN = 'https://grassy-knoll-hq.grassyknoll.workers.dev';
     const HQ_PLAN_PATH = '/api/script/war-plan';
     const API_LIMIT = 20;                        // self-imposed cap, well under Torn's 100/min/user
@@ -1302,6 +1302,9 @@
     panel.appendChild(el('p', { text: 'Status: ' + state.statusText }));
     panel.appendChild(el('p', { id: 'gkw-diag', class: 'gkw-note', text: 'Now: ' + diagText() }));
     panel.appendChild(el('p', { class: 'gkw-note', text: [state.planNote, state.statsNote].filter(Boolean).join(' ') }));
+    const resetPosition=el('button',{type:'button',text:'Reset GK War button position'});
+    resetPosition.onclick=()=>{store.del('gkw_button_position');const b=document.getElementById('gkw-btn');if(b){for(const k of ['left','top','transform','right','bottom'])b.style.removeProperty(k);positionQuickMenu();}};
+    panel.appendChild(resetPosition);
     panel.appendChild(tosTable());
     const key = el('input', { type: 'password', autocomplete: 'off', placeholder: store.get('gkw_api_key', '') ? 'Key saved (enter a new one to replace)' : 'Limited or Minimal Access API key' });
     panel.appendChild(el('label', { class: 'gkw-field' }, ['Torn API key ', key]));
@@ -1458,6 +1461,20 @@
     }
     menu.appendChild(el('p',{id:'gkw-quick-note',role:'status',text:'Targets are estimates. You start the fight manually.'}));
     document.body.appendChild(menu);
+    positionQuickMenu();
+  }
+  function positionQuickMenu(){
+    const menu=document.getElementById('gkw-quick'),button=document.getElementById('gkw-btn');
+    if(!menu||!button)return;
+    const r=button.getBoundingClientRect(),v=window.visualViewport;
+    const left=v?v.offsetLeft:0,top=v?v.offsetTop:0,w=v?v.width:window.innerWidth,h=v?v.height:window.innerHeight;
+    const mw=Math.min(250,Math.max(100,w-16));
+    menu.style.setProperty('width',mw+'px','important');menu.style.setProperty('max-height',Math.max(80,h-16)+'px','important');
+    const mh=menu.getBoundingClientRect().height;
+    const x=r.left-left>=mw+12?r.left-mw-8:r.right+8<=left+w-mw-8?r.right+8:Math.max(left+8,Math.min(r.left,left+w-mw-8));
+    let y=r.top+(r.height-mh)/2;
+    if(x<r.right&&x+mw>r.left)y=r.bottom+mh+8<=top+h?r.bottom+8:r.top-mh-8;
+    for(const [k,val] of Object.entries({left:Math.max(left+8,Math.min(x,left+w-mw-8))+'px',top:Math.max(top+8,Math.min(y,top+h-mh-8))+'px',right:'auto',bottom:'auto',transform:'none'}))menu.style.setProperty(k,val,'important');
   }
   let quickPool=null,quickPoolFlight=null;
   function getQuickPool(key){
@@ -1539,13 +1556,51 @@
       location.assign('https://www.torn.com/page.php?sid=attack&user2ID='+Number(id));
     }catch(e){quickMessage(e.message||'Target search failed.');}finally{quickBusy=false;}
   }
+  function viewportBounds(){const v=window.visualViewport;return {x:v?v.offsetLeft:0,y:v?v.offsetTop:0,w:v?v.width:window.innerWidth,h:v?v.height:window.innerHeight};}
+  function moveWarButton(button,x,y){
+    const v=viewportBounds(),r=button.getBoundingClientRect();
+    x=Math.max(v.x+4,Math.min(x,v.x+v.w-r.width-4));y=Math.max(v.y+4,Math.min(y,v.y+v.h-r.height-4));
+    for(const [k,val] of Object.entries({left:x+'px',top:y+'px',right:'auto',bottom:'auto',transform:'none'}))button.style.setProperty(k,val,'important');
+    return {x,y};
+  }
+  function restoreWarButton(button){
+    const saved=store.get('gkw_button_position',null);
+    if(saved&&Number.isFinite(saved.x)&&Number.isFinite(saved.y)){
+      const v=viewportBounds(),r=button.getBoundingClientRect();
+      moveWarButton(button,v.x+saved.x*Math.max(0,v.w-r.width),v.y+saved.y*Math.max(0,v.h-r.height));
+    }
+    positionQuickMenu();
+  }
+  function enableWarDrag(button){
+    let drag=null,suppressUntil=0;
+    button.style.setProperty('touch-action','none','important');
+    button.style.setProperty('user-select','none','important');
+    button.style.setProperty('-webkit-user-select','none','important');
+    const start=(id,x,y)=>{const r=button.getBoundingClientRect();drag={id,x,y,left:r.left,top:r.top,moved:false};};
+    const move=(id,x,y,event)=>{if(!drag||drag.id!==id)return;const dx=x-drag.x,dy=y-drag.y;if(!drag.moved&&Math.hypot(dx,dy)<7)return;drag.moved=true;if(event.cancelable)event.preventDefault();document.getElementById('gkw-quick')?.remove();moveWarButton(button,drag.left+dx,drag.top+dy);};
+    const end=(id)=>{if(!drag||drag.id!==id)return;if(drag.moved){const v=viewportBounds(),r=button.getBoundingClientRect();store.set('gkw_button_position',{x:Math.max(0,Math.min(1,(r.left-v.x)/Math.max(1,v.w-r.width))),y:Math.max(0,Math.min(1,(r.top-v.y)/Math.max(1,v.h-r.height)))});suppressUntil=Date.now()+500;}drag=null;};
+    if(typeof window.PointerEvent==='function'){
+      button.addEventListener('pointerdown',e=>{if(e.isPrimary===false||e.button!==0)return;start(e.pointerId,e.clientX,e.clientY);try{button.setPointerCapture(e.pointerId);}catch{}});
+      button.addEventListener('pointermove',e=>move(e.pointerId,e.clientX,e.clientY,e));
+      button.addEventListener('pointerup',e=>end(e.pointerId));button.addEventListener('pointercancel',e=>end(e.pointerId));button.addEventListener('lostpointercapture',e=>end(e.pointerId));
+    }else{
+      button.addEventListener('touchstart',e=>{const t=e.changedTouches[0];if(t)start(t.identifier,t.clientX,t.clientY);},{passive:true});
+      button.addEventListener('touchmove',e=>{for(const t of e.changedTouches)move(t.identifier,t.clientX,t.clientY,e);},{passive:false});
+      for(const name of ['touchend','touchcancel'])button.addEventListener(name,e=>{for(const t of e.changedTouches)end(t.identifier);});
+    }
+    button.onclick=e=>{if(Date.now()<suppressUntil){e.preventDefault();return;}toggleQuickMenu();};
+    window.addEventListener('resize',()=>restoreWarButton(button));
+    if(window.visualViewport)window.visualViewport.addEventListener('resize',()=>restoreWarButton(button));
+  }
   function ensureButton() {
     if (document.getElementById('gkw-btn')) return;
     const b = el('button', { id: 'gkw-btn', type: 'button', title: 'Grassy Knoll War Targets settings', text: 'GK War' });
     b.style.cssText='position:fixed!important;right:10px;bottom:10px;z-index:99999;display:block!important;visibility:visible!important;background:#2f5d3a!important;color:#fff!important;padding:6px 10px!important;border:1px solid #4c8a5a!important;border-radius:4px!important;';
-    b.onclick = toggleQuickMenu;
+    enableWarDrag(b);
+    b.title='Tap for GK War menu; drag to move';
     // Diagnostics remain available in Settings; no floating status chip.
     document.body.appendChild(b);
+    requestAnimationFrame(()=>restoreWarButton(b));
     updateChip();
   }
 
