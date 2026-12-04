@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll War Targets
 // @namespace    grassy-knoll-14821
-// @version      1.2.6
+// @version      1.2.7
 // @description  Grassy Knoll [14821] only: reads the leaders' war plan from Grassy Knoll HQ (or a CSV you import) and colour-codes ranked-war targets for you by estimated fair fight and win chance. Display only. Talks only to api.torn.com and Grassy Knoll HQ.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -48,7 +48,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '1.2.6';
+    const VERSION = '1.2.7';
     const HQ_ORIGIN = 'https://grassy-knoll-hq.grassyknoll.workers.dev';
     const HQ_PLAN_PATH = '/api/script/war-plan';
     const API_LIMIT = 20;                        // self-imposed cap, well under Torn's 100/min/user
@@ -1518,7 +1518,7 @@
   function ensureButton() {
     if (document.getElementById('gkw-btn')) return;
     const b = el('button', { id: 'gkw-btn', type: 'button', title: 'Grassy Knoll War Targets settings', text: 'GK War' });
-    b.style.cssText='position:fixed!important;right:10px!important;bottom:10px!important;z-index:99999!important;display:block!important;visibility:visible!important;background:#2f5d3a!important;color:#fff!important;padding:6px 10px!important;border:1px solid #4c8a5a!important;border-radius:4px!important;';
+    b.style.cssText='position:fixed!important;right:10px;bottom:10px;z-index:99999;display:block!important;visibility:visible!important;background:#2f5d3a!important;color:#fff!important;padding:6px 10px!important;border:1px solid #4c8a5a!important;border-radius:4px!important;';
     b.onclick = toggleQuickMenu;
     // Diagnostics remain available in Settings; no floating status chip.
     document.body.appendChild(b);
@@ -1557,6 +1557,12 @@
       .gkw-hint a{color:#9fd3a8}.gkw-actions{margin-top:8px;display:flex;gap:8px}.gkw-err{color:#ffb4a2}`;
     const st = document.createElement('style');
     st.textContent = css + `
+      @media (max-width: 820px), (pointer: coarse) {
+        #gkw-btn{top:calc(50% - 24px)!important;bottom:auto!important;right:max(8px,env(safe-area-inset-right))!important;transform:translateY(-50%)!important;min-height:44px!important;min-width:64px!important;z-index:100010!important;box-sizing:border-box!important}
+        #gkw-quick{top:50%!important;bottom:auto!important;right:max(80px,calc(env(safe-area-inset-right) + 76px))!important;transform:translateY(-50%);width:min(240px,calc(100vw - 92px));max-height:80vh;overflow:auto;z-index:100011!important}
+        #gkw-settings{z-index:100020!important}
+      }
+
       #gkw-quick{position:fixed;right:10px;bottom:48px;z-index:100000;width:min(250px,85vw);box-sizing:border-box;padding:10px;background:#131d24!important;color:#eef5f1!important;border:1px solid #527b69;border-radius:8px;font:13px/1.4 Arial,sans-serif;display:grid;gap:6px}#gkw-quick button{background:#29483b!important;color:#fff!important;border:1px solid #617b79!important;border-radius:4px;padding:8px;min-height:36px;cursor:pointer}#gkw-quick p,#gkw-quick strong{color:#eef5f1!important;margin:0}
       #gkw-settings,#gkw-settings label,#gkw-settings h3,#gkw-settings strong,#gkw-settings p,#gkw-settings th,#gkw-settings td{color:#e7edf0!important}
       #gkw-settings{background:#131d24!important;border-color:#527b69!important;font-size:14px}
