@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll OC Assistant
 // @namespace    grassy-knoll-14821
-// @version      1.3.1
+// @version      1.4.0
 // @description  Grassy Knoll [14821] only: CPR vs faction minimums on OC slots, item reminders, best-seat suggestions that keep crimes filling, a faction OC pulse, a leader view, ready-time reminders, and a Join Guard. Talks only to api.torn.com.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -31,7 +31,7 @@
 //   * Page highlighting is paused when the tab is hidden (not "actively viewing").
 //   * No remote code, no @updateURL, no third-party hosts, no alerts for background tabs.
 //   * Fails closed if the key is missing, the API errors, or the player is not in 14821.
-//   * v1.3.1 endpoints (all GET, all api.torn.com/v2, all cached, all inside the same
+//   * v1.4.0 endpoints (all GET, all api.torn.com/v2, all cached, all inside the same
 //     20 calls/minute cap): user/faction, user/organizedcrimes, user/organizedcrime,
 //     user/basic, torn/organizedcrimes, faction/crimes?cat=available, faction/members,
 //     faction/crimeexp. Faction endpoints are optional: if the key or the player lacks
@@ -50,7 +50,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '1.3.1';
+    const VERSION = '1.4.0';
     const MEMBERSHIP_TTL_MS = 6 * 60 * 60 * 1000;
     const OC_DATA_TTL_MS = 90 * 1000;              // refresh your slot CPRs while the tab is visible
     const OC_CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
@@ -751,9 +751,12 @@
     return p;
   }
 
-  async function refreshOcData(force) {
-    if (!state.member || !isActivelyViewing()) return;
+  let ocRefreshFlight=null;
+  function refreshOcData(force){if(ocRefreshFlight)return ocRefreshFlight;const p=refreshOcDataInner(force).finally(()=>{if(ocRefreshFlight===p)ocRefreshFlight=null;});ocRefreshFlight=p;return p;}
+  async function refreshOcDataInner(force) {
+    if (!state.member || !state.settings.enabled || !onCrimesTab() || !isActivelyViewing()) return;
     const now = Date.now();
+    if (!force && now - state.lastOcFetch < Core.OC_DATA_TTL_MS) return;
     const catCache = store.get('gk_catalog_v2', null);
     if (catCache && now - catCache.at < Core.OC_CATALOG_TTL_MS) state.catalog = catCache.data;
     else {
@@ -766,6 +769,7 @@
     const s = state.settings;
     const nowSec = Math.floor(now / 1000);
     const refreshKey=store.get('gk_api_key','');
+    const userRequest=apiGet('user/organizedcrimes').then(data=>({data}),error=>({error}));
     let facCrimes = null;
     if (s.panel && (s.pulse || s.leader || s.betterSlotCheck)) {
       try {
@@ -781,23 +785,21 @@
     const factionById = {};
     if (facCrimes && Array.isArray(facCrimes.crimes)) facCrimes.crimes.forEach((c) => { factionById[c.id] = c; });
     try {
-      const userOc = await apiGet('user/organizedcrimes');
+      const result=await userRequest;if(result.error)throw result.error;const userOc=result.data;
       if(refreshKey!==store.get('gk_api_key',''))return;
       state.slots = Core.buildSlots(userOc, state.catalog, s, { now: nowSec, factionById });
     } catch (e) { if(refreshKey!==store.get('gk_api_key',''))return; state.slots=[]; clearDecorations(); console.warn(TAG, 'OC data unavailable:', e.message); }
     state.pulse = facCrimes && s.pulse ? Core.factionPulse(facCrimes, nowSec, s) : null;
     if (facCrimes && s.leader && s.panel) {
       let members = null, cexp = null;
-      try { members = await cachedGet('members', 'faction/members', {}, Core.MEMBERS_TTL_MS); } catch (e) { console.warn(TAG, 'Members unavailable:', e.message); }
-      try { cexp = await cachedGet('crimeexp', 'faction/crimeexp', {}, Core.CRIMEEXP_TTL_MS); } catch (e) { console.warn(TAG, 'Crime experience unavailable:', e.message); }
+      [members,cexp]=await Promise.all([cachedGet('members','faction/members',{},Core.MEMBERS_TTL_MS).catch(()=>null),cachedGet('crimeexp','faction/crimeexp',{},Core.CRIMEEXP_TTL_MS).catch(()=>null)]);
       const pulse = state.pulse || Core.factionPulse(facCrimes, nowSec, s);
       if(refreshKey!==store.get('gk_api_key',''))return;
       state.leader = members ? Core.leaderView(members, cexp, pulse, facCrimes, nowSec, s, state.catalog) : null;
     } else state.leader = null;
     if (s.panel && s.readiness) {
       let mine = null, basic = null;
-      try { mine = await cachedGet('myCrime', 'user/organizedcrime', {}, Core.MY_CRIME_TTL_MS); } catch (e) { console.warn(TAG, 'Your crime unavailable:', e.message); }
-      try { basic = await cachedGet('basic', 'user/basic', {}, Core.USER_STATUS_TTL_MS); } catch (e) { console.warn(TAG, 'Status unavailable:', e.message); }
+      [mine,basic]=await Promise.all([cachedGet('myCrime','user/organizedcrime',{},Core.MY_CRIME_TTL_MS).catch(()=>null),cachedGet('basic','user/basic',{},Core.USER_STATUS_TTL_MS).catch(()=>null)]);
       if(refreshKey!==store.get('gk_api_key',''))return;
       state.ready = mine ? { mine, basic } : null;
     } else state.ready = null;
@@ -971,17 +973,19 @@
     return wrap;
   }
 
+  let dashboardOpen=false;
   function renderPanel() {
     const old = document.getElementById('gk-panel');
     const s = state.settings;
-    if (!state.member || !s.enabled || !s.panel || !onCrimesTab() || !isActivelyViewing()) { if (old) old.remove(); return; }
+    if (!dashboardOpen || !state.member || !s.enabled || !s.panel || !onCrimesTab() || !isActivelyViewing()) { if (old) old.remove(); return; }
     const nowSec = Math.floor(Date.now() / 1000);
-    const collapsed = store.get('gk_panel_collapsed', false);
+    const collapsed = false;
     const p = el('div', { id: 'gk-panel', class: 'gk-panel' });
     const head = el('div', { class: 'gk-panel-head' });
     head.appendChild(el('b', { text: 'GK OC' }));
-    const tgl = el('button', { class: 'gk-btn gk-mini', type: 'button', text: collapsed ? 'Show' : 'Hide' });
-    tgl.addEventListener('click', () => { store.set('gk_panel_collapsed', !collapsed); renderPanel(); });
+    const tgl = el('button', { class: 'gk-btn gk-mini', type: 'button', text: 'Close' });
+    tgl.addEventListener('click', () => { dashboardOpen=false; renderPanel(); });
+    const settingsButton=el('button',{class:'gk-btn gk-mini',type:'button',text:'Settings'});settingsButton.onclick=()=>{dashboardOpen=false;renderPanel();openSettings();};head.appendChild(settingsButton);
     head.appendChild(tgl);
     p.appendChild(head);
     if (!collapsed) {
@@ -1027,7 +1031,7 @@
       }
     }
     if (old && old.textContent === p.textContent) return; // unchanged: keep scroll position, no DOM churn
-    if (old) old.replaceWith(p); else document.body.appendChild(p);
+    if (old) {const scroll=old.scrollTop;old.replaceWith(p);p.scrollTop=scroll;} else document.body.appendChild(p);
   }
 
   let noteText = '';
@@ -1162,10 +1166,22 @@
   }
 
   function ensureButton() {
-    if (document.getElementById('gk-fab')) return;
-    const b = el('button', { id: 'gk-fab', type: 'button', title: 'Grassy Knoll OC Assistant', text: 'GK OC' });
-    b.addEventListener('click', openSettings);
-    document.body.appendChild(b);
+    let b=document.getElementById('gk-fab');
+    if(!onCrimesTab()){if(b)b.remove();dashboardOpen=false;document.getElementById('gk-panel')?.remove();return;}
+    if(!b){
+      b=el('button',{id:'gk-fab',type:'button',title:'Open Grassy Knoll OC Assistant',text:'GK OC'});
+      b.onclick=()=>{if(!state.member||!state.settings.enabled||!state.settings.panel){openSettings();return;}dashboardOpen=!dashboardOpen;renderPanel();if(dashboardOpen)refreshOcData(false).then(renderPanel).catch(()=>{});};
+    }
+    // Anchor to the visible Crimes heading, not to the scrolling crime cards.
+    const root=document.querySelector('#mainContainer')||document.querySelector('main')||document.body;
+    const heading=Array.from(root.querySelectorAll('h1,h2,h3,h4,[class*="title"],[class*="header"]')).find(n=>n.textContent.trim().toLowerCase()==='crimes'&&n.getClientRects().length);
+    if(heading&&heading.parentElement){
+      if(b.parentElement!==heading.parentElement||b.previousElementSibling!==heading)heading.insertAdjacentElement('afterend',b);
+      b.classList.add('gk-oc-inline');
+    }else{
+      if(!b.isConnected)document.body.appendChild(b);
+      b.classList.remove('gk-oc-inline');
+    }
   }
 
   function injectCss() {
@@ -1208,6 +1224,12 @@
       .gk-modal a,.gk-panel a{color:#a9e4c0!important;text-decoration:underline}
       .gk-hint,.gk-tos,.gk-why,.gk-badge{font-size:13px!important}.gk-modal .gk-missing,.gk-panel .gk-missing{color:#ffb4ab!important}
       .gk-modal button{min-height:36px}.gk-panel{max-width:calc(100vw - 24px);box-sizing:border-box}
+      #gk-fab{position:fixed!important;top:max(8px,env(safe-area-inset-top))!important;bottom:auto!important;right:12px!important;left:auto!important;transform:none!important;z-index:100010!important;min-height:36px!important;padding:6px 12px!important;color:#fff!important;background:#2f5d3a!important}
+      #gk-fab.gk-oc-inline{position:static!important;inset:auto!important;transform:none!important;display:inline-flex!important;align-items:center!important;justify-content:center!important;margin:6px 8px!important;vertical-align:middle!important;min-height:32px!important}
+      #gk-panel{position:fixed!important;top:50%!important;left:50%!important;right:auto!important;bottom:auto!important;transform:translate(-50%,-50%)!important;width:min(460px,calc(100vw - 28px))!important;max-height:75vh!important;z-index:100015!important;padding:12px!important;box-shadow:0 8px 36px #0009}
+      #gk-panel .gk-panel-head{position:sticky;top:0;background:#131d24;gap:8px;padding:4px 0 8px;z-index:1}
+      #gk-panel .gk-panel-head b{flex:1}
+
     `;
   }
 
@@ -1216,7 +1238,9 @@
   const schedule = () => { clearTimeout(timer); timer = setTimeout(tick, 250); };
 
   async function tick() {
-    if (!onCrimesTab() || !state.member || !isActivelyViewing()) return;
+    if(!isActivelyViewing())return;
+    ensureButton();
+    if (!onCrimesTab() || !state.member || !state.settings.enabled) return;
     await refreshOcData(false);
     try { decorate(); } catch (e) { console.warn(TAG, 'Could not read the OC page:', e.message); }
     try { renderPanel(); } catch (e) { console.warn(TAG, 'Panel error:', e.message); }
@@ -1224,6 +1248,7 @@
 
   function pausePageWork() {
     clearTimeout(timer);
+    dashboardOpen=false;
     const pnl = document.getElementById('gk-panel');
     if (pnl) pnl.remove(); // nothing is drawn or updated for a hidden tab
     if (observer) { observer.disconnect(); observer = null; }
@@ -1247,7 +1272,7 @@
     if (!isActivelyViewing() && !force) return;
     await verifyMembership(force);
     if (!state.member) { clearDecorations(); console.info(TAG, 'Inactive:', state.statusText); return; }
-    if (isActivelyViewing()) { await refreshOcData(true); tick(); }
+    if (isActivelyViewing()&&onCrimesTab()&&state.settings.enabled) { await refreshOcData(force); tick(); }
   }
 
   function start() {
