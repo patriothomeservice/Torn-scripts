@@ -1,14 +1,12 @@
 // ==UserScript==
 // @name GK Personal Candle Director
 // @namespace grassyknoll.personal
-// @version 2.1.1
+// @version 2.1.2
 // @description Private candle shop advisor with on-page stock preparation; native actions remain manual
-// @match https://www.torn.com/companies.php*
-// @match https://www.torn.com/joblist.php*
-// @match https://www.torn.com/companies.php
-// @match https://www.torn.com/joblist.php
-// @match https://www.torn.com/page.php*
-// @run-at document-idle
+// @match        https://www.torn.com/*
+// @run-at       document-idle
+// @noframes
+// @grant        GM_registerMenuCommand
 // @grant GM_getValue
 // @grant GM_setValue
 // @grant GM_xmlhttpRequest
@@ -57,8 +55,9 @@ function fillOrders(ev){try{freshPage(ev);const plan=orderPlan(model.stock,model
 function prepareEmployee(ev,e,role){try{freshPage(ev);if(!R[role])throw Error('Invalid recommended role.');const names=[e.name,e.name+' ['+e.id+']'];let field=null;for(const name of names){if(!name)continue;field=findRowField(name,'select',n=>Array.from(n.options).some(o=>clean(o.textContent)===clean(role)));if(field)break;}if(!field)throw Error('Open the native Employees tab. No matching role dropdown found; use Torn’s own controls.');hideDirector();field.scrollIntoView({block:'center'});field.focus();field.style.outline='3px solid #e0b956';nativeNotice(e.name+' → '+role+'. Select this role in the highlighted Torn dropdown, then use any native Save/Confirm button.');}catch(e){status.textContent=e.message;}}
 function quickActions(){heading(body,'Stock · prepare all orders');const plan=orderPlan(model.stock,model.funds);if(plan.error)p(body,plan.error);else{p(body,'Estimated order cost '+money(plan.total)+' · '+cfg.days+' days coverage');table(body,['Product','Order'],plan.rows.map(x=>[x.name,x.order]));btn(body,'Fill all stock quantities',fillOrders);}p(body,'Open the native Stock tab first. Review and manually submit the order.');heading(body,'Employees · suggested moves');const opt=optimize(model.employees,cfg.roles);if(!opt)p(body,'Complete employee stats and matching role counts required.');else{let count=0;model.employees.forEach((e,i)=>{if(clean(e.position)===clean(opt.roles[i]))return;count++;btn(body,e.name+' → '+opt.roles[i],ev=>prepareEmployee(ev,e,opt.roles[i]));});if(!count)p(body,'Current lineup already matches the recommendation.');}p(body,'Open the native Employees tab first. Each move must be selected and confirmed manually.');}
 
-function open(){if(!active()||root?.isConnected)return;root=el('section',null,document.body);root.id='gk-candle-pro';heading(root,'GK Candle Director Pro 2.1.1');btn(root,'Close',()=>{epoch++;root.remove();});btn(root,'Refresh API data',refresh);const nav=el('div',null,root);for(const t of ['Quick Actions','Overview','Optimize','Employees','Finance','Settings'])btn(nav,t,()=>{tab=t;draw();});status=p(root,'Manual actions · local data');body=el('div',null,root);draw();if(key&&(!model||Date.now()-observedAt>120000))refresh();}
-function mount(){if(!document.body||!document.head)return;if(document.getElementById('gk-candle-launch'))return;const css=el('style',null,document.head);css.textContent='#gk-candle-pro{position:fixed;inset:4vh 3vw auto;max-height:89vh;overflow:auto;background:#17251e;color:#f0f5f0;border:1px solid #80ad91;border-radius:12px;padding:12px;z-index:999999;font:14px/1.45 Arial,sans-serif;box-sizing:border-box}#gk-candle-pro button,#gk-candle-pro input,#gk-candle-pro select{background:#30483b;color:#fff;border:1px solid #8bad98;border-radius:5px;padding:8px;margin:3px;max-width:95%}#gk-candle-pro label{display:block;margin:5px 0}#gk-candle-pro table{border-collapse:collapse;width:100%;font-size:12px}#gk-candle-pro td,#gk-candle-pro th{border-bottom:1px solid #4a6855;padding:6px;text-align:left}#gk-candle-pro h3{color:#b5e0bf}';const b=el('button','GK Candle',document.body);b.id='gk-candle-launch';b.type='button';b.style.cssText='position:fixed!important;top:85px!important;right:10px!important;z-index:2147483000!important;display:block!important;background:#315b40;color:white;padding:9px;border:1px solid #8cb69a;border-radius:8px';b.onclick=open;}
-function start(){const eligible=/^\/(companies|joblist)\.php$/.test(location.pathname)||(location.pathname==='/page.php'&&/company|joblist/i.test(location.search));if(eligible)mount();else document.getElementById('gk-candle-launch')?.remove();}
-if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start,{once:true});else start();window.addEventListener('hashchange',start);window.addEventListener('pageshow',start);
+function open(){if(!active()||root?.isConnected)return;root=el('section',null,document.body);root.id='gk-candle-pro';heading(root,'GK Candle Director Pro 2.1.2');btn(root,'Close',()=>{epoch++;root.remove();});btn(root,'Refresh API data',refresh);const nav=el('div',null,root);for(const t of ['Quick Actions','Overview','Optimize','Employees','Finance','Settings'])btn(nav,t,()=>{tab=t;draw();});status=p(root,'Manual actions · local data');body=el('div',null,root);draw();if(key&&(!model||Date.now()-observedAt>120000))refresh();}
+function mount(){if(!document.body||!document.head)return;if(document.getElementById('gk-candle-launch'))return;const css=document.getElementById('gk-candle-css')||el('style',null,document.head);css.id='gk-candle-css';css.textContent='#gk-candle-pro{position:fixed;inset:4vh 3vw auto;max-height:89vh;overflow:auto;background:#17251e;color:#f0f5f0;border:1px solid #80ad91;border-radius:12px;padding:12px;z-index:2147483001;font:14px/1.45 Arial,sans-serif;box-sizing:border-box}#gk-candle-pro button,#gk-candle-pro input,#gk-candle-pro select{background:#30483b;color:#fff;border:1px solid #8bad98;border-radius:5px;padding:8px;margin:3px;max-width:95%}#gk-candle-pro label{display:block;margin:5px 0}#gk-candle-pro table{border-collapse:collapse;width:100%;font-size:12px}#gk-candle-pro td,#gk-candle-pro th{border-bottom:1px solid #4a6855;padding:6px;text-align:left}#gk-candle-pro h3{color:#b5e0bf}';const b=el('button','GK Candle',document.body);b.id='gk-candle-launch';b.type='button';b.style.cssText='position:fixed!important;top:18%!important;right:10px!important;z-index:2147483000!important;display:block!important;background:#315b40;color:white;padding:9px;border:1px solid #8cb69a;border-radius:8px';b.onclick=open;}
+function start(){mount();}
+if(typeof GM_registerMenuCommand==='function')GM_registerMenuCommand('GK Candle Director',open);
+if(document.body)start();else document.addEventListener('DOMContentLoaded',start,{once:true});window.addEventListener('hashchange',start);window.addEventListener('pageshow',start);document.addEventListener('visibilitychange',()=>{if(!document.hidden)start();});
 })();
