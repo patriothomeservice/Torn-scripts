@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll War Targets
 // @namespace    grassy-knoll-14821
-// @version      2.0.2
+// @version      2.0.3
 // @description  Grassy Knoll [14821] only: reads the leaders' war plan from Grassy Knoll HQ (or a CSV you import) and colour-codes ranked-war targets for you by estimated fair fight and win chance. Display only. Talks only to api.torn.com and Grassy Knoll HQ.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -48,7 +48,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '2.0.2';
+    const VERSION = '2.0.3';
     const HQ_ORIGIN = 'https://grassy-knoll-hq.grassyknoll.workers.dev';
     const HQ_PLAN_PATH = '/api/script/war-plan';
     const API_LIMIT = 20;                        // self-imposed cap, well under Torn's 100/min/user
@@ -65,6 +65,7 @@
     const UNAVAILABLE_STATES = ['Hospital', 'Jail', 'Federal', 'Traveling', 'Fallen'];
 
     const DEFAULT_SETTINGS = {
+      warMode: 'war',
       enabled: true,
       planSource: 'site',          // 'site' | 'local'
       manualTotal: '',             // e.g. "1.2b"; used when the key cannot read battle stats
@@ -115,6 +116,7 @@
       for (const k of ['enabled', 'preferManual', 'downgradeUncertain', 'prioritizeAssigned', 'excludeUnavailable', 'highlight', 'compactBadges', 'showOnProfiles', 'showOnAttack', 'usePdaKey']) {
         if (typeof saved[k] === 'boolean') s[k] = saved[k];
       }
+      if (['war','safe','balanced','respect','training'].includes(saved.warMode)) s.warMode=saved.warMode;
       if (saved.planSource === 'site' || saved.planSource === 'local') s.planSource = saved.planSource;
       if (saved.ffModel === 'score' || saved.ffModel === 'total') s.ffModel = saved.ffModel;
       if (typeof saved.manualTotal === 'string') s.manualTotal = saved.manualTotal.slice(0, 40);
@@ -1328,6 +1330,14 @@
     const resetPosition=el('button',{type:'button',text:'Reset GK War button position'});
     resetPosition.onclick=()=>{store.del('gkw_button_position');const b=document.getElementById('gkw-btn');if(b){for(const k of ['left','top','transform','right','bottom'])b.style.removeProperty(k);positionQuickMenu();}};
     panel.appendChild(resetPosition);
+    const warMode=el('select',{'aria-label':'Find War Target preference'});
+    for(const [value,label] of [['war','Default · high confidence'],['safe','Safe Hit · 95%'],['balanced','Balanced · 85% / 2× FF'],['respect','Maximum Respect · 70% / 3× FF'],['training','Custom · your configured thresholds']])warMode.appendChild(el('option',{value,text:label}));
+    warMode.value=s.warMode;
+    panel.appendChild(el('label',{class:'gkw-field'},['Find War Target preference ',warMode]));
+    panel.appendChild(el('p',{class:'gkw-note',text:'These are preferences, not hard exclusions. Available opponents remain eligible as fallback. Find Fair Fight and Chain Save retain their own rules.'}));
+    const intel=el('p',{class:'gkw-note',role:'status',text:'Target Intel is available on demand.'});
+    const intelButton=el('button',{type:'button',text:'Refresh Target Intel'});intelButton.onclick=()=>showTargetIntel(intel);
+    panel.appendChild(intelButton);panel.appendChild(intel);
     panel.appendChild(tosTable());
     const key = el('input', { type: 'password', autocomplete: 'off', placeholder: store.get('gkw_api_key', '') ? 'Key saved (enter a new one to replace)' : 'Limited or Minimal Access API key' });
     panel.appendChild(el('label', { class: 'gkw-field' }, ['Torn API key ', key]));
@@ -1435,7 +1445,7 @@
     const close = el('button', { type: 'button', text: 'Close' });
     close.onclick = () => panel.remove();
     save.onclick = async () => {
-      const next = { planSource: source.value, manualTotal: manual.value.trim(), ffModel: ffModel.value, usePdaKey: state.settings.usePdaKey };
+      const next = { warMode: warMode.value, planSource: source.value, manualTotal: manual.value.trim(), ffModel: ffModel.value, usePdaKey: state.settings.usePdaKey };
       Object.keys(toggles).forEach((k) => { next[k] = toggles[k].checked; });
       Object.keys(nums).forEach((k) => { next[k] = Number(nums[k].input.value); });
       state.settings = Core.mergeSettings(next);
@@ -1478,11 +1488,12 @@
   function toggleQuickMenu(){
     const existing=document.getElementById('gkw-quick');if(existing){existing.remove();return;}
     const menu=el('div',{id:'gkw-quick',role:'dialog','aria-label':'GK War quick actions'});
-    menu.appendChild(el('strong',{text:'GK WAR COMMAND · '+Core.VERSION}));
-    const summary=el('p',{id:'gkw-command-summary',class:'gkw-note',text:'Target estimates · manual combat'});
-    menu.appendChild(summary);
+    const head=el('div',{class:'gkw-quick-head'});
+    head.appendChild(el('strong',{text:'GK WAR COMMAND'}));
+    const settingsButton=el('button',{type:'button',class:'gkw-gear',title:'Settings','aria-label':'Settings',text:'⚙'});
+    settingsButton.onclick=()=>{menu.remove();openSettings();};head.appendChild(settingsButton);menu.appendChild(head);
     const last=store.get('gkw_last_selection',null);const attackId=Number(new URLSearchParams(location.search).get('user2ID'));if(last&&last.id===attackId&&!last.preferred)menu.appendChild(el('p',{class:'gkw-note',text:last.known?'Current target is below your preferred thresholds.':'Current target has unknown battle stats. Use caution.'}));
-    const actions=[['Find War Target',()=>quickFind('war')],['Find Fair Fight',()=>quickFind('fair')],['Chain Save',()=>quickFind('chain')],['Next Target',()=>quickFind(store.get('gkw_last_mode','war'))],['Safe Hit · 95%',()=>quickFind('safe')],['Balanced · 85%',()=>quickFind('balanced')],['Maximum Respect · 3×',()=>quickFind('respect')],['Custom / Training',()=>quickFind('training')],['Target Intel',()=>showTargetIntel(summary)],['Settings',()=>{menu.remove();openSettings();}]];
+    const actions=[['Find War Target',()=>quickFind(state.settings.warMode||'war')],['Find Fair Fight',()=>quickFind('fair')],['Chain Save',()=>quickFind('chain')]];
     for(const [label,action] of actions){
       const b=el('button',{type:'button',text:label});b.onclick=action;menu.appendChild(b);
     }
@@ -1706,7 +1717,7 @@
         #gkw-settings{z-index:100020!important}
       }
 
-      #gkw-quick{position:fixed;right:10px;bottom:48px;z-index:100000;width:min(250px,85vw);box-sizing:border-box;padding:10px;background:#131d24!important;color:#eef5f1!important;border:1px solid #527b69;border-radius:8px;font:13px/1.4 Arial,sans-serif;display:grid;gap:6px}#gkw-quick button{background:#29483b!important;color:#fff!important;border:1px solid #617b79!important;border-radius:4px;padding:8px;min-height:36px;cursor:pointer}#gkw-quick p,#gkw-quick strong{color:#eef5f1!important;margin:0}
+      #gkw-quick{position:fixed;right:10px;bottom:48px;z-index:100000;width:min(250px,85vw);box-sizing:border-box;padding:10px;background:#131d24!important;color:#eef5f1!important;border:1px solid #527b69;border-radius:8px;font:13px/1.4 Arial,sans-serif;display:grid;gap:6px}#gkw-quick button{background:#29483b!important;color:#fff!important;border:1px solid #617b79!important;border-radius:4px;padding:8px;min-height:36px;cursor:pointer}#gkw-quick p,#gkw-quick strong{color:#eef5f1!important;margin:0}#gkw-quick .gkw-quick-head{display:flex;align-items:center;justify-content:space-between;gap:8px}#gkw-quick .gkw-gear{flex:0 0 34px;min-height:34px;padding:3px;font-size:19px;line-height:1}
       #gkw-settings,#gkw-settings label,#gkw-settings h3,#gkw-settings strong,#gkw-settings p,#gkw-settings th,#gkw-settings td{color:#e7edf0!important}
       #gkw-settings{background:#131d24!important;border-color:#527b69!important;font-size:14px}
       #gkw-settings button,#gkw-settings input,#gkw-settings select,#gkw-settings textarea{color:#eef5f1!important;background:#24343c!important;border:1px solid #617b79!important;font-size:14px}
