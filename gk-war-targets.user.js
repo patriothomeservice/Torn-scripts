@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll War Targets
 // @namespace    grassy-knoll-14821
-// @version      2.0.0
+// @version      2.0.1
 // @description  Grassy Knoll [14821] only: reads the leaders' war plan from Grassy Knoll HQ (or a CSV you import) and colour-codes ranked-war targets for you by estimated fair fight and win chance. Display only. Talks only to api.torn.com and Grassy Knoll HQ.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -48,7 +48,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '2.0.0';
+    const VERSION = '2.0.1';
     const HQ_ORIGIN = 'https://grassy-knoll-hq.grassyknoll.workers.dev';
     const HQ_PLAN_PATH = '/api/script/war-plan';
     const API_LIMIT = 20;                        // self-imposed cap, well under Torn's 100/min/user
@@ -338,12 +338,13 @@
     function liveWarEligible(data,id,enemyId,at){
       const p=data&&(data.profile||data);
       if(!p||Number(p.id)!==Number(id)||Number(p.faction?.id)!==Number(enemyId)||p.status?.state!=='Okay')return false;
-      if(Number(p.status.until)>at||/hospital|jail|travel|abroad|federal/i.test(String(p.status.description||'')))return false;
+      if(Number(p.status.until)>at)return false;
       return true;
     }
     function rotateWarTargets(list,recent,currentId,at){
       const used=new Set((recent||[]).filter(x=>Number.isFinite(x.at)&&at-x.at>=0&&at-x.at<180000).map(x=>Number(x.id)));
-      return list.filter(t=>Number(t.row.playerId)!==Number(currentId)&&!used.has(Number(t.row.playerId)));
+      const candidates=list.filter(t=>Number(t.row.playerId)!==Number(currentId));
+      return candidates.filter(t=>!used.has(Number(t.row.playerId))).concat(candidates.filter(t=>used.has(Number(t.row.playerId))));
     }
     function modeTargets(ranked,mode,settings){
       const cfg=settings||DEFAULT_SETTINGS;
@@ -709,7 +710,7 @@
     const gate = Core.allowApiCall(state.apiHistory, now);
     state.apiHistory = gate.history;
     if (!gate.ok) return Promise.reject(new Error('Local rate limit (max ' + Core.API_LIMIT + '/min)'));
-    const url = 'https://api.torn.com/v2/' + path + '?comment=GKWarTargets'+(fresh?'&timestamp='+Date.now():'');
+    const url = 'https://api.torn.com/v2/' + path + '?comment=GKWarTargets'+(fresh?'&timestamp='+Math.floor(Date.now()/1000):'');
     if (new URL(url).hostname !== 'api.torn.com') return Promise.reject(new Error('Blocked host'));
     return httpGet(url, { Accept: 'application/json', Authorization: 'ApiKey ' + key }, 15000).then((res) => {
       if(key!==currentKey())throw Error('Key changed');
@@ -1213,6 +1214,7 @@
     updateChip();
   }
   function bannerFor(id, where) {
+    if(where==='attack'){document.querySelectorAll('.gkw-banner').forEach(n=>n.remove());return;}
     const t = state.byId[id];
     document.querySelectorAll('.gkw-banner').forEach((n) => { if (n.getAttribute('data-id') !== id) n.remove(); });
     if (!t || document.querySelector('.gkw-banner[data-id="' + id + '"]')) return;
@@ -1542,7 +1544,7 @@
       const rosterRequest=warRequest.then(wars=>{
         const enemy=Core.enemyFromWars(wars,Date.now());
         if(!enemy||!Number.isSafeInteger(enemy.id)||enemy.id<=0)throw Error('No current ranked-war opponent verified.');
-        return mode==='chain'?{enemy}:{enemy,roster: null,request:cachedGet('enemy:'+enemy.id,'faction/'+enemy.id+'/members',5000,false)};
+        return mode==='chain'?{enemy}:{enemy,roster: null,request:cachedGet('enemy:'+enemy.id,'faction/'+enemy.id+'/members',5000,true)};
       }).then(async result=>{if(result.request)result.roster=await result.request;return result;});
       const claimsRequest=commandRequest().catch(()=>({reserved:[]}));
       const [result,,,shared,claims]=await Promise.all([rosterRequest,personal,planRequest,poolRequest,claimsRequest]);
@@ -1573,21 +1575,24 @@
         if(!state.plan)throw Error(state.planNote||'War plan unavailable.');
         const roster=result.roster;
         const statuses=Core.statusMapFromMembers(roster);
-        const ranked=Core.rankTargets(state.plan.rows,state.me,statuses,state.settings);
+        const rosterRows=state.plan.rows.filter(row=>row.playerId&&Object.prototype.hasOwnProperty.call(statuses,String(row.playerId)));
+        const ranked=Core.rankTargets(rosterRows,state.me,statuses,state.settings);
         const eligible=Core.modeTargets(ranked,mode,state.settings).filter(t=>!reserved.has(Number(t.row.playerId)));
         const recentKey='gkw_recent_war_'+enemy.id+'_'+(state.me.id||Core.keyTag(key));
         const recent=store.get(recentKey,[]);
         const currentId=new URLSearchParams(location.search).get('user2ID');
         const candidates=Core.rotateWarTargets(eligible,Array.isArray(recent)?recent:[],currentId,Date.now());
         // Live profile checks are mandatory even if the cached roster says Okay.
-        for(let i=0;i<Math.min(6,candidates.length);i+=2){
-          const batch=candidates.slice(i,Math.min(i+2,6));
+        let checkedCount=0,rejectedCount=0,conflicts=0;
+        for(let i=0;i<Math.min(10,candidates.length);i+=2){
+          const batch=candidates.slice(i,Math.min(i+2,10));
           const checked=await Promise.allSettled(batch.map(t=>apiGet('user/'+t.row.playerId+'/profile',true)));
+          checkedCount+=checked.length;rejectedCount+=checked.filter(x=>x.status==='rejected').length;
           const match=checked.findIndex((x,j)=>x.status==='fulfilled'&&Core.liveWarEligible(x.value,batch[j].row.playerId,enemy.id,Math.floor(Date.now()/1000)));
           if(match>=0){for(let j=match;j<batch.length;j++){const x=checked[j],candidate=batch[j].row.playerId;if(x.status==='fulfilled'&&Core.liveWarEligible(x.value,candidate,enemy.id,Math.floor(Date.now()/1000))&&await tryClaim(mode,candidate)){id=candidate;break;}}if(id)break;}
           if(checked.every(x=>x.status==='rejected'))throw Error('Live opponent verification failed; check API access or rate limit.');
         }
-        if(!id)throw Error('No fresh eligible opponent found. Recently selected targets are skipped for 3 minutes.');
+        if(!id)throw Error('No verified target: '+rosterRows.length+' plan matches; '+ranked.filter(t=>t.status?.state==='Okay').length+' available; '+eligible.length+' meet mode and reservation filters; '+checkedCount+' live checks ('+rejectedCount+' API errors). Try another mode or retry shortly.');
         if(key!==currentKey()||!state.member||!isActivelyViewing())throw Error('Search cancelled.');
         const history=(Array.isArray(recent)?recent:[]).filter(x=>Date.now()-x.at<180000).slice(-49);
         history.push({id:Number(id),at:Date.now()});store.set(recentKey,history);
