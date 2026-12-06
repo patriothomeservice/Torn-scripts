@@ -410,3 +410,45 @@ test('a director BUS2110 bonus is recognised as documented, not as a free fit', 
   const gaps = staff.map(e => e.effectiveness.working_stats - t.roleStatScore(e, e.position));
   for (const g of gaps) assert.ok(g >= 1 && g <= 4, 'gap ' + g);
 });
+
+test('operating picture train income counts received payments by TCT date, never twice', () => {
+  const t = candle();
+  const now = Date.UTC(2026, 11, 10, 12), D = 86400000, day = ms => new Date(ms).toISOString().slice(0, 10);
+  const ev = (kind, n, ms) => ({ id: kind + ms, kind, n, day: day(ms), at: ms, void: false });
+  const b = t.tlEmpty(5);
+  b.sales.push({ id: 'a', day: day(now - 2 * D), buyer: 'A', qty: 10, unit: 100000, pricing: 'unit', term: 'once', void: false, events: [ev('payment', 600000, now - 2 * D), ev('delivery', 5, now - D)] });
+  b.sales.push({ id: 'b', day: day(now - 20 * D), buyer: 'B', qty: 4, flat: 1000000, pricing: 'flat', term: 'once', void: false, events: [ev('payment', 1000000, now - 20 * D), ev('payment', 0, now)] });
+  b.sales.push({ id: 'c', day: day(now - D), buyer: 'C', qty: 3, unit: 100000, pricing: 'unit', term: 'once', void: true, events: [] });
+  const w = t.tlIncome(b, now, 7), m = t.tlIncome(b, now, 30);
+  assert.equal(w.received, 600000);
+  assert.equal(w.booked, 1000000, 'only sale A was booked in the last 7 days; voided sale C is ignored');
+  assert.equal(w.units, 10);
+  assert.equal(m.received, 1600000);
+  assert.equal(w.due, 400000);
+  assert.equal(w.owedUnits, 5 + 4);
+  assert.equal(w.byDay[day(now - 2 * D)], 600000);
+  assert.ok(Math.abs(w.perDay - 600000 / 7) < 1e-6);
+});
+
+test('the first settled reading of a close is kept; later setting changes do not discard the day', () => {
+  const t = candle();
+  const stock = [{ name: 'Scented Candle', sold: 10, price: 300, worth: 3000, currentPrice: 300 }, { name: 'Tea Light', sold: 5, price: 60, worth: 300, currentPrice: 60 }];
+  const at1 = Date.UTC(2026, 11, 6, 18, 30), at2 = Date.UTC(2026, 11, 6, 21, 0);
+  const row = (at, context) => ({ schema: 2, reportDay: '2026-12-06', day: '2026-12-06', reportSettled: true, at, context, revenue: 3300, stock: stock.map(x => ({ ...x })) });
+  let h = t.appendReport([], row(at1, 'A'));
+  h = t.appendReport(h, row(at2, 'B: price raised after the close'));
+  assert.equal(h.length, 1);
+  assert.equal(h[0].context, 'A');
+  assert.ok(!h[0].contextChanged);
+  const c = t.closesSummary(h, Date.UTC(2026, 11, 6, 22));
+  assert.equal(c.saved, 1);
+  assert.equal(c.usable, 1);
+  // A later reading replaces an unreconciled first one.
+  const bad = row(at1, 'A'); bad.revenue = 9999;
+  h = t.appendReport(t.appendReport([], bad), row(at2, 'B'));
+  assert.equal(h[0].revenue, 3300);
+  // Days already set aside by older versions are reported as such.
+  const old = { ...row(at1, 'A'), contextChanged: true };
+  const s = t.closesSummary([old], Date.UTC(2026, 11, 6, 22));
+  assert.deepEqual([s.saved, s.usable, s.changed], [1, 0, 1]);
+});
