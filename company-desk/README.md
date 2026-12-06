@@ -28,6 +28,8 @@ Offline tests prove the logic does what it says. They do not prove every Torn in
   - still unpaid by buyers, and trains still owed.
 - The closed-reports history and its CSV gain *Train $ received* (payments logged on that TCT date) and *Net + trains* columns.
 - Train money is not company income in Torn, so it never affects stars or popularity; the desk says so.
+- **Closes kept as evidence.** 4.0–4.2 kept the *last* reading of each close and set the day aside if settings differed between two openings, so acting on advice and reopening threw the day away (a live company showed "0 closes recorded"). The desk now keeps the *first* settled reading after each close, which is the one taken under the settings that produced it; a later reading replaces it only if the first could not be reconciled. Days already set aside by older versions stay set aside.
+- Diagnostics and Today separate closes **saved** from closes **usable as price evidence**, with the reason any were set aside.
 
 ## 4.2.0 changes
 
