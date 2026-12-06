@@ -74,7 +74,7 @@ test('training plan only spends uncommitted trains and reports exclusions with r
   const plan = t.trainingPlan(m, staff);
   assert.ok(plan.used <= 3);
   assert.ok(plan.allocations.every(x => x.name === 'A'));
-  assert.match(plan.excluded.find(x => x.name === 'B').reason, /house rule/i);
+  assert.match(plan.excluded.find(x => x.name === 'B').reason, /72 hours/);
 });
 
 test('service industry with no stock says there is nothing to order', () => {
@@ -245,4 +245,168 @@ test('API terms disclosure covers the five topics Torn asks tools to state', () 
   const t = load();
   assert.deepEqual(t.TERMS.map(r => r[0]), ['Data storage', 'Data sharing', 'Purpose', 'Key storage', 'Key access level']);
   assert.match(t.TERMS[1][1], /api\.torn\.com/);
+});
+
+// Live report (Candle Shop, 4.1.1): Torn scored all 9 staff 1-4 points above the formula.
+test('a hidden company-wide stat boost is fitted only when it reproduces Torn for everyone', () => {
+  const t = candle();
+  const staff = [
+    employee(1, 'A', 'Quality Controller', [0, 2600, 1900]),
+    employee(2, 'B', 'Sales Assistant', [1700, 0, 3100]),
+    employee(3, 'C', 'Sales Assistant', [2300, 0, 2600]),
+    employee(4, 'D', 'Trainer', [2500, 2900, 0]),
+    employee(5, 'E', 'Quality Controller', [0, 4100, 1300]),
+  ];
+  for (const e of staff) e.effectiveness.working_stats = t.roleStatScore(e, e.position, 1.3, 'floor-total');
+  const r = t.staffing({ employees: staff, c: { employees_hired: 5 } });
+  assert.equal(r.check.ok, true);
+  assert.equal(r.check.basis, 'fitted');
+  for (const a of r.audit) assert.ok(Math.abs(a.torn - a.score) <= 1, 'fitted model within 1 of Torn');
+  assert.match(t.scoreBasisText(r), /fitted to Torn/);
+  assert.match(t.workGapLine(r), /^Working-stat gap \(Torn − plain wiki formula, no bonus\) by position: /);
+  assert.doesNotMatch(t.workGapLine(r) + t.workBasisLine(r), /\bA\b|\bB\b/, 'no employee names');
+});
+
+test('when no fit exists but Torn is never below the formula, the formula is used as a minimum', () => {
+  const t = candle();
+  const staff = [
+    scored(t, employee(1, 'A', 'Quality Controller', [0, 2600, 1900])),
+    scored(t, employee(2, 'B', 'Sales Assistant', [1700, 0, 3100])),
+    scored(t, employee(3, 'C', 'Sales Assistant', [2300, 0, 2600])),
+  ];
+  // Inconsistent boosts: +6, +2, +4 cannot come from one multiplier on these stats.
+  staff[0].effectiveness.working_stats += 6; staff[1].effectiveness.working_stats += 2; staff[2].effectiveness.working_stats += 4;
+  const fit = t.fitScores(staff.map(e => ({ e, role: e.position, torn: e.effectiveness.working_stats })));
+  const r = t.staffing({ employees: staff, c: { employees_hired: 3 } });
+  assert.equal(fit, null);
+  assert.equal(r.check.ok, true);
+  assert.equal(r.check.basis, 'minimum');
+  for (const m of r.moves) assert.ok(m.after > m.before + 2, 'a move must beat the Torn score by more than 2');
+  assert.match(t.scoreBasisText(r), /minimum/);
+});
+
+test('Torn below the formula, or a large gap, still pauses with names', () => {
+  const t = candle();
+  const staff = [
+    scored(t, employee(1, 'A', 'Quality Controller', [0, 2600, 1900])),
+    scored(t, employee(2, 'B', 'Sales Assistant', [1700, 0, 3100])),
+    scored(t, employee(3, 'C', 'Sales Assistant', [2300, 0, 2600])),
+  ];
+  staff[0].effectiveness.working_stats -= 9; staff[1].effectiveness.working_stats += 9;
+  const r = t.staffing({ employees: staff, c: { employees_hired: 3 } });
+  assert.equal(r.check.ok, false);
+  assert.deepEqual(r.issues.map(x => x.name).sort(), ['A', 'B']);
+});
+
+test('sales check detail explains an unverified day with counts and a ratio only', () => {
+  const t = candle();
+  const list = [{ name: 'Scented Candle', sold_amount: 10, price: 300, sold_worth: 3000 }, { name: 'Tea Light', sold_amount: 5, price: 60, sold_worth: 290 }];
+  const d = t.salesCheckDetail(list, 3300, Date.UTC(2026, 11, 6, 12));
+  assert.equal(d.settled, true);
+  assert.equal(d.consistent, 1);
+  assert.equal(d.inCatalogue, 2);
+  const line = t.salesCheckLine(d);
+  assert.match(line, /1\/2/);
+  assert.match(line, /99\.7% of daily income/);
+  assert.doesNotMatch(line, /\$|3,?300/);
+  assert.match(t.salesCheckLine(t.salesCheckDetail(list, 3300, Date.UTC(2026, 11, 6, 17, 50))), /INSIDE/);
+});
+
+test('per-train gain is measured from close-to-close stats minus Torn daily gains', () => {
+  const t = candle();
+  const p = Date.UTC(2026, 11, 1, 19), q = Date.UTC(2026, 11, 2, 19);
+  // Quality Controller: main intelligence, second endurance; catalogue daily gains +40 / +20.
+  const ids = ['7', '8', '9'];
+  const history = [
+    { at: p, staffStats: ids.map(id => [id, 'Quality Controller', 0, 1500, 1000]) },
+    { at: q, staffStats: ids.map(id => [id, 'Quality Controller', 0, 1500 + 2 * 60 + 40, 1000 + 2 * 30 + 20]) },
+  ];
+  const uses = ids.map((id, i) => ({ id: 'u' + i, day: '2026-12-02', n: 2, at: Date.UTC(2026, 11, 2, 10), void: false, who: Number(id), role: 'Quality Controller' }));
+  const m = t.measureTrainGain(history, uses);
+  assert.equal(m.n, 3);
+  assert.equal(m.primary, 60);
+  assert.equal(m.secondary, 30);
+  assert.equal(t.applyTrainGain(m), true);
+  assert.equal(t.TRAIN_GAIN.primary, 60);
+  assert.equal(t.TRAIN_GAIN.measured, 3);
+  // Two samples are not enough: back to the labelled assumption.
+  assert.equal(t.applyTrainGain(t.measureTrainGain(history, uses.slice(0, 2))), false);
+  assert.equal(t.TRAIN_GAIN.primary, 50);
+  // Training not tied to an employee is never measured.
+  assert.equal(t.measureTrainGain(history, uses.map(u => ({ ...u, who: undefined }))).n, 0);
+});
+
+test('a storage figure smaller than the stock already held is read as free space', () => {
+  const t = candle();
+  const base = { funds: 10_000_000, payroll: 1000, ad: 1000, ledgerStatus: 'Reported totals reconciled' };
+  const stock = [{ name: 'Scented Candle', order: 50, cost: 100, stock: 300, ordered: 0, demand: 100 }, { name: 'Tea Light', order: 50, cost: 20, stock: 300, ordered: 0, demand: 100 }];
+  const asFree = t.planOrder({ ...base, storage: 80, stock: stock.map(x => ({ ...x })) }, { reserve: 7, days: 3 });
+  assert.equal(asFree.storageMeaning, 'free');
+  assert.ok(asFree.units <= 80);
+  assert.ok(asFree.units > 0, 'free space still allows an order');
+  const asCap = t.planOrder({ ...base, storage: 650, stock: stock.map(x => ({ ...x })) }, { reserve: 7, days: 3 });
+  assert.equal(asCap.storageMeaning, 'capacity');
+  assert.ok(asCap.units <= 50);
+});
+
+test('bank above 20 is reported as evidence against the cap; buyer message adds up', () => {
+  const t = candle();
+  assert.deepEqual(t.bankCapCheck({ trains: 24 }), { read: true, bank: 24, exceeded: true });
+  assert.equal(t.bankCapCheck({ trains: 20 }).exceeded, false);
+  const sale = { id: 's', day: '2026-12-01', buyer: 'Buyer', qty: 10, unit: 400000, pricing: 'unit', term: 'once', events: [{ kind: 'delivery', n: 4, day: '2026-12-02', at: 1, void: false }, { kind: 'payment', n: 1600000, day: '2026-12-02', at: 1, void: false }], void: false };
+  const msg = t.tlBuyerMessage(sale);
+  assert.match(msg, /4 of 10 trains delivered, 6 still owed/);
+  assert.match(msg, /Paid \$1,600,000 of \$4,000,000, \$2,400,000 outstanding/);
+});
+
+test('hiring help scores applicants with the staff basis and compares the weakest incumbent', () => {
+  const t = candle();
+  const staff = [scored(t, employee(1, 'Weak', 'Sales Assistant', [1000, 0, 1500])), scored(t, employee(2, 'Strong', 'Sales Assistant', [3000, 0, 4000]))];
+  const m = { employees: staff, c: { employees_hired: 2, employees_capacity: 2 }, cap: 2 };
+  const s = t.staffing(m);
+  const list = [
+    { player: { id: 50, name: 'Good', level: 30, stats: { manual_labor: 2500, intelligence: 100, endurance: 3500 } }, message: null, expires_at: 1, status: 'active' },
+    { player: { id: 51, name: 'Gone', level: 9, stats: { manual_labor: 9000, intelligence: 9000, endurance: 9000 } }, message: null, expires_at: 1, status: 'withdrawn' },
+    { player: { id: 52, name: 'Meh', level: 5, stats: { manual_labor: 900, intelligence: 50, endurance: 1400 } }, message: null, expires_at: 1, status: 'active' },
+  ];
+  const h = t.hiringAdvice(list, m, s);
+  assert.equal(h.open, 0);
+  assert.deepEqual(h.rows.map(r => r.name), ['Good', 'Meh'], 'withdrawn applications are ignored, best first');
+  assert.equal(h.rows[0].best.role, 'Sales Assistant');
+  assert.equal(h.rows[0].weakest.name, 'Weak');
+  assert.match(h.rows[0].verdict, /Beats your weakest Sales Assistant \(Weak, \d+\) by \d+/);
+  assert.match(h.rows[1].verdict, /Not better/);
+  const withSeat = t.hiringAdvice(list, { ...m, cap: 3, c: { employees_hired: 2, employees_capacity: 3 } }, s);
+  assert.equal(withSeat.open, 1);
+  assert.match(withSeat.rows[0].verdict, /^Could fill an open seat; beats your weakest/);
+  assert.match(withSeat.rows[1].verdict, /Not better/, 'only as many seat suggestions as open seats');
+});
+
+// Torn wiki (Company), reference [3]: a Driver with BUS2110, daily gain removed, scores
+// 90 + floor(5*log2(1.2*(133447-63)/57500)) + floor(5*log2(1.2*(64487-32)/28750)) = 104.
+test('working-stat formula reproduces the Torn wiki worked example', () => {
+  const t = load();
+  t.loadCatalog({ companies: { 99: { name: 'Wiki Example', positions: { Driver: { man_required: 28750, int_required: 0, end_required: 57500, man_gain: 32, int_gain: 0, end_gain: 63, special_ability: 'None' } }, stock: {} } } }, 99);
+  const e = { id: 1585625, name: 'Example', position: 'Driver', manual_labor: 64487, intelligence: 70968, endurance: 133447 };
+  assert.equal(t.roleStatScore(e, 'Driver', 1.2, 'floor-each', true), 104);
+  assert.equal(t.roleStatScore(e, 'Driver'), 101, 'plain formula, no bonus');
+});
+
+test('a director BUS2110 bonus is recognised as documented, not as a free fit', () => {
+  const t = candle();
+  const staff = [
+    employee(1, 'A', 'Quality Controller', [0, 2600, 1900]),
+    employee(2, 'B', 'Sales Assistant', [1700, 0, 3100]),
+    employee(3, 'C', 'Sales Assistant', [2300, 0, 2600]),
+    employee(4, 'D', 'Trainer', [2500, 2900, 0]),
+  ];
+  for (const e of staff) e.effectiveness.working_stats = t.roleStatScore(e, e.position, 1.2, 'floor-each', true);
+  const r = t.staffing({ employees: staff, c: { employees_hired: 4 } });
+  assert.equal(r.check.ok, true);
+  assert.equal(r.check.basis, 'bus2110');
+  assert.match(t.scoreBasisText(r), /BUS2110/);
+  assert.match(t.workBasisLine(r), /BUS2110 ×1\.2, daily gain removed · matches 4\/4/);
+  // Gaps against the plain formula look like the live report: 1-4 points, Torn always higher.
+  const gaps = staff.map(e => e.effectiveness.working_stats - t.roleStatScore(e, e.position));
+  for (const g of gaps) assert.ok(g >= 1 && g <= 4, 'gap ' + g);
 });

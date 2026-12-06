@@ -24,7 +24,7 @@ let PAGE, STEP = 0; const fail = async m => { const s = PAGE ? await PAGE.textCo
   const browser = await chromium.launch();
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
   const page = await ctx.newPage(); PAGE = page;
-  await page.clock.install();
+  await page.clock.install({ time: new Date('2026-12-06T20:00:00Z') }); // after the close has settled
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
   await page.route('https://www.torn.com/**', r => r.fulfill({ contentType: 'text/html', body: '<!doctype html><html><body><p>Torn</p></body></html>' }));
@@ -49,9 +49,19 @@ let PAGE, STEP = 0; const fail = async m => { const s = PAGE ? await PAGE.textCo
 
   if (MODE === 'pda') { // PDA supplies the key: the very first open signs in, nothing stored by the desk.
     await boot();
+    // With the desk closed, the settled close is recorded in the background (same 4 reads).
+    await page.waitForFunction(() => /^\d{4}-\d{2}-\d{2}$/.test(localStorage.getItem('gk-company-desk:bg-day') || ''), null, { timeout: 8000 }).catch(() => fail('background run did not record the close'));
+    await page.waitForTimeout(500);
+    if (calls !== 4) await fail('background run made ' + calls + ' calls, expected 4');
+    const bgCalls = calls;
     await page.click('#gk-company-launch');
     await statusIs(page, /Verified director/);
     if (await stored()) fail('PDA key was copied into storage');
+    if (calls - bgCalls > 3) await fail('opening after a background run re-read the catalogue (' + (calls - bgCalls) + ' calls)');
+    // Same TCT day: a new page load does not read again.
+    await page.click('#gk-company-desk button:has-text("×")').catch(() => {});
+    const before = calls; await boot(); await page.waitForTimeout(1500);
+    if (calls !== before) await fail('background read twice on the same day');
     if (errors.length) fail('page errors: ' + errors.join(' | '));
     console.log(JSON.stringify({ mode: MODE, ok: true }));
     await browser.close(); return;
