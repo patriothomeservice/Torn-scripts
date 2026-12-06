@@ -106,6 +106,11 @@ const script = fs.readFileSync(path.join(__dirname, '..', '..', 'gk-company-desk
   await page.click('#gk-company-desk .gkc-nav button:has-text("Reports")');
   await page.waitForTimeout(150);
   await shot('8-reports-after-sale'); await dump('8-reports-after-sale');
+  await page.click('#gk-company-desk button:has-text("Month · by week")');
+  await page.waitForTimeout(150);
+  await page.$eval('#gk-company-desk .gkc-profit', n => n.scrollIntoView());
+  await shot('9-profit-month'); await dump('9-profit-month');
+  if (!/This month/.test(fs.readFileSync(path.join(out, '9-profit-month.txt'), 'utf8'))) errors.push('month view missing');
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
   console.log(JSON.stringify({ errors, horizontalOverflow: overflow }, null, 1));
   await browser.close();
