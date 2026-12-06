@@ -18,6 +18,17 @@ Directors: read the [director guide](GUIDE.md).
 
 Offline tests prove the logic does what it says. They do not prove every Torn industry returns the fields we expect. Use **Reports → Diagnostics** on a live company for that. It lists which fields arrived, with no names, IDs or money, so it is safe to paste in faction chat.
 
+## 4.3.0 changes
+
+- **Operating picture includes train sales** (Reports), from the train ledger on this device:
+  - payments received over the last 7 and 30 days;
+  - sales booked over the last 7 days, with units;
+  - receipts per day;
+  - company net plus train receipts per day, and company net plus train sales booked per day (alternatives, never added together);
+  - still unpaid by buyers, and trains still owed.
+- The closed-reports history and its CSV gain *Train $ received* (payments logged on that TCT date) and *Net + trains* columns.
+- Train money is not company income in Torn, so it never affects stars or popularity; the desk says so.
+
 ## 4.2.0 changes
 
 - **Working-stat basis from the Torn wiki.** Live data showed Torn scoring every employee 1–4 points above the formula, which paused all staffing suggestions. The Torn wiki (Company page, reference 3) gives the same formula, plus a worked example that multiplies stats by 1.2 for a director with the BUS2110 education course and removes that day's stat gain. That is exactly a 1–4 point lift. The desk now:

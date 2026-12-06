@@ -103,6 +103,9 @@ const script = fs.readFileSync(path.join(__dirname, '..', '..', 'gk-company-desk
   await page.click('#gk-company-desk .gkc-nav button:has-text("Today")');
   await page.waitForTimeout(200);
   await shot('7-today-after-sale'); await dump('7-today-after-sale');
+  await page.click('#gk-company-desk .gkc-nav button:has-text("Reports")');
+  await page.waitForTimeout(150);
+  await shot('8-reports-after-sale'); await dump('8-reports-after-sale');
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
   console.log(JSON.stringify({ errors, horizontalOverflow: overflow }, null, 1));
   await browser.close();

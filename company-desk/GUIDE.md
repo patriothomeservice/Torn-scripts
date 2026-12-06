@@ -22,6 +22,7 @@ For Grassy Knoll [14821] directors. About five minutes a day.
 - **Log trains you use on your own staff, and pick the employee.** That keeps "Bank now" correct, measures your real trains per close, and, after the next close, measures how much one train adds to a stat. After 3 matching measurements the desk uses your measured figure instead of the +50/+25 assumption.
 - **Copy status message for buyer** on any sale gives a ready-to-paste line: delivered, still owed, paid and outstanding.
 - Trains promised to buyers are set aside before the Team tab suggests any staff training. New hires can't be trained in their first 72 hours (Torn's Recruit status; GK keeps the same 3-day hold).
+- **Reports, Operating picture** shows train payments received and sales booked next to company income, and company net with trains added (cash received, or sales booked). Log payments when they arrive so the cash line is right.
 - **Back up the train ledger** (Trains, History and private exports) before clearing browser data or changing phones. The ledger lives only on your device. Today reminds you weekly if you haven't.
 
 ## Team and hiring

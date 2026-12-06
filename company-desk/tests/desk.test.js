@@ -410,3 +410,22 @@ test('a director BUS2110 bonus is recognised as documented, not as a free fit', 
   const gaps = staff.map(e => e.effectiveness.working_stats - t.roleStatScore(e, e.position));
   for (const g of gaps) assert.ok(g >= 1 && g <= 4, 'gap ' + g);
 });
+
+test('operating picture train income counts received payments by TCT date, never twice', () => {
+  const t = candle();
+  const now = Date.UTC(2026, 11, 10, 12), D = 86400000, day = ms => new Date(ms).toISOString().slice(0, 10);
+  const ev = (kind, n, ms) => ({ id: kind + ms, kind, n, day: day(ms), at: ms, void: false });
+  const b = t.tlEmpty(5);
+  b.sales.push({ id: 'a', day: day(now - 2 * D), buyer: 'A', qty: 10, unit: 100000, pricing: 'unit', term: 'once', void: false, events: [ev('payment', 600000, now - 2 * D), ev('delivery', 5, now - D)] });
+  b.sales.push({ id: 'b', day: day(now - 20 * D), buyer: 'B', qty: 4, flat: 1000000, pricing: 'flat', term: 'once', void: false, events: [ev('payment', 1000000, now - 20 * D), ev('payment', 0, now)] });
+  b.sales.push({ id: 'c', day: day(now - D), buyer: 'C', qty: 3, unit: 100000, pricing: 'unit', term: 'once', void: true, events: [] });
+  const w = t.tlIncome(b, now, 7), m = t.tlIncome(b, now, 30);
+  assert.equal(w.received, 600000);
+  assert.equal(w.booked, 1000000, 'only sale A was booked in the last 7 days; voided sale C is ignored');
+  assert.equal(w.units, 10);
+  assert.equal(m.received, 1600000);
+  assert.equal(w.due, 400000);
+  assert.equal(w.owedUnits, 5 + 4);
+  assert.equal(w.byDay[day(now - 2 * D)], 600000);
+  assert.ok(Math.abs(w.perDay - 600000 / 7) < 1e-6);
+});
