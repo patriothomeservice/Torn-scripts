@@ -16,7 +16,9 @@ For Grassy Knoll [14821] directors. About five minutes a day.
    - *Estimate*: the desk's own model.
 4. **Track profit in Reports, Profit tracker.** Tap *Week · by day*, *Month · by week* or *Year · by month*. Gross profit is sales minus stock cost; net also takes off wages and ads; *Net + trains* adds the train payments you logged. A close the desk did not read shows as *not recorded*.
 5. **Next star.** Reports, Next star (estimate): tap *Load same-type benchmarks* about once a week. It is an estimate; Torn does not publish the star rule.
-6. **Make changes yourself in Torn.** The desk never buys, trains, moves staff, changes prices or moves money.
+6. **Price forecast.** Stock tab, Price forecast (Estimate): what the desk expects at the next close, and the price it forecasts would do better. Its record shows how close past forecasts came. It only suggests a test once that record is good.
+7. **Company news.** Read by itself: training is logged for you, staff changes show on Today, and deposits/withdrawals are kept out of profit. Needs a Limited key.
+8. **Make changes yourself in Torn.** The desk never buys, trains, moves staff, changes prices or moves money.
 
 ## Trains
 - **Record every sale** when you agree it: buyer, one-time/weekly/monthly, and quantity, priced per train or as a flat package price.

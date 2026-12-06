@@ -616,3 +616,52 @@ test('training from news is logged once per person per day, never on top of manu
   // A second read of the same news imports nothing.
   assert.equal(t.tlImportTraining(b, trained, at(23, 0)).added, 0);
 });
+
+test('price forecast: customers from similar conditions, units per customer from prices actually charged', () => {
+  const t = candle();
+  const D = 86400000, base = Date.UTC(2026, 10, 1, 19);
+  // 12 closes: Scented Candle at $300 for 6 days (0.20 per customer), then $330 for 6 days (0.16 per customer).
+  // Tea Light always $60 (0.5 per customer). Customers 1000 on good days; two low-efficiency days with 600.
+  const rows = Array.from({ length: 12 }, (_, i) => {
+    const at = base + i * D, cust = i === 3 || i === 9 ? 600 : 1000, eff = i === 3 || i === 9 ? 70 : 98, sp = i < 6 ? 300 : 330, su = Math.round(cust * (i < 6 ? 0.2 : 0.16)), tu = cust * 0.5;
+    const stock = [{ name: 'Scented Candle', sold: su, price: sp, currentPrice: sp, worth: su * sp, stock: 500, cost: 100 }, { name: 'Tea Light', sold: tu, price: 60, currentPrice: 60, worth: tu * 60, stock: 900, cost: 20 }];
+    return { schema: 2, reportDay: new Date(at).toISOString().slice(0, 10), reportSettled: true, at, customers: cust, efficiency: eff, environment: 100, ad: 1000, revenue: su * sp + tu * 60, stock };
+  });
+  const now = base + 12 * D;
+  const m = { efficiency: 98, environment: 100, ad: 1000, stock: [{ name: 'Scented Candle', price: 330, cost: 100 }, { name: 'Tea Light', price: 60, cost: 20 }] };
+  const c = t.customerForecast(rows, m);
+  assert.deepEqual([c.customers, c.basis], [1000, 'similar']); // the two low-efficiency days are left out
+  const r = t.priceResponse(rows, 'Scented Candle');
+  assert.equal(r.groups.length, 2);
+  assert.ok(r.fit && r.fit.b < -2 && r.fit.b > -2.5); // ln(0.16/0.20)/ln(330/300) = -2.34
+  const f = t.priceForecast(m, rows, { mode: 'Growth' }, now);
+  const sc = f.rows.find(x => x.name === 'Scented Candle'), tl = f.rows.find(x => x.name === 'Tea Light');
+  assert.equal(Math.round(sc.units), 160);
+  // Measured: $300 sold more value than $330 (200 x 300 > 160 x 330). With that steep response, the fit
+  // prefers $297, 1% below the lowest measured price (inside the 10% limit); nothing beyond 10% is used.
+  assert.deepEqual([sc.best.price, sc.best.how], [297, 'fitted']);
+  assert.ok(sc.best.value > 60000 && sc.value < 53000);
+  assert.equal(tl.best.price, 60); // one price only: no response is invented
+  assert.equal(tl.measuredPrices, 1);
+  // Profit mode ranks by gross profit, using cost: 160 x (330 - 100) = 36,800 at today's price.
+  const pf = t.priceForecast(m, rows, { mode: 'Profit' }, now).rows[0];
+  assert.equal(Math.round(pf.value), 36800);
+  assert.ok(pf.best.value > 40000); // $297: about 204.8 x 197
+  // Track record: the saved forecast is scored when its close is read; a changed price is not scored.
+  let S = t.forecastState(null, m, rows, { mode: 'Growth' }, now);
+  assert.equal(S.next.day, t.nextCloseDay(now));
+  const day = S.next.day, actual = { ...rows[11], reportDay: day, at: Date.parse(day + 'T19:00:00Z') };
+  S = t.forecastState(S, m, [...rows, actual], { mode: 'Growth' }, Date.parse(day + 'T19:00:00Z'));
+  assert.equal(S.scored.length, 1);
+  assert.ok(S.scored[0].miss < 0.01);
+  const changed = { ...actual, reportDay: S.next.day, stock: actual.stock.map(x => x.name === 'Tea Light' ? { ...x, price: 61, currentPrice: 61, worth: x.sold * 61 } : x) };
+  changed.revenue = changed.stock.reduce((a, x) => a + x.worth, 0);
+  const S2 = t.forecastState(S, m, [...rows, actual, changed], { mode: 'Growth' }, Date.parse(changed.reportDay + 'T19:00:00Z'));
+  assert.equal(S2.scored.at(-1).skipped, 'a price changed before the close');
+  const rec = t.forecastRecord(S2);
+  assert.deepEqual([rec.n, rec.skipped, rec.proven], [1, 1, false]);
+  assert.equal(t.forecastRecord({ scored: Array.from({ length: 5 }, (_, i) => ({ day: 'd' + i, miss: 0.04 })) }).proven, true);
+  assert.equal(t.forecastRecord({ scored: Array.from({ length: 5 }, (_, i) => ({ day: 'd' + i, miss: 0.2 })) }).proven, false);
+  // Not proven: no forecast-led test.
+  assert.equal(t.forecastProposal(f, rec, m, rows, { mode: 'Growth' }, [], now), null);
+});
