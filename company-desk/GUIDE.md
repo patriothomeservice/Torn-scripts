@@ -21,11 +21,11 @@ For Grassy Knoll [14821] directors. About five minutes a day.
 - **Log payments and deliveries separately**, when they actually happen. A sale is not a payment, and a payment is not a delivery.
 - **Log trains you use on your own staff, and pick the employee.** That keeps "Bank now" correct, measures your real trains per close, and, after the next close, measures how much one train adds to a stat. After 3 matching measurements the desk uses your measured figure instead of the +50/+25 assumption.
 - **Copy status message for buyer** on any sale gives a ready-to-paste line: delivered, still owed, paid and outstanding.
-- Trains promised to buyers are set aside before the Team tab suggests any staff training. New hires are not trained in their first 3 days (GK house rule).
+- Trains promised to buyers are set aside before the Team tab suggests any staff training. New hires can't be trained in their first 72 hours (Torn's Recruit status; GK keeps the same 3-day hold).
 - **Back up the train ledger** (Trains, History and private exports) before clearing browser data or changing phones. The ledger lives only on your device. Today reminds you weekly if you haven't.
 
 ## Team and hiring
-- **Torn work / model.** Torn doesn't publish its working-stat formula. If Torn's number and the desk's differ, the desk first looks for one stat adjustment that reproduces Torn for every employee and uses it (marked *Estimate*). If none fits but Torn scores everyone at or above the desk, the desk's numbers are treated as minimums (▲) and a move is shown only if it still wins clearly. Otherwise suggestions pause and name who doesn't match (⚠).
+- **Torn work / model.** The desk uses the Torn wiki's working-stat formula. If you completed **BUS2110**, Torn multiplies your employees' working stats by 1.2, so Torn's numbers run 1–4 points above the plain formula; the desk spots this by itself and says so. If Torn's number still differs, the desk looks for one stat adjustment that reproduces Torn for every employee and uses it (marked *Estimate*). If none fits but Torn scores everyone at or above the desk, the desk's numbers are treated as minimums (▲) and a move is shown only if it still wins clearly. Otherwise suggestions pause and name who doesn't match (⚠).
 - **Job applications (hiring help).** Tap **Check applications** to score each active applicant in every position, compared with your weakest current employee in that position. Hiring is done by you in Torn.
 
 ## Prices and advertising

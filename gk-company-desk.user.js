@@ -96,7 +96,7 @@ function completeProducts(list){const names=Object.keys(P);return Array.isArray(
 function assign(weights){const n=weights.length;if(!n||weights.some(row=>row.length!==n))return null;const big=1e12, u=Array(n+1).fill(0),v=[...u],p=[...u],way=[...u];
  for(let i=1;i<=n;i++){p[0]=i;let j0=0;const min=Array(n+1).fill(Infinity),used=Array(n+1).fill(false);do{used[j0]=true;const i0=p[j0];let delta=Infinity,j1=0;for(let j=1;j<=n;j++)if(!used[j]){const w=weights[i0-1][j-1],cur=(w===null?big:-w)-u[i0]-v[j];if(cur<min[j]){min[j]=cur;way[j]=j0;}if(min[j]<delta){delta=min[j];j1=j;}}for(let j=0;j<=n;j++){if(used[j]){u[p[j]]+=delta;v[j]-=delta;}else min[j]-=delta;}j0=j1;}while(p[j0]!==0);do{const j1=way[j0];p[j0]=p[j1];j0=j1;}while(j0);}
  const result=Array(n);for(let j=1;j<=n;j++)result[p[j]-1]=j-1;return result.some((j,i)=>weights[i][j]===null)?null:result;}
-function staffing(m,targetCounts=null){const es=m.employees||[],roles=es.map(e=>roleName(e.position)),n=es.length;const check={ok:false,factor:1,mode:'floor-each',basis:'formula'};const audit=es.map((e,i)=>{const sc=roleStatScore(e,roles[i]);return {employee:e,role:roles[i],torn:number(e.effectiveness?.working_stats),score:sc,base:sc,total:number(e.effectiveness?.total)};});
+function staffing(m,targetCounts=null){const es=m.employees||[],roles=es.map(e=>roleName(e.position)),n=es.length;const check={ok:false,factor:1,mode:'floor-each',sub:true,basis:'formula'};const audit=es.map((e,i)=>{const sc=roleStatScore(e,roles[i],1,'floor-each',true);return {employee:e,role:roles[i],torn:number(e.effectiveness?.working_stats),score:sc,base:roleStatScore(e,roles[i]),total:number(e.effectiveness?.total)};});
  let reason=null;const issues=[];
  if(!n||n>150||idOf(m.c?.employees_hired)!==n||new Set(es.map(e=>idOf(e.id))).size!==n||es.some(e=>!idOf(e.id)))reason='The employee list ('+n+') does not match Torn\'s reported headcount ('+(m.c?.employees_hired??'?')+'), is empty, or exceeds 150. Keep the current lineup.';
  else{for(const a of audit){const e=a.employee,who=String(e.name||e.id),pos=String(e.position||'').trim();let why=null;
@@ -105,19 +105,21 @@ function staffing(m,targetCounts=null){const es=m.employees||[],roles=es.map(e=>
   else if(!R[a.role])why='is a '+a.role+'. This desk can only model positions with exactly two required stats, and Torn lists a different number for this one.';
   else if(a.score===null)why='is missing manual labor, intelligence or endurance.';
   if(why)issues.push({id:e.id,name:who,why});}
-  const gaps=audit.filter(a=>a.role&&R[a.role]&&a.torn!==null&&a.score!==null&&Math.abs(a.torn-a.score)>1),gapIssue=a=>({id:a.employee.id,name:String(a.employee.name||a.employee.id),why:'shows '+a.torn+' working-stat points in Torn but '+a.score+' in this model.'});
+  // Torn and the formula disagree: use a documented variant or a fit only if it reproduces Torn for
+  // everyone comparable; otherwise report gaps against the best documented variant, and if Torn is at
+  // or above it for everyone (and nothing else blocks), treat it as a minimum; otherwise pause.
+  const cmp=audit.filter(a=>a.role&&R[a.role]&&a.torn!==null&&a.score!==null&&!issues.some(x=>idOf(x.id)===idOf(a.employee.id))),rows=cmp.map(a=>({e:a.employee,role:a.role,torn:a.torn})),gapIssue=a=>({id:a.employee.id,name:String(a.employee.name||a.employee.id),why:'shows '+a.torn+' working-stat points in Torn but '+a.score+' in this model.'});
+  const use=(f,basis,fit=null)=>{Object.assign(check,{factor:f[0],mode:f[1],sub:f[2],basis,fit});for(const a of audit)if(a.score!==null)a.score=roleStatScore(a.employee,a.role,f[0],f[1],f[2]);};
+  if(cmp.some(a=>Math.abs(a.torn-a.score)>1)){const fit=fitScores(rows);if(fit)use([fit.factor,fit.mode,fit.sub],fit.bus2110?'bus2110':fit.documented?'formula':'fitted',fit);else use(bestDocumented(rows),'formula');}
+  const gaps=cmp.filter(a=>Math.abs(a.torn-a.score)>1);
   if(issues.length)issues.push(...gaps.map(gapIssue));
-  else if(gaps.length){
-   // Torn and the formula disagree. Use a fit only if it reproduces Torn for everyone; otherwise, if Torn
-   // is at or above the formula for everyone, treat the formula as a minimum; otherwise pause.
-   const fit=fitScores(audit.map(a=>({e:a.employee,role:a.role,torn:a.torn}))),diff=audit.map(a=>a.torn-a.score);
-   if(fit){Object.assign(check,{factor:fit.factor,mode:fit.mode,basis:'fitted',fit});for(const a of audit)a.score=roleStatScore(a.employee,a.role,fit.factor,fit.mode);}
-   else if(diff.every(d=>d>=-1)&&Math.max(...diff)<=LOWER_BOUND_GAP)Object.assign(check,{basis:'minimum',minGap:Math.min(...diff),maxGap:Math.max(...diff)});
+  else if(gaps.length){const diff=cmp.map(a=>a.torn-a.score);
+   if(diff.every(d=>d>=-1)&&Math.max(...diff)<=LOWER_BOUND_GAP)Object.assign(check,{basis:'minimum',minGap:Math.min(...diff),maxGap:Math.max(...diff)});
    else issues.push(...gaps.map(gapIssue));}
   if(issues.length)reason='Suggestions paused until this is resolved: '+issues.map(x=>x.name+' '+x.why).join(' ')+' Keep the current lineup.';}
  if(reason)return {check,audit,moves:[],reason,issues};check.ok=true;
  let seats=roles;if(targetCounts){const entries=Object.entries(targetCounts);if(entries.some(([r,n])=>!own(R,r)||!Number.isSafeInteger(n)||n<0||n>es.length)||entries.reduce((a,p)=>a+p[1],0)!==es.length||roles.some(r=>category.abilities[r]!=='none'&&(targetCounts[r]||0)<roles.filter(x=>x===r).length))return {check,audit,moves:[],issues,reason:'Unsafe or invalid seat counts.'};seats=entries.flatMap(([r,n])=>Array(n).fill(r));}
- const score=(e,r)=>roleStatScore(e,r,check.factor,check.mode),now=a=>a.torn??a.score;
+ const score=(e,r)=>roleStatScore(e,r,check.factor,check.mode,check.sub),now=a=>a.torn??a.score;
  const weights=es.map((e,i)=>seats.map(r=>{const sc=score(e,r);if(sc===null)return null;const keep=r===roles[i];if(!keep&&(!own(category.abilities,r)||category.abilities[r]==='unknown'||sc<=Math.max(audit[i].torn,audit[i].score)+2))return null;
  // Protect the weakest incumbent in each specialist role. Do not infer a dollar value for special abilities.
  if(!keep&&category.abilities[r]!=='none'){const incumbents=audit.filter(a=>a.role===r);if(!incumbents.length||incumbents.some(a=>a.total===null)||audit[i].total===null||audit[i].total+sc-now(audit[i])<Math.min(...incumbents.map(a=>a.total)))return null;}
@@ -139,8 +141,10 @@ function employeeStats(e) {
   const stat=(...keys)=>{for(const src of sources)for(const k of keys){const v=src[k];if((typeof v==='number'||(typeof v==='string'&&v.trim()!==''))&&Number.isFinite(Number(v))&&Number(v)>=0)return Number(v);}return null;};
   return {manual_labor:stat('manual_labor','manual','man'),intelligence:stat('intelligence','int'),endurance:stat('endurance','end')};
 }
-// Community formula (Torn forums; not in Torn's API docs): 45 points per required stat at its
-// requirement, scaled down below it, plus 5 points per doubling above it.
+// Torn wiki (Company, Employee Effectiveness): per required stat,
+// FLOOR(MIN(45, 45/required*stat) + MAX(0, 5*LOG2(stat/required))), the two parts added.
+// The wiki's worked example also multiplies stats by 1.2 for a director with BUS2110 and
+// subtracts the employee's daily working-stat gain (Torn scores the stats from before the close).
 function statPart(stat, required) {
   if (!Number.isFinite(stat) || stat < 0 || !(required > 0)) return null;
   if (stat === 0) return 0;
@@ -151,28 +155,35 @@ function statComponent(stat, required) {const v=statPart(stat,required);return v
 // How the two stat parts are rounded. Torn does not publish this, so the desk tests each against
 // Torn's own working-stat numbers (fitScores) instead of assuming one.
 const SCORE_MODES={'floor-each':'each stat rounded down','floor-total':'total rounded down','round-total':'total rounded to nearest'};
-function roleStatScore(e, role, factor=1, mode='floor-each') {
+// sub=true removes today's daily gain for the employee's CURRENT position (catalogue daily_gains).
+function roleStatScore(e, role, factor=1, mode='floor-each', sub=false) {
   const r = R[roleName(role)], s = employeeStats(e);
   if (!r) return null;
   if (![s[r[2]],s[r[3]],factor].every(Number.isFinite)||factor<=0)return null;
-  const a = statPart(s[r[2]]*factor, r[0]), b = statPart(s[r[3]]*factor, r[1]);
+  const g=sub?category.gains[roleName(e?.position)]||{}:{},at=k=>Math.max(0,s[k]-(g[k]||0));
+  const a = statPart(at(r[2])*factor, r[0]), b = statPart(at(r[3])*factor, r[1]);
   if (a === null || b === null) return null;
   return mode==='floor-total'?Math.floor(a+b):mode==='round-total'?Math.round(a+b):Math.floor(a)+Math.floor(b);
 }
 // Searches one company-wide stat multiplier (0.5x to 2.5x) and rounding rule that reproduces Torn's
 // working-stat score for EVERY employee within 1 point. Needs at least 3 employees. Returns the fit
 // closest to the plain formula, or null when nothing fits everyone.
+// Documented variants are tried first: the wiki formula, with and without the BUS2110 ×1.2 bonus,
+// with and without today's daily gain removed. Only if none fits everyone is a free fit searched.
+const BUS2110=1.2,DOCUMENTED_FITS=[[1,'floor-each',true],[1,'floor-each',false],[BUS2110,'floor-each',true],[BUS2110,'floor-each',false]];
 const FIT_FACTORS=Array.from({length:401},(_,i)=>Math.round((0.5+i*0.005)*1000)/1000).sort((a,b)=>Math.abs(a-1)-Math.abs(b-1)||a-b);
-function fitScores(rows){if(!Array.isArray(rows)||rows.length<3)return null;let best=null;const modes=Object.keys(SCORE_MODES);
- for(const factor of FIT_FACTORS)for(const [mi,mode] of modes.entries()){let err=0,ok=true;for(const x of rows){const v=roleStatScore(x.e,x.role,factor,mode);if(v===null||!Number.isFinite(x.torn)||Math.abs(v-x.torn)>1){ok=false;break;}err+=Math.abs(v-x.torn);}
-  if(ok&&(!best||err<best.err||(err===best.err&&Math.abs(factor-1)<Math.abs(best.factor-1))||(err===best.err&&factor===best.factor&&mi<best.mi)))best={factor,mode,err,mi,n:rows.length};}
- if(best)delete best.mi;return best;}
+// The documented variant that matches the most employees (then the smallest total gap).
+function bestDocumented(rows){let best=DOCUMENTED_FITS[0],score=null;for(const f of DOCUMENTED_FITS){let hit=0,err=0;for(const x of rows){const v=roleStatScore(x.e,x.role,f[0],f[1],f[2]);if(v===null)continue;const d=Math.abs(v-x.torn);if(d<=1)hit++;err+=d;}if(!score||hit>score[0]||(hit===score[0]&&err<score[1])){best=f;score=[hit,err];}}return best;}
+// Documented variants need one comparable employee; a free fit needs at least 3.
+function fitScores(rows){if(!Array.isArray(rows)||!rows.length)return null;const tryFit=(factor,mode,sub)=>{let err=0;for(const x of rows){const v=roleStatScore(x.e,x.role,factor,mode,sub);if(v===null||!Number.isFinite(x.torn)||Math.abs(v-x.torn)>1)return null;err+=Math.abs(v-x.torn);}return {factor,mode,sub,err,n:rows.length};};
+ let best=null;for(const [f,m,sb] of DOCUMENTED_FITS){const r=tryFit(f,m,sb);if(r&&(!best||r.err<best.err))best=r;}if(best)return {...best,documented:true,bus2110:best.factor===BUS2110};if(rows.length<3)return null;
+ const modes=Object.keys(SCORE_MODES);for(const factor of FIT_FACTORS)for(const mode of modes)for(const sub of [true,false]){const r=tryFit(factor,mode,sub);if(r&&(!best||r.err<best.err))best=r;}
+ return best?{...best,documented:false,bus2110:false}:null;}
 // Largest gap tolerated in "minimum" mode, where Torn scores everyone at or above this model.
 const LOWER_BOUND_GAP=6;
-// Per-train gain is NOT in Torn's documentation. Torn's catalogue lists each position's
-// *daily* working-stat gains (from working the job), which are a different thing.
-// The +50 primary / +25 secondary per train is the assumption carried over from 4.0.0;
-// it is shown to the director as an assumption, never as a Torn figure.
+// Per-train gain: +50 primary / +25 secondary (Torn wiki, Company). Torn's catalogue lists each
+// position's *daily* working-stat gains (from working the job), which are a different thing.
+// A measurement from the director's own logs replaces it when 3+ samples agree.
 const TRAIN_GAIN={primary:50,secondary:25,measured:0};
 const TRAIN_ASSUMED={primary:50,secondary:25};
 // Measures the per-train gain from the director's own records: an employee's stats at the last
@@ -192,19 +203,19 @@ function measureTrainGain(history,uses,gains=category.gains,roles=R){const rows=
 function applyTrainGain(m){const ok=m&&m.n>=3&&m.samples.every(x=>Math.abs(x.primary-m.primary)<=0.2*Math.abs(m.primary)&&Math.abs(x.secondary-m.secondary)<=0.2*Math.abs(m.secondary))&&m.primary>0&&m.secondary>=0;
  Object.assign(TRAIN_GAIN,ok?{primary:Math.round(m.primary),secondary:Math.round(m.secondary),measured:m.n}:{...TRAIN_ASSUMED,measured:0});return ok;}
 function trainedStats(e,role,n){const r=R[roleName(role)],s=employeeStats(e);if(!r||!Number.isInteger(n)||n<0||!Number.isFinite(s[r[2]])||!Number.isFinite(s[r[3]]))return null;return {...s,[r[2]]:s[r[2]]+TRAIN_GAIN.primary*n,[r[3]]:s[r[3]]+TRAIN_GAIN.secondary*n};}
-// GK house rule: hold new hires for 3 days. Published director tools use the same hold;
-// Torn's documentation does not state it, so it is labelled as a house rule, not a game limit.
+// Torn locks director trains for a new hire for 72 hours ("Recruit" status, Torn wiki); GK keeps the
+// same 3-day hold. days_in_company counts whole days, so under 3 means still a recruit.
 const NEW_HIRE_HOLD_DAYS=3;
 function trainingPlan(m,staff){
  const reported=num(m.trains),B=reported===null?0:Math.min(20,Math.max(0,Math.floor(reported)));
  const ret={allocations:[],bank:B,known:reported!==null,used:0,gain:0,excluded:[]};if(!staff.check?.ok)return ret;
- const opts=[];for(const e of m.employees){const label=e.name||String(e.id),role=roleName(e.position),r=R[role],before=roleStatScore(e,role,staff.check.factor,staff.check.mode),days=pick(e,'days_in_company');
+ const opts=[];for(const e of m.employees){const label=e.name||String(e.id),role=roleName(e.position),r=R[role],before=roleStatScore(e,role,staff.check.factor,staff.check.mode,staff.check.sub),days=pick(e,'days_in_company');
   const skip=reason=>ret.excluded.push({name:label,reason});
   if(!r||before===null){skip('Role or working stats not verified.');continue;}
   if(category.tied[role]){skip(role+' requires two stats equally, so the +'+TRAIN_GAIN.primary+'/+'+TRAIN_GAIN.secondary+' split per train is unknown.');continue;}
   if(days===null){skip('Days in company not reported.');continue;}
-  if(days<NEW_HIRE_HOLD_DAYS){skip('Joined '+days+' day(s) ago. Held '+NEW_HIRE_HOLD_DAYS+' days (GK house rule, not a Torn limit).');continue;}
-  const scores=Array.from({length:B+1},(_,n)=>roleStatScore({working_stats:trainedStats(e,role,n)},role,staff.check.factor,staff.check.mode)-before);
+  if(days<NEW_HIRE_HOLD_DAYS){skip('Joined '+days+' day(s) ago. Held '+NEW_HIRE_HOLD_DAYS+' days: Torn locks training for 72 hours after hiring (Recruit status).');continue;}
+  const scores=Array.from({length:B+1},(_,n)=>roleStatScore({position:e.position,working_stats:trainedStats(e,role,n)},role,staff.check.factor,staff.check.mode,staff.check.sub)-before);
   opts.push({name:label,role,scores});
  }
  let dp=Array(B+1).fill(null);dp[0]={g:0,a:[]};for(const o of opts){const next=Array(B+1).fill(null);for(let j=0;j<=B;j++)if(dp[j])for(let n=0;j+n<=B;n++){const g=dp[j].g+o.scores[n];if(!next[j+n]||g>next[j+n].g)next[j+n]={g,a:[...dp[j].a,n]};}dp=next;}
@@ -721,7 +732,7 @@ let trainMeasure=null,apps=null;
 async function loadApplications(){if(busy||!isDirector())return;const t=session;busy=true;drawHeaders();try{await checkTabState();if(session!==t)return;const d=await request('v2/company/applications',key);if(session!==t)return;apps={at:Date.now(),list:Array.isArray(d?.applications)?d.applications:[]};draw();status.textContent=hiringAdvice(apps.list,model,staffing(model)).rows.length+' active application(s) read. Nothing was accepted or declined.';}catch(e){if(t===session)status.textContent=e.message;}finally{if(t===session){busy=false;drawHeaders();}}}
 function hiringBox(a){const box=disclosure(body,'Job applications (hiring help)');if(apps)box.open=true;note(box,'Reads your active applications from Torn (1 API read) and scores each applicant with the same working-stat basis as your staff. Hiring and firing are done by you in Torn.');action(box,apps?'Check applications again':'Check applications',loadApplications);if(!apps)return;
  const h=hiringAdvice(apps.list,model,a);if(!h.rows.length){note(box,'No active applications.');return;}note(box,(h.open===null?'Open seats: unknown.':h.open>0?h.open+' open seat(s).':'No open seats: an applicant only helps if they beat someone you already have.')+(h.basis==='minimum'?' Scores are minimums (see the note above).':h.basis==='fitted'?' Scores use the fit to Torn shown above. (Estimate)':''));
- table(box,['Applicant','Best position','Work points','Verdict'],h.rows.map(r=>[r.name+(r.level!==null?' (lv '+r.level+')':''),r.best?.role||'—',r.best?String(r.best.points):'—',r.verdict]));note(box,'Work points are only one part of effectiveness. A new hire starts without settled-in, merit or education bonuses, and the GK house rule holds training for 3 days.');}
+ const left=x=>{const hrs=Math.floor((x*1000-Date.now())/3600000);return Number.isFinite(hrs)&&x?' · expires in '+(hrs<1?'under 1h':hrs+'h'):'';};table(box,['Applicant','Best position','Work points','Verdict'],h.rows.map(r=>[r.name+(r.level!==null?' (lv '+r.level+')':'')+left(r.expires),r.best?.role||'—',r.best?String(r.best.points):'—',r.verdict]));note(box,'Work points are only one part of effectiveness. A new hire starts without settled-in, merit or education bonuses, and the GK house rule holds training for 3 days.');}
 function clearSession(){apps=null;trainMeasure=null;Object.assign(TRAIN_GAIN,{...TRAIN_ASSUMED,measured:0});backupAt=0;epoch++;clearTimeout(tabTimer);session=null;companyId=null;model=null;observedAt=0;bench=null;history=[];trial=null;trialLog=[];savedTrialRev=0;tlBook=null;tlError='';tlDraftSale=false;tlPicked=null;busy=false;cfg={...defaults};warning='';tab='Today';}
 function lock(msg){clearSession();draw();if(status)status.textContent=msg;}
 function validateRoster(m){return Number.isSafeInteger(number(m.c.employees_hired))&&number(m.c.employees_hired)===m.employees.length&&m.employees.every(e=>idOf(e.id))&&new Set(m.employees.map(e=>idOf(e.id))).size===m.employees.length;}
@@ -857,7 +868,7 @@ function teamScreen(){const box=section(body,'Current seats and safe changes','W
  const d=section(body,'Train after covering buyers','TRAINING');const cap=tlCapacity(tlBook,model.trains,observedAt);if(!cap||!a.check.ok){note(d,'No train allocation: a verified roster, matching scores and a loaded train ledger are required.');return;}
  if(trial){note(d,'Training changes working stats and could spoil the running trial. Wait until it closes.');return;}
  const tr=trainingPlan({...model,trains:cap.free},a);note(d,'Bank now '+cap.now+' · owed to buyers '+cap.owed+' · free for staff '+cap.free+'. Buyers are covered first.');
- note(d,TRAIN_GAIN.measured?'Uses your measured +'+TRAIN_GAIN.primary+' main / +'+TRAIN_GAIN.secondary+' second stat per train (median of '+TRAIN_GAIN.measured+' logged trainings, Torn\'s daily working gains subtracted). (Measured)':'Assumes +'+TRAIN_GAIN.primary+' to the position\'s main stat and +'+TRAIN_GAIN.secondary+' to its second stat per train. Torn does not publish this figure. Log staff training with the employee picked (Trains tab) and the desk measures it after the next close. (Assumption)');
+ note(d,TRAIN_GAIN.measured?'Uses your measured +'+TRAIN_GAIN.primary+' main / +'+TRAIN_GAIN.secondary+' second stat per train (median of '+TRAIN_GAIN.measured+' logged trainings, Torn\'s daily working gains subtracted). (Measured)':'Uses +'+TRAIN_GAIN.primary+' to the position\'s main stat and +'+TRAIN_GAIN.secondary+' to its second stat per train (Torn wiki). Logging staff training with the employee picked lets the desk confirm it from your own stats.');
  const unit=tlUnitValue(tlBook);if(unit!==null&&cap.free>0)note(d,'Your recent train sales average '+money(unit)+' per train. Training staff with '+cap.free+' free train(s) gives up about '+money(unit*cap.free)+' in possible sales.');
  if(tr.allocations.length)table(d,['Employee','Role','Trains','Modelled work pts'],tr.allocations.map(x=>[x.name,x.role,x.units,'+'+x.gain]));else note(d,'No modelled work-point gain within the free trains. Do not spend trains just to follow a recommendation.');
  if(tr.excluded.length){const x=disclosure(d,'Not modelled ('+tr.excluded.length+')');table(x,['Employee','Reason'],tr.excluded.map(v=>[v.name,v.reason]));}}
@@ -897,6 +908,7 @@ function hiringAdvice(list,m,staff){const c=staff?.check||{},hired=number(m?.c?.
  return {open,rows,basis:c.basis||'formula',ok:!!c.ok};}
 // Plain-language account of which working-stat basis the Team tab is using and why.
 function scoreBasisText(a){const c=a?.check||{},n=(a?.audit||[]).length;
+ if(c.basis==='bus2110')return 'Torn\'s numbers match the Torn wiki formula with the director\'s BUS2110 education bonus (employee working stats ×1.2) for all '+n+' employees, so suggestions use it. (Torn wiki)';
  if(c.basis==='fitted')return 'Model fitted to Torn: stats ×'+c.factor+', '+SCORE_MODES[c.mode]+'. This reproduces Torn\'s working-stat score within 1 point for all '+n+' employees, so suggestions use it. Torn does not publish its formula; the fit is re-checked at every refresh. (Estimate)';
  if(c.basis==='minimum')return 'Torn scores every employee '+(c.minGap===c.maxGap?c.maxGap:Math.max(0,c.minGap)+' to '+c.maxGap)+' point(s) above this desk\'s formula, and no single adjustment explains it. The formula is treated as a minimum: a move is shown only if its minimum beats the employee\'s current Torn score by more than 2 points. (Estimate)';
  return '';}
@@ -905,8 +917,8 @@ function salesCheckDetail(list,revenue,at){const raw=(list||[]).map(x=>({name:St
  return {settled:reportWindow(at).settled,lines:raw.length,inCatalogue:raw.filter(x=>own(P,x.name)).length,consistent:raw.filter(x=>x.q!==null&&x.w!==null&&x.p!==null&&x.q*x.p===x.w).length,revenueRead:Number.isFinite(revenue),ratio:Number.isFinite(revenue)&&revenue>0?total/revenue:null};}
 function salesCheckLine(d){if(!d)return 'Sales check: not run';return 'Sales check: read '+(d.settled?'outside':'INSIDE')+' the 17:45–18:20 TCT close window · lines in catalogue '+d.inCatalogue+'/'+d.lines+' · sold value = units × price on '+d.consistent+'/'+d.lines+' · daily income '+(d.revenueRead?'read':'NOT read')+(d.ratio===null?'':' · product sales = '+(d.ratio*100).toFixed(1)+'% of daily income');}
 function workGapLine(a){const by={};for(const x of a?.audit||[])if(x.torn!==null&&x.base!==null&&x.role){(by[x.role]=by[x.role]||[]).push(x.torn-x.base);}
- const parts=Object.entries(by).map(([r,g])=>r+' '+g.sort((p,q)=>p-q).map(d=>(d>0?'+':'')+d).join(' '));return 'Working-stat gap (Torn − formula) by position: '+(parts.length?parts.join(' · '):'none to compare');}
-function workBasisLine(a){const c=a?.check||{};return 'Working-stat basis: '+(c.basis==='fitted'?'fitted · stats ×'+c.factor+', '+SCORE_MODES[c.mode]+' · matches '+c.fit.n+'/'+c.fit.n:c.basis==='minimum'?'formula as minimum (Torn '+(c.minGap>0?'+':'')+c.minGap+' to +'+c.maxGap+' above)':c.ok?'formula matches Torn':'paused');}
+ const parts=Object.entries(by).map(([r,g])=>r+' '+g.sort((p,q)=>p-q).map(d=>(d>0?'+':'')+d).join(' '));return 'Working-stat gap (Torn − plain wiki formula, no bonus) by position: '+(parts.length?parts.join(' · '):'none to compare');}
+function workBasisLine(a){const c=a?.check||{};return 'Working-stat basis: '+(c.basis==='bus2110'?'wiki formula with BUS2110 ×1.2'+(c.sub?', daily gain removed':'')+' · matches '+c.fit.n+'/'+c.fit.n:c.basis==='formula'&&c.fit?'wiki formula'+(c.sub?', daily gain removed':'')+' · matches '+c.fit.n+'/'+c.fit.n:c.basis==='fitted'?'fitted · stats ×'+c.factor+', '+SCORE_MODES[c.mode]+(c.sub?', daily gain removed':'')+' · matches '+c.fit.n+'/'+c.fit.n:c.basis==='minimum'?'formula as minimum (Torn '+(c.minGap>0?'+':'')+c.minGap+' to +'+c.maxGap+' above)':c.ok?'formula matches Torn':'paused');}
 // Diagnostics list which Torn fields arrived. Field names, counts and checks only:
 // no names, IDs, money, stats or ledger entries, so it is safe to paste in faction chat.
 // (Gaps are listed by position, and the sales check as a percentage.)
@@ -918,7 +930,7 @@ function diagnosticLines(m,info={}){const has=(o,k)=>{const v=k.split('.').reduc
   check('Employee',(m.employees||[])[0],['position','wage','days_in_company','manual_labor','intelligence','endurance','effectiveness.working_stats','effectiveness.total','effectiveness.addiction','effectiveness.inactivity']),
   check('Stock line',m.rawStock,['in_stock','on_order','price','cost','rrp','sold_amount','sold_worth']),
   'Storage figure: '+(Number.isFinite(m.storage)?'read · stock held is '+Math.round(storageBasis(m).share*100)+'% of it'+(storageBasis(m).basis==='free'?' (so it is free space, not capacity)':''):'not read')+' · train bank: '+(bankCapCheck(m).read?bankCapCheck(m).bank+(bankCapCheck(m).exceeded?' (ABOVE the assumed 20 cap)':' (assumed cap 20)'):'not read'),
-  'Per-train gain: '+(TRAIN_GAIN.measured?'measured +'+TRAIN_GAIN.primary+'/+'+TRAIN_GAIN.secondary+' from '+TRAIN_GAIN.measured+' logs':'assumed +'+TRAIN_ASSUMED.primary+'/+'+TRAIN_ASSUMED.secondary+(info.trainSamples?' · '+info.trainSamples+' measurement(s) so far':''))];}
+  'Per-train gain: '+(TRAIN_GAIN.measured?'measured +'+TRAIN_GAIN.primary+'/+'+TRAIN_GAIN.secondary+' from '+TRAIN_GAIN.measured+' logs':'wiki +'+TRAIN_ASSUMED.primary+'/+'+TRAIN_ASSUMED.secondary+(info.trainSamples?' · '+info.trainSamples+' measurement(s) so far':''))];}
 function diagnosticsBox(parent){const d=disclosure(parent,'Diagnostics (safe to share)');const lines=diagnosticLines(model,{staff:staffing(model),recorded:recordedThisWeek(),trainSamples:trainMeasure?.n||0});for(const l of lines)note(d,l);note(d,'Field names, counts, gaps by position and percentages only. No names, IDs, money or ledger entries.');action(d,'Copy diagnostics',()=>copyText(lines.join('\n')));}
 function downloadText(text,name,type='application/json'){assertDirector(session,companyId);const url=URL.createObjectURL(new Blob([text],{type})),a=el('a',null,document.body);a.href=url;a.download=name;a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);}
 async function copyText(text){try{await navigator.clipboard.writeText(text);status.textContent='Copied.';}catch{const f=el('textarea',null,body);f.readOnly=true;f.value=text;f.focus();f.select();status.textContent='Select and copy the text.';}}

@@ -74,7 +74,7 @@ test('training plan only spends uncommitted trains and reports exclusions with r
   const plan = t.trainingPlan(m, staff);
   assert.ok(plan.used <= 3);
   assert.ok(plan.allocations.every(x => x.name === 'A'));
-  assert.match(plan.excluded.find(x => x.name === 'B').reason, /house rule/i);
+  assert.match(plan.excluded.find(x => x.name === 'B').reason, /72 hours/);
 });
 
 test('service industry with no stock says there is nothing to order', () => {
@@ -263,7 +263,7 @@ test('a hidden company-wide stat boost is fitted only when it reproduces Torn fo
   assert.equal(r.check.basis, 'fitted');
   for (const a of r.audit) assert.ok(Math.abs(a.torn - a.score) <= 1, 'fitted model within 1 of Torn');
   assert.match(t.scoreBasisText(r), /fitted to Torn/);
-  assert.match(t.workGapLine(r), /^Working-stat gap \(Torn − formula\) by position: /);
+  assert.match(t.workGapLine(r), /^Working-stat gap \(Torn − plain wiki formula, no bonus\) by position: /);
   assert.doesNotMatch(t.workGapLine(r) + t.workBasisLine(r), /\bA\b|\bB\b/, 'no employee names');
 });
 
@@ -380,4 +380,33 @@ test('hiring help scores applicants with the staff basis and compares the weakes
   assert.equal(withSeat.open, 1);
   assert.match(withSeat.rows[0].verdict, /^Could fill an open seat; beats your weakest/);
   assert.match(withSeat.rows[1].verdict, /Not better/, 'only as many seat suggestions as open seats');
+});
+
+// Torn wiki (Company), reference [3]: a Driver with BUS2110, daily gain removed, scores
+// 90 + floor(5*log2(1.2*(133447-63)/57500)) + floor(5*log2(1.2*(64487-32)/28750)) = 104.
+test('working-stat formula reproduces the Torn wiki worked example', () => {
+  const t = load();
+  t.loadCatalog({ companies: { 99: { name: 'Wiki Example', positions: { Driver: { man_required: 28750, int_required: 0, end_required: 57500, man_gain: 32, int_gain: 0, end_gain: 63, special_ability: 'None' } }, stock: {} } } }, 99);
+  const e = { id: 1585625, name: 'Example', position: 'Driver', manual_labor: 64487, intelligence: 70968, endurance: 133447 };
+  assert.equal(t.roleStatScore(e, 'Driver', 1.2, 'floor-each', true), 104);
+  assert.equal(t.roleStatScore(e, 'Driver'), 101, 'plain formula, no bonus');
+});
+
+test('a director BUS2110 bonus is recognised as documented, not as a free fit', () => {
+  const t = candle();
+  const staff = [
+    employee(1, 'A', 'Quality Controller', [0, 2600, 1900]),
+    employee(2, 'B', 'Sales Assistant', [1700, 0, 3100]),
+    employee(3, 'C', 'Sales Assistant', [2300, 0, 2600]),
+    employee(4, 'D', 'Trainer', [2500, 2900, 0]),
+  ];
+  for (const e of staff) e.effectiveness.working_stats = t.roleStatScore(e, e.position, 1.2, 'floor-each', true);
+  const r = t.staffing({ employees: staff, c: { employees_hired: 4 } });
+  assert.equal(r.check.ok, true);
+  assert.equal(r.check.basis, 'bus2110');
+  assert.match(t.scoreBasisText(r), /BUS2110/);
+  assert.match(t.workBasisLine(r), /BUS2110 ×1\.2, daily gain removed · matches 4\/4/);
+  // Gaps against the plain formula look like the live report: 1-4 points, Torn always higher.
+  const gaps = staff.map(e => e.effectiveness.working_stats - t.roleStatScore(e, e.position));
+  for (const g of gaps) assert.ok(g >= 1 && g <= 4, 'gap ' + g);
 });
