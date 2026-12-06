@@ -452,3 +452,96 @@ test('the first settled reading of a close is kept; later setting changes do not
   const s = t.closesSummary([old], Date.UTC(2026, 11, 6, 22));
   assert.deepEqual([s.saved, s.usable, s.changed], [1, 0, 1]);
 });
+
+test('profit tracker keeps this week by day, months by week, years by month, older years as totals', () => {
+  const t = candle();
+  const days = [];
+  for (let d = Date.UTC(2026, 9, 20); d <= Date.UTC(2026, 11, 6); d += 86400000) days.push(new Date(d).toISOString().slice(0, 10));
+  const row = (day, extra = {}) => ({ reportDay: day, reportSettled: true, at: Date.parse(day + 'T19:00:00Z'), revenue: 1000, cost: 400, profit: 300, ...extra });
+  const hist = days.map(d => row(d, d === '2026-12-02' ? { cost: null, profit: null } : {}));
+  const now = Date.UTC(2026, 11, 6, 20); // Sunday after the close
+  assert.equal(t.weekStart('2026-12-06'), '2026-11-30');
+  const L = t.profitUpdate(null, hist, now);
+  assert.deepEqual(Object.keys(L.days).sort(), ['2026-11-30', '2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04', '2026-12-05', '2026-12-06']);
+  assert.deepEqual(Object.keys(L.months), ['2026-10']);
+  assert.equal(L.months['2026-10'].n, 12);
+  assert.equal(L.weeks['2026-11|2026-10-26'].n, 1); // 1 Nov, the November part of a week that began in October
+  const all = [...Object.values(L.days).map(x => x.sales), ...Object.values(L.weeks).map(x => x.sales), ...Object.values(L.months).map(x => x.sales)].reduce((a, b) => a + b, 0);
+  assert.equal(all, hist.length * 1000);
+  // Week view: every close this week, the week total (gross known on 6 of 7) and last week.
+  const w = t.profitView(L, 'week', { '2026-12-02': 500000, '2026-11-20': 7 }, now);
+  assert.equal(w.rows.length, 7);
+  assert.deepEqual([w.total.b.n, w.total.b.sales, w.total.b.gN, w.total.b.gross, w.total.train], [7, 7000, 6, 3600, 500000]);
+  assert.equal(w.before.b.n, 7);
+  const cells = t.profitCells(w.total);
+  assert.match(cells[2], /6\/7 closes/);
+  assert.equal(cells[5], 'Unknown');
+  assert.deepEqual(t.profitCells(w.rows[0]).slice(1), ['$1,000', '$600', '$300', '$0', '$300']);
+  // Month view: December so far, and November complete.
+  const m = t.profitView(L, 'month', null, now);
+  assert.equal(m.total.b.n, 6);
+  assert.equal(m.before.b.n, 30);
+  assert.equal(m.earlier.length, 0); // earlier months now live in the year view
+  // Reading the same closes again changes nothing.
+  assert.deepEqual(t.profitUpdate(L, hist, now), L);
+  // Monday's close starts a new week: last week folds into two month parts.
+  const now2 = Date.UTC(2026, 11, 7, 20), L2 = t.profitUpdate(L, [...hist, row('2026-12-07')], now2);
+  assert.deepEqual(Object.keys(L2.days), ['2026-12-07']);
+  assert.equal(L2.weeks['2026-11|2026-11-30'].n, 1);
+  assert.equal(L2.weeks['2026-12|2026-11-30'].n, 6);
+  const m2 = t.profitView(L2, 'month', null, now2);
+  assert.equal(m2.rows.length, 2);
+  assert.equal(m2.total.b.n, 7);
+  assert.equal(t.profitView(L2, 'week', null, now2).before.b.n, 7);
+  // Year view: each month of this year from wherever it is stored, then this year and last year.
+  const y = t.profitView(L, 'year', null, now);
+  // Months are listed from the first tracked close (20 Oct), and coverage counts from it too.
+  assert.equal(L.since, '2026-10-20');
+  assert.equal(y.rows.length, 3);
+  assert.deepEqual(y.rows.map(r => r.b.n), [12, 30, 6]); // October (month total), November (weeks + 30 Nov), December so far
+  assert.match(y.rows[2].label, /so far/);
+  assert.deepEqual(y.rows.map(r => r.note), ['', '', '']);
+  assert.deepEqual([y.total.b.n, y.total.b.sales, y.total.note], [48, 48000, '']);
+  assert.equal(y.before.note, 'before tracking began');
+  // Months are kept for this year and last year; older months fold into year totals.
+  const B = { n: 1, sales: 1, gross: 0, gN: 0, net: 0, nN: 0 };
+  const many = { v: 1, days: {}, weeks: {}, months: {} };
+  for (const yr of ['2023', '2024', '2025']) for (let i = 1; i <= 12; i++) many.months[yr + '-' + String(i).padStart(2, '0')] = { ...B };
+  const kept = t.profitUpdate(many, [], now);
+  assert.equal(Object.keys(kept.months).length, 12);
+  assert.ok(Object.keys(kept.months).every(m => m.startsWith('2025')));
+  assert.deepEqual(Object.keys(kept.years).sort(), ['2023', '2024']);
+  assert.equal(kept.years['2023'].n, 12);
+  assert.equal(kept.since, undefined); // no closes seen, so no start date and every month is listed
+  const ky = t.profitView(kept, 'year', null, now);
+  assert.equal(ky.rows.length, 12);
+  assert.equal(ky.before.b.n, 12);
+  assert.deepEqual(ky.earlier.map(r => r.label), ['2024', '2023']);
+});
+
+test('next-star estimate: Sunday reviews, peer lower range, and growth in complete weeks', () => {
+  const t = candle();
+  const bench = Array.from({ length: 11 }, () => ({ n: 0 }));
+  bench[8] = { n: 20, p25: 7000000, median: 9000000, p75: 11000000 };
+  const now = Date.UTC(2026, 11, 7, 12); // Monday
+  assert.equal(t.nextSunday(now), '2026-12-13');
+  assert.equal(t.nextSunday(Date.UTC(2026, 11, 6, 12)), '2026-12-06'); // Sunday before the close
+  assert.equal(t.nextSunday(Date.UTC(2026, 11, 6, 19)), '2026-12-13'); // Sunday after the close
+  assert.equal(t.starEstimate({ rating: 10, weekly: 1, bench, now }).state, 'top');
+  assert.equal(t.starEstimate({ rating: 7, weekly: 6000000, bench: null, now }).state, 'nobench');
+  assert.equal(t.starEstimate({ rating: 6, weekly: 6000000, bench, now }).state, 'thin');
+  const ready = t.starEstimate({ rating: 7, weekly: 7500000, bench, now });
+  assert.deepEqual([ready.state, ready.days], ['ready', 7]);
+  const noTrend = t.starEstimate({ rating: 7, weekly: 6000000, bench, weeks: [{ sales: 6e6 }], now });
+  assert.deepEqual([noTrend.state, noTrend.gap], ['noTrend', 1000000]);
+  const flat = t.starEstimate({ rating: 7, weekly: 6000000, bench, weeks: [{ sales: 6e6 }, { sales: 5.9e6 }, { sales: 5.8e6 }], now });
+  assert.equal(flat.state, 'flat');
+  assert.match(flat.text, /falling/);
+  // 5% a week: 6.0m -> 7.0m needs ln(7/6)/ln(1.05) = 3.16 -> 4 weeks; reviewed on the 4th Sunday.
+  const g = [6e6 / 1.05 ** 2, 6e6 / 1.05, 6e6].map(sales => ({ sales }));
+  const trend = t.starEstimate({ rating: 7, weekly: 6000000, bench, weeks: g, now });
+  assert.deepEqual([trend.state, trend.weeks, trend.date, trend.days, trend.growth], ['trend', 4, '2027-01-03', 28, 5]);
+  // Complete weeks only, with month parts joined back together.
+  const L = { weeks: { '2026-11|2026-11-30': { n: 1, sales: 100 }, '2026-12|2026-11-30': { n: 6, sales: 600 }, '2026-11|2026-11-23': { n: 5, sales: 500 } } };
+  assert.deepEqual(t.profitWeeks(L), [{ week: '2026-11-30', sales: 700 }]);
+});

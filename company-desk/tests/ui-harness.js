@@ -33,7 +33,7 @@ const api = {
     { player: { id: 302, name: 'Applicant Two', level: 12, stats: { manual_labor: 400, intelligence: 900, endurance: 500 } }, message: null, expires_at: 1767225600, status: 'active' } ] },
   'v2/company/snapshot': ['id,name,created_at,days_old,image,type,rating,director_id,employees_hired,employees_capacity,daily_income,daily_customers,weekly_income,weekly_customers,applications_allowed',
     '5,"Magic Test Candles",0,1,,8,6,1,3,10,12600,80,88000,500,1',
-    ...[1, 2, 3, 4, 5, 6].map(i => `${100 + i},"Peer ${i}",0,1,,8,6,9,5,10,1,1,${60000 + i * 10000},1,1`), '200,"Other type",0,1,,2,6,9,5,10,1,1,999999,1,1'].join('\n'),
+    ...[1, 2, 3, 4, 5, 6].map(i => `${100 + i},"Peer ${i}",0,1,,8,6,9,5,10,1,1,${60000 + i * 10000},1,1`), ...[1, 2, 3, 4, 5, 6].map(i => `${300 + i},"Up ${i}",0,1,,8,7,9,5,10,1,1,${80000 + i * 10000},1,1`), '200,"Other type",0,1,,2,6,9,5,10,1,1,999999,1,1'].join('\n'),
 };
 const script = fs.readFileSync(path.join(__dirname, '..', '..', 'gk-company-desk.user.js'), 'utf8');
 
@@ -106,6 +106,22 @@ const script = fs.readFileSync(path.join(__dirname, '..', '..', 'gk-company-desk
   await page.click('#gk-company-desk .gkc-nav button:has-text("Reports")');
   await page.waitForTimeout(150);
   await shot('8-reports-after-sale'); await dump('8-reports-after-sale');
+  await page.click('#gk-company-desk button:has-text("Month · by week")');
+  await page.waitForTimeout(150);
+  await page.$eval('#gk-company-desk .gkc-profit', n => n.scrollIntoView());
+  await shot('9-profit-month'); await dump('9-profit-month');
+  if (!/This month/.test(fs.readFileSync(path.join(out, '9-profit-month.txt'), 'utf8'))) errors.push('month view missing');
+  await page.click('#gk-company-desk .gkc-star button:has-text("Load same-type benchmarks")');
+  await page.waitForFunction(() => /snapshot read/.test(document.getElementById('gk-company-status')?.textContent || ''), null, { timeout: 5000 });
+  await page.waitForTimeout(150);
+  await page.$eval('#gk-company-desk .gkc-star', n => n.scrollIntoView());
+  await shot('11-next-star'); await dump('11-next-star');
+  if (!/to reach the lower range of 7-star/.test(fs.readFileSync(path.join(out, '11-next-star.txt'), 'utf8'))) errors.push('star estimate missing');
+  await page.click('#gk-company-desk button:has-text("Year · by month")');
+  await page.waitForTimeout(150);
+  await page.$eval('#gk-company-desk .gkc-profit', n => n.scrollIntoView());
+  await shot('10-profit-year'); await dump('10-profit-year');
+  if (!/This year/.test(fs.readFileSync(path.join(out, '10-profit-year.txt'), 'utf8'))) errors.push('year view missing');
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
   console.log(JSON.stringify({ errors, horizontalOverflow: overflow }, null, 1));
   await browser.close();
