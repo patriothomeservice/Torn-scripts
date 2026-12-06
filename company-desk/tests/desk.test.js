@@ -453,7 +453,7 @@ test('the first settled reading of a close is kept; later setting changes do not
   assert.deepEqual([s.saved, s.usable, s.changed], [1, 0, 1]);
 });
 
-test('profit tracker keeps this week by day, this and last month by week, older months as totals', () => {
+test('profit tracker keeps this week by day, months by week, years by month, older years as totals', () => {
   const t = candle();
   const days = [];
   for (let d = Date.UTC(2026, 9, 20); d <= Date.UTC(2026, 11, 6); d += 86400000) days.push(new Date(d).toISOString().slice(0, 10));
@@ -481,7 +481,7 @@ test('profit tracker keeps this week by day, this and last month by week, older 
   const m = t.profitView(L, 'month', null, now);
   assert.equal(m.total.b.n, 6);
   assert.equal(m.before.b.n, 30);
-  assert.equal(m.earlier.length, 1);
+  assert.equal(m.earlier.length, 0); // earlier months now live in the year view
   // Reading the same closes again changes nothing.
   assert.deepEqual(t.profitUpdate(L, hist, now), L);
   // Monday's close starts a new week: last week folds into two month parts.
@@ -493,9 +493,28 @@ test('profit tracker keeps this week by day, this and last month by week, older 
   assert.equal(m2.rows.length, 2);
   assert.equal(m2.total.b.n, 7);
   assert.equal(t.profitView(L2, 'week', null, now2).before.b.n, 7);
-  // Only 12 month totals are kept.
+  // Year view: each month of this year from wherever it is stored, then this year and last year.
+  const y = t.profitView(L, 'year', null, now);
+  // Months are listed from the first tracked close (20 Oct), and coverage counts from it too.
+  assert.equal(L.since, '2026-10-20');
+  assert.equal(y.rows.length, 3);
+  assert.deepEqual(y.rows.map(r => r.b.n), [12, 30, 6]); // October (month total), November (weeks + 30 Nov), December so far
+  assert.match(y.rows[2].label, /so far/);
+  assert.deepEqual(y.rows.map(r => r.note), ['', '', '']);
+  assert.deepEqual([y.total.b.n, y.total.b.sales, y.total.note], [48, 48000, '']);
+  assert.equal(y.before.note, 'before tracking began');
+  // Months are kept for this year and last year; older months fold into year totals.
+  const B = { n: 1, sales: 1, gross: 0, gN: 0, net: 0, nN: 0 };
   const many = { v: 1, days: {}, weeks: {}, months: {} };
-  for (let i = 0; i < 20; i++) many.months['2025-' + String((i % 12) + 1).padStart(2, '0')] = { n: 1, sales: 1, gross: 0, gN: 0, net: 0, nN: 0 };
-  for (let i = 1; i <= 8; i++) many.months['2024-' + String(i).padStart(2, '0')] = { n: 1, sales: 1, gross: 0, gN: 0, net: 0, nN: 0 };
-  assert.equal(Object.keys(t.profitUpdate(many, [], now).months).length, 12);
+  for (const yr of ['2023', '2024', '2025']) for (let i = 1; i <= 12; i++) many.months[yr + '-' + String(i).padStart(2, '0')] = { ...B };
+  const kept = t.profitUpdate(many, [], now);
+  assert.equal(Object.keys(kept.months).length, 12);
+  assert.ok(Object.keys(kept.months).every(m => m.startsWith('2025')));
+  assert.deepEqual(Object.keys(kept.years).sort(), ['2023', '2024']);
+  assert.equal(kept.years['2023'].n, 12);
+  assert.equal(kept.since, undefined); // no closes seen, so no start date and every month is listed
+  const ky = t.profitView(kept, 'year', null, now);
+  assert.equal(ky.rows.length, 12);
+  assert.equal(ky.before.b.n, 12);
+  assert.deepEqual(ky.earlier.map(r => r.label), ['2024', '2023']);
 });

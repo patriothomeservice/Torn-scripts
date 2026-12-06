@@ -609,10 +609,11 @@ function tlIncome(b,now=Date.now(),days=7){const from=tlDay(now-(days-1)*8640000
 // Profit tracker, stored compactly per director and company. Days are TCT close dates. Daily rows are
 // kept only for the current Monday-Sunday week; finished weeks fold into week totals (a week that
 // crosses a month boundary becomes two parts, so every month adds up exactly). Week totals are kept for
-// this month and last month; older ones fold into month totals, the last 12 of which are kept.
+// this month and last month; older ones fold into month totals, kept for this calendar year and last
+// year; older months fold into year totals (the last 10 years are kept).
 // Gross profit = sales - stock replacement cost of the units sold. Net also takes off wages and ads.
 // Train receipts are not stored here: they are read live from the train ledger, which keeps every payment.
-const PROFIT_MONTHS=12;
+const PROFIT_YEARS=10;
 function dayAdd(d,n){return isoDay(Date.parse(d+'T00:00:00Z')+n*86400000);}
 function weekStart(d){const t=Date.parse(d+'T00:00:00Z');return isoDay(t-((new Date(t).getUTCDay()+6)%7)*86400000);}
 function monthBefore(m){const [y,mo]=m.split('-').map(Number);return mo===1?(y-1)+'-12':y+'-'+String(mo-1).padStart(2,'0');}
@@ -624,28 +625,38 @@ function profitAdd(a,x){const b=profitBucket(x);if(!a)return b;for(const k of ['
 function profitFold(L,now=Date.now()){const last=reportWindow(now).day,cur=weekStart(last),keep=monthBefore(last.slice(0,7));
  for(const d of Object.keys(L.days))if(weekStart(d)<cur){const k=d.slice(0,7)+'|'+weekStart(d);L.weeks[k]=profitAdd(L.weeks[k],L.days[d]);delete L.days[d];}
  for(const k of Object.keys(L.weeks)){const m=k.slice(0,7);if(m<keep){L.months[m]=profitAdd(L.months[m],L.weeks[k]);delete L.weeks[k];}}
- for(const m of Object.keys(L.months).sort().slice(0,-PROFIT_MONTHS))delete L.months[m];return L;}
+ const lastYear=String(Number(last.slice(0,4))-1);for(const m of Object.keys(L.months))if(m.slice(0,4)<lastYear){const y=m.slice(0,4);L.years[y]=profitAdd(L.years[y],L.months[m]);delete L.months[m];}
+ for(const y of Object.keys(L.years).sort().slice(0,-PROFIT_YEARS))delete L.years[y];return L;}
 // Seeds once from saved closes, then records each new close (the same reading the report history keeps).
-function profitUpdate(old,history,now=Date.now()){const ok=old&&old.v===1&&old.days&&old.weeks&&old.months,L=ok?{v:1,days:{...old.days},weeks:{...old.weeks},months:{...old.months}}:{v:1,days:{},weeks:{},months:{}};
+function profitUpdate(old,history,now=Date.now()){const ok=old&&old.v===1&&old.days&&old.weeks&&old.months,L=ok?{v:1,days:{...old.days},weeks:{...old.weeks},months:{...old.months},years:{...(old.years||{})}}:{v:1,days:{},weeks:{},months:{},years:{}};
  const cur=weekStart(reportWindow(now).day);
- for(const h of Array.isArray(history)?history:[]){const x=profitDay(h);if(!x)continue;if(!ok||(weekStart(h.reportDay)>=cur))L.days[h.reportDay]=x;}
+ if(ok&&/^\d{4}-\d{2}-\d{2}$/.test(old.since||''))L.since=old.since;
+ for(const h of Array.isArray(history)?history:[]){const x=profitDay(h);if(!x)continue;if(!ok||(weekStart(h.reportDay)>=cur))L.days[h.reportDay]=x;if(!L.since||h.reportDay<L.since)L.since=h.reportDay;}
  return profitFold(L,now);}
 function profitRange(byDay,from,to){if(!byDay)return null;let n=0;for(const [d,v] of Object.entries(byDay))if(d>=from&&d<=to)n+=v;return n;}
 function profitLabel(d){return new Date(d+'T12:00:00Z').toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short',timeZone:'UTC'});}
 function spanLabel(a,b){const f=d=>new Date(d+'T12:00:00Z').toLocaleDateString('en-GB',{day:'numeric',month:'short',timeZone:'UTC'});return a===b?f(a):f(a)+' – '+f(b);}
 function monthLabel(m){return new Date(m+'-15T12:00:00Z').toLocaleDateString('en-GB',{month:'long',year:'numeric',timeZone:'UTC'});}
-// kind 'week': each close this week, then week totals. kind 'month': each week of this month, then month totals.
+// kind 'week': each close this week, then week totals. 'month': each week of this month, then month totals.
+// 'year': each month of this calendar year, then year totals, with earlier years as totals.
 function profitView(L,kind,byDay=null,now=Date.now()){const last=reportWindow(now).day,today=isoDay(now),cur=weekStart(last),m=last.slice(0,7),pm=monthBefore(m),rows=[];
- const span=(a,z)=>Math.round((Date.parse(z)-Date.parse(a))/86400000)+1,line=(label,b,from,to,note='',closeTo=to)=>({label,note:note||(b&&b.n&&b.n<span(from,closeTo)?b.n+' of '+span(from,closeTo)+' closes recorded':''),b:b||null,train:profitRange(byDay,from,to),from,to});
+ // Coverage counts closes from the first one the tracker holds, so a new tracker is not measured against the whole year.
+ const since=L?.since||null,span=(a,z)=>Math.round((Date.parse(z)-Date.parse(a))/86400000)+1,line=(label,b,from,to,note='',closeTo=to)=>{const a=since&&since>from?since:from,early=since&&since>closeTo;
+  return {label,note:note||(early&&!b?'before tracking began':b&&b.n&&!early&&b.n<span(a,closeTo)?b.n+' of '+span(a,closeTo)+' closes recorded':''),b:b||null,train:profitRange(byDay,from,to),from,to};};
  const days=Object.keys(L?.days||{}).sort(),weeks=Object.entries(L?.weeks||{});
  const sumOf=list=>list.reduce((a,x)=>profitAdd(a,x),null);
- if(kind==='week'){for(let d=cur;d<=last;d=dayAdd(d,1))rows.push(line(profitLabel(d),L?.days?.[d]?profitBucket(L.days[d]):null,d,d,L?.days?.[d]?'':'not recorded'));
+ // A month's total wherever its parts are stored (each close lives in exactly one place).
+ const monthSum=x=>sumOf([...(L?.months?.[x]?[L.months[x]]:[]),...weeks.filter(([k])=>k.startsWith(x+'|')).map(([,b])=>b),...days.filter(d=>d.startsWith(x)).map(d=>L.days[d])]);
+ if(kind==='year'){const y=last.slice(0,4),py=String(Number(y)-1),first=since&&since.slice(0,7)>y+'-01'?since.slice(0,7):y+'-01';for(let x=first;x<=m;x=dayAdd(monthEnd(x),1).slice(0,7)){const live=x===m;rows.push(line(monthLabel(x)+(live?' (so far)':''),monthSum(x),x+'-01',live?today:monthEnd(x),'',live?last:monthEnd(x)));}
+  const yearSum=yy=>sumOf([...(L?.years?.[yy]?[L.years[yy]]:[]),...Array.from({length:12},(_,i)=>yy+'-'+String(i+1).padStart(2,'0')).map(monthSum).filter(Boolean)]);
+  return {rows,total:line('This year',yearSum(y),y+'-01-01',today,'',last),before:line('Last year',yearSum(py),py+'-01-01',py+'-12-31'),earlier:Object.keys(L?.years||{}).filter(x=>x<py).sort().reverse().map(x=>line(x,L.years[x],x+'-01-01',x+'-12-31'))};}
+ if(kind==='week'){for(let d=cur;d<=last;d=dayAdd(d,1))rows.push(line(profitLabel(d),L?.days?.[d]?profitBucket(L.days[d]):null,d,d));
   const prev=dayAdd(cur,-7);return {rows,total:line('This week',sumOf(days.map(d=>L.days[d])),cur,today,'',last),before:line('Last week',sumOf(weeks.filter(([k])=>k.slice(8)===prev).map(([,b])=>b)),prev,dayAdd(prev,6)),earlier:[]};}
  for(const [k,b] of weeks.filter(([k])=>k.startsWith(m+'|')).sort(([a],[b])=>a.localeCompare(b))){const w=k.slice(8),from=w<m+'-01'?m+'-01':w,to=dayAdd(w,6)>monthEnd(m)?monthEnd(m):dayAdd(w,6);rows.push(line(spanLabel(from,to),b,from,to));}
  const live=days.filter(d=>d.startsWith(m));{const from=cur<m+'-01'?m+'-01':cur;rows.push(line(spanLabel(from,last)+' (this week)',sumOf(live.map(d=>L.days[d])),from,today,'',last));}
  const monthTotal=sumOf([...weeks.filter(([k])=>k.startsWith(m+'|')).map(([,b])=>b),...live.map(d=>L.days[d])]);
  const prevTotal=sumOf([...weeks.filter(([k])=>k.startsWith(pm+'|')).map(([,b])=>b),...days.filter(d=>d.startsWith(pm)).map(d=>L.days[d])]);
- return {rows,total:line('This month',monthTotal,m+'-01',today,'',last),before:line('Last month',prevTotal,pm+'-01',monthEnd(pm)),earlier:Object.keys(L?.months||{}).sort().reverse().map(x=>line(monthLabel(x),L.months[x],x+'-01',monthEnd(x)))};}
+ return {rows,total:line('This month',monthTotal,m+'-01',today,'',last),before:line('Last month',prevTotal,pm+'-01',monthEnd(pm)),earlier:[]};}
 // One table row: gross/net are marked when some closes lacked a stock cost; totals add train receipts.
 function profitCells(r){const b=r.b;if(!b||!b.n)return [r.label,r.note||'not recorded','—','—',r.train===null?'—':money(r.train),r.train?money(r.train)+' (trains only)':'—'];
  const part=(v,k)=>b[k]===b.n?money(v):b[k]?money(v)+' ('+b[k]+'/'+b.n+' closes)':'Unknown';const tot=b.nN===b.n?(r.train===null?money(b.net):money(b.net+r.train)):'Unknown';
@@ -774,7 +785,7 @@ function storeSet(k,v){try{if(hasGM()){const r=v===null?(typeof GM_deleteValue==
 async function loadSavedKey(){if(savedKey===null){const v=await storeGet(KEY_STORE);savedKey=validKey(v)?v:'';}return savedKey;}
 function storeKey(k){savedKey=validKey(k)?k:'';storeSet(KEY_STORE,savedKey||null);}
 const renewKey=()=>[savedKey,key,PDA_KEY].find(validKey)||'';
-async function autoConnect(){if(bgBusy&&busy)clearSession();storeGet(BG_STORE).then(v=>{bgPref=v!=='0';},()=>{});storeGet(PROFIT_KIND).then(v=>{if(v==='week'||v==='month')profitKind=v;},()=>{});if(session||busy||!root?.isConnected)return;if(await storeGet(AUTO_STORE)==='0')return;const k=(await loadSavedKey())||[key,PDA_KEY].find(validKey);if(validKey(k)&&!session&&!busy&&root?.isConnected)await connect(k,{auto:true});}
+async function autoConnect(){if(bgBusy&&busy)clearSession();storeGet(BG_STORE).then(v=>{bgPref=v!=='0';},()=>{});storeGet(PROFIT_KIND).then(v=>{if(v==='week'||v==='month'||v==='year')profitKind=v;},()=>{});if(session||busy||!root?.isConnected)return;if(await storeGet(AUTO_STORE)==='0')return;const k=(await loadSavedKey())||[key,PDA_KEY].find(validKey);if(validKey(k)&&!session&&!busy&&root?.isConnected)await connect(k,{auto:true});}
 // Daily close, recorded in the background: once per TCT day, after the close has settled, while a
 // Torn tab is in front and the desk is closed. Same reads and checks as opening the desk (about 4
 // calls), then the session is dropped. Never changes anything in Torn. Off: Reports > Preferences.
@@ -951,11 +962,11 @@ function peerPosition(b,stars,own){if(!Array.isArray(b)||!Number.isInteger(stars
  return parts.join(' ');}
 function profitBox(box,inc){const w=cls('div','gkc-profit',null,box);el('h4','Profit tracker',w);
  const v=profitView(profit,profitKind,inc?inc.byDay:null),row=r=>profitCells(r);
- const bar=el('div',null,w);for(const [k,label] of [['week','Week · by day'],['month','Month · by week']]){const b=action(bar,label,()=>{profitKind=k;storeSet(PROFIT_KIND,k);draw();},profitKind===k?'primary':'secondary');b.setAttribute('aria-pressed',String(profitKind===k));}
+ const bar=el('div',null,w);for(const [k,label] of [['week','Week · by day'],['month','Month · by week'],['year','Year · by month']]){const b=action(bar,label,()=>{profitKind=k;storeSet(PROFIT_KIND,k);draw();},profitKind===k?'primary':'secondary');b.setAttribute('aria-pressed',String(profitKind===k));}
  if(!profit){note(w,'No profit records yet. They start with the next close the desk reads (around 18:00 TCT).');return;}
- table(w,[profitKind==='week'?'Close (TCT)':'Week','Sales','Gross profit','Net','Train $ received','Net + trains'],[...v.rows.map(row),row(v.total),row(v.before)]);
- if(v.earlier.length){const d=disclosure(w,'Earlier months (totals)');table(d,['Month','Sales','Gross profit','Net','Train $ received','Net + trains'],v.earlier.map(row));}
- note(w,'Gross profit is sales minus the stock replacement cost of what sold. Net also takes off wages and advertising as read at each close. Train $ received is from your train ledger by payment date. "Not recorded" means the desk did not read that close; open it once a day or keep automatic recording on. Only this week is kept day by day; earlier weeks are kept as week totals for this month and last month, then as month totals for a year.');
+ table(w,[{week:'Close (TCT)',month:'Week',year:'Month'}[profitKind]||'Period','Sales','Gross profit','Net','Train $ received','Net + trains'],[...v.rows.map(row),row(v.total),row(v.before)]);
+ if(v.earlier.length){const d=disclosure(w,'Earlier years (totals)');table(d,['Year','Sales','Gross profit','Net','Train $ received','Net + trains'],v.earlier.map(row));}
+ note(w,'Gross profit is sales minus the stock replacement cost of what sold. Net also takes off wages and advertising as read at each close. Train $ received is from your train ledger by payment date. "Not recorded" means the desk did not read that close; open it once a day or keep automatic recording on. Only this week is kept day by day; earlier weeks are kept as week totals for this month and last month, months as totals for this year and last year, and older years as year totals.');
  action(w,'Export this view (CSV)',()=>downloadText(['Period,Sales,Gross profit,Net,Train received,Net plus trains',...[...v.rows,v.total,v.before,...v.earlier].map(r=>{const b=r.b,ok=b&&b.n;return [r.label+(r.note?' ('+r.note+')':''),ok?b.sales:'',ok&&b.gN===b.n?b.gross:'',ok&&b.nN===b.n?b.net:'',r.train??'',ok&&b.nN===b.n?b.net+(r.train||0):''].map(x=>/[",]/.test(String(x))?'"'+String(x).replace(/"/g,'""')+'"':x).join(',');})].join('\r\n'),'gk-company-'+companyId+'-profit-'+profitKind+'.csv','text/csv'));}
 function reports(){const box=section(body,'Operating picture','REPORTS');const ads=advertisingAdvice(model,history,cfg,pricingAdvice(model,history,cfg,trial),trial,Date.now(),trialLog);const inc=tlBook?tlIncome(tlBook):null,wk=inc&&tlIncome(tlBook,Date.now(),30);
  table(box,['Metric','Amount'],[['Reported daily company income',money(model.revenue)],['Current daily payroll',money(model.payroll)],['Daily advertising',money(model.ad)],['Estimated stock replacement cost',money(model.cost)],['Gross profit (sales minus stock cost)',Number.isFinite(model.revenue)&&Number.isFinite(model.cost)?money(model.revenue-model.cost):'Unknown (stock cost unknown)'],['Estimated company net after listed costs',money(model.profit)],

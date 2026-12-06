@@ -23,11 +23,12 @@ Offline tests prove the logic does what it says. They do not prove every Torn in
 - **Gross profit** in the Operating picture: sales minus the stock replacement cost of what sold. It shows *Unknown* when a product's cost is unknown (for example manufactured or service lines), rather than assuming zero.
 - **Profit tracker** (Reports), with a toggle:
   - *Week · by day*: each close this week (Monday to Sunday, by TCT close date), the week total, and last week's total;
-  - *Month · by week*: each week of this month, the month total, and last month's total; earlier months are listed as totals.
+  - *Month · by week*: each week of this month, the month total, and last month's total;
+  - *Year · by month*: each month of this calendar year, the year total, and last year's total; earlier years are listed as totals.
   - Columns: sales, gross profit, net (after wages and advertising), train $ received, and net + trains.
   - Missing closes are shown as *not recorded*, and totals say how many closes they cover. A total that includes a close with unknown cost says so.
   - *Export this view (CSV)*.
-- **Compact storage.** Only this week is stored day by day. Finished weeks are folded into week totals, kept for this month and last month. A week that crosses a month boundary is split, so each month adds up exactly. Older weeks are folded into month totals, kept for 12 months. Train money is not stored again; it is read from the train ledger, which keeps every payment. The tracker is seeded once from the closes already saved on the device.
+- **Compact storage.** Only this week is stored day by day. Finished weeks are folded into week totals, kept for this month and last month. A week that crosses a month boundary is split, so each month adds up exactly. Older weeks are folded into month totals, kept for this calendar year and last year. Older months are folded into year totals, kept for 10 years. Train money is not stored again; it is read from the train ledger, which keeps every payment. The tracker is seeded once from the closes already saved on the device.
 
 ## 4.3.0 changes
 

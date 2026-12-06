@@ -14,7 +14,7 @@ For Grassy Knoll [14821] directors. About five minutes a day.
    - *Reported*: Torn's number.
    - *Your ledger / Your reports*: what you recorded on this device.
    - *Estimate*: the desk's own model.
-4. **Track profit in Reports, Profit tracker.** Tap *Week · by day* or *Month · by week*. Gross profit is sales minus stock cost; net also takes off wages and ads; *Net + trains* adds the train payments you logged. A close the desk did not read shows as *not recorded*.
+4. **Track profit in Reports, Profit tracker.** Tap *Week · by day*, *Month · by week* or *Year · by month*. Gross profit is sales minus stock cost; net also takes off wages and ads; *Net + trains* adds the train payments you logged. A close the desk did not read shows as *not recorded*.
 5. **Make changes yourself in Torn.** The desk never buys, trains, moves staff, changes prices or moves money.
 
 ## Trains

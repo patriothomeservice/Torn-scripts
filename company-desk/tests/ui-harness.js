@@ -111,6 +111,11 @@ const script = fs.readFileSync(path.join(__dirname, '..', '..', 'gk-company-desk
   await page.$eval('#gk-company-desk .gkc-profit', n => n.scrollIntoView());
   await shot('9-profit-month'); await dump('9-profit-month');
   if (!/This month/.test(fs.readFileSync(path.join(out, '9-profit-month.txt'), 'utf8'))) errors.push('month view missing');
+  await page.click('#gk-company-desk button:has-text("Year · by month")');
+  await page.waitForTimeout(150);
+  await page.$eval('#gk-company-desk .gkc-profit', n => n.scrollIntoView());
+  await shot('10-profit-year'); await dump('10-profit-year');
+  if (!/This year/.test(fs.readFileSync(path.join(out, '10-profit-year.txt'), 'utf8'))) errors.push('year view missing');
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
   console.log(JSON.stringify({ errors, horizontalOverflow: overflow }, null, 1));
   await browser.close();
