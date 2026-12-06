@@ -545,3 +545,74 @@ test('next-star estimate: Sunday reviews, peer lower range, and growth in comple
   const L = { weeks: { '2026-11|2026-11-30': { n: 1, sales: 100 }, '2026-12|2026-11-30': { n: 6, sales: 600 }, '2026-11|2026-11-23': { n: 5, sales: 500 } } };
   assert.deepEqual(t.profitWeeks(L), [{ week: '2026-11-30', sales: 700 }]);
 });
+
+test('company news: daily reports, training, staff and funds lines parse as Torn writes them', () => {
+  const t = candle();
+  const ts = (d, h = 18, m = 8) => Date.UTC(2026, 11, d, h, m) / 1000;
+  const a = (id, name) => `<a href = "http://www.torn.com/profiles.php?XID=${id}">${name}</a>`;
+  const items = [
+    { id: '1', timestamp: ts(6), text: 'Sunday report: We had a total of 2,750 customers and made a gross income of $1,022,941.' },
+    { id: '2', timestamp: ts(5, 21, 3), text: `${a(11, 'OGChigs')} has been made the new director` },
+    { id: '3', timestamp: ts(6, 18, 56), text: `Trainer ${a(22, 'Madrfakr')} has been trained by the director` },
+    { id: '4', timestamp: ts(6, 14, 18), text: `Salesperson ${a(33, 'zozovilla')} has been fired from the company: Too inactive` },
+    { id: '5', timestamp: ts(6, 14, 18), text: `${a(11, 'OGChigs')} has accepted ${a(44, 'TheSaint83')}'s application to join the Company` },
+    { id: '6', timestamp: ts(6, 6, 13), text: `Salesperson ${a(55, 'Depthelement')} has left the company` },
+    { id: '7', timestamp: ts(6, 1, 12), text: `${a(11, 'OGChigs')} has made a deposit of $51,510,000 to the company funds` },
+    { id: '8', timestamp: ts(5, 20, 57), text: `${a(22, 'Madrfakr')} has withdrawn $60,000,000 from the company funds` },
+    { id: '9', timestamp: ts(6, 14, 8), text: `${a(44, 'TheSaint83')} has applied to join the company` },
+  ];
+  const p = items.map(t.parseNews);
+  assert.deepEqual(p[0], { kind: 'report', at: ts(6) * 1000, day: '2026-12-06', customers: 2750, income: 1022941 });
+  assert.deepEqual([p[1].kind, p[1].who], ['director', 11]);
+  assert.deepEqual([p[2].kind, p[2].who, p[2].role, p[2].day], ['trained', 22, 'Trainer', '2026-12-06']);
+  assert.deepEqual([p[3].kind, p[3].who, p[3].role, p[3].reason], ['fired', 33, 'Salesperson', 'Too inactive']);
+  assert.deepEqual([p[4].kind, p[4].who, p[4].name], ['joined', 44, 'TheSaint83']);
+  assert.deepEqual([p[5].kind, p[5].role], ['left', 'Salesperson']);
+  assert.deepEqual([p[6].kind, p[6].amount], ['deposit', 51510000]);
+  assert.deepEqual([p[7].kind, p[7].amount], ['withdrawal', 60000000]);
+  assert.equal(p[8].kind, 'applied');
+  assert.equal(t.parseNews({ text: 'x', timestamp: -1 }), null);
+  const now = Date.UTC(2026, 11, 6, 22);
+  const m = t.newsMerge(null, 'all', items, now);
+  assert.deepEqual(m.state.reports['2026-12-06'], { customers: 2750, income: 1022941 });
+  assert.deepEqual(m.state.staff.map(x => x.kind).sort(), ['director', 'fired', 'joined', 'left']);
+  assert.equal(m.state.funds.length, 2);
+  assert.equal(m.trained.length, 1);
+  // Merging the same page again adds nothing twice.
+  const again = t.newsMerge(m.state, 'all', items, now);
+  assert.equal(again.state.staff.length, 4);
+  assert.equal(again.state.funds.length, 2);
+});
+
+test('daily reports from news fill the profit tracker only where the desk has no reading', () => {
+  const t = candle();
+  const now = Date.UTC(2026, 11, 6, 22);
+  const L = t.profitUpdate(null, [{ reportDay: '2026-12-06', reportSettled: true, at: now, revenue: 1022941, cost: 600000, profit: 100000 }], now);
+  const reports = { '2026-11-29': { income: 865415 }, '2026-11-30': { income: 920146 }, '2026-12-04': { income: 875676 }, '2026-12-05': { income: 921161 }, '2026-12-06': { income: 999 } };
+  const r = t.profitAddReports(L, reports, now);
+  assert.equal(r.added, 4);
+  assert.equal(r.ledger.since, '2026-11-29');
+  assert.equal(r.ledger.days['2026-12-06'].sales, 1022941); // the desk's own reading is kept
+  assert.equal(r.ledger.days['2026-12-05'].gross, null); // sales only
+  assert.equal(r.ledger.weeks['2026-11|2026-11-23'].sales, 865415); // last week folded
+  const w = t.profitView(r.ledger, 'week', null, now);
+  assert.deepEqual([w.total.b.n, w.total.b.gN], [4, 1]);
+  assert.match(t.profitCells(w.total)[2], /1\/4 closes/);
+  // Running it again adds nothing.
+  assert.equal(t.profitAddReports(r.ledger, reports, now).added, 0);
+});
+
+test('training from news is logged once per person per day, never on top of manual entries', () => {
+  const t = candle();
+  const at = (h, m) => Date.UTC(2026, 11, 6, h, m);
+  const trained = [...Array.from({ length: 23 }, (_, i) => ({ kind: 'trained', at: at(18, 30 + i), day: '2026-12-06', who: 22, role: 'Trainer' })),
+    { kind: 'trained', at: Date.UTC(2026, 11, 5, 19), day: '2026-12-05', who: 33, role: 'Salesperson' }];
+  const b = { uses: [{ id: 'm1', day: '2026-12-05', n: 1, at: Date.UTC(2026, 11, 5, 20), void: false }] };
+  const r = t.tlImportTraining(b, trained, at(23, 0));
+  assert.deepEqual([r.added, r.skipped], [23, 1]);
+  assert.deepEqual(b.uses.filter(u => u.src === 'news').map(u => u.n), [20, 3]);
+  assert.ok(b.uses.filter(u => u.src === 'news').every(u => u.who === 22 && u.role === 'Trainer' && u.day === '2026-12-06'));
+  assert.equal(b.newsTrainAt, at(18, 52));
+  // A second read of the same news imports nothing.
+  assert.equal(t.tlImportTraining(b, trained, at(23, 0)).added, 0);
+});
