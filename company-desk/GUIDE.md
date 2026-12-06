@@ -4,7 +4,7 @@ For Grassy Knoll [14821] directors. About five minutes a day.
 
 ## First time
 1. Make a **Limited** API key in Torn (Settings, API Keys). A Public key works for members, but directors need Limited to see company details, staff and stock.
-2. Open Torn, tap **GK Co.**, paste the key, and tap **Verify and open**. The key stays in page memory only. It is forgotten when you close the desk, tap **Forget key**, or after 10 minutes.
+2. Open Torn, tap **GK Co.**, paste the key, and tap **Verify and open**. That is the only time you type it. With **Remember my key** ticked (the default), the key is saved on this device and the desk signs you in by itself every time you open it. On Torn PDA the desk uses PDA's own key, so you never type one. Tap **Forget key** to remove it from the device.
 3. If you used Company Desk 4.0.0, your train ledger and reports are already here.
 
 ## Every day
