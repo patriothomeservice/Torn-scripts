@@ -18,6 +18,14 @@ Directors: read the [director guide](GUIDE.md).
 
 Offline tests prove the logic does what it says. They do not prove every Torn industry returns the fields we expect. Use **Reports → Diagnostics** on a live company for that. It lists which fields arrived, with no names, IDs or money, so it is safe to paste in faction chat.
 
+## 4.1.1 changes
+
+- **No more signing in each time.** The key is typed once. With **Remember my key on this device** ticked (the default), it is saved in the userscript manager's storage (Tampermonkey) or the page's own storage if the manager has none, and the desk signs in by itself whenever it opens. On Torn PDA the desk uses PDA's key directly and stores nothing of its own.
+- The 10-minute data session now refreshes itself quietly and stays on the tab you were using, instead of returning to the key screen.
+- **Forget key** removes the saved key and stops automatic sign-in. A saved key that Torn rejects (incorrect or disabled), or that belongs to a player who has left GK, is removed automatically.
+- The key is not encrypted on the device; it is never exported and never sent anywhere except api.torn.com. The key-storage disclosure on the key screen says so.
+- `npm run key-check` drives the real script in Chromium to check: type once, reload, reopen without typing; renewal keeps the tab; Forget; rejected key dropped; Remember unticked stores nothing; PDA key signs in with nothing stored.
+
 ## 4.1.0 changes
 
 **Today** now opens with a ranked list headed "N things to do today" or "Keep your current setup today". Each item is tagged with its source:
@@ -80,7 +88,7 @@ We read two Greasy Fork director scripts for ideas. No code was copied: one is "
 
 - **Pythagoras Project CIS** (all rights reserved; ideas only).
   - Ideas adopted: storage-capped ordering, a 3-day new-hire hold, flagging addiction and inactivity penalties, and nudging directors to sync daily.
-  - Different by design: that tool syncs through its author's own server. GK Desk keeps the key in page memory and never contacts any server but api.torn.com.
+  - Different by design: that tool syncs through its author's own server. GK Desk keeps the key on the director's own device and never contacts any server but api.torn.com.
 - **Assistant Director** (MIT).
   - Confirmed v1 key passing via `key=`.
   - Left out its retail advisor. It raises or lowers prices from one day's sell-through using a fixed "elasticity", which is the evidence-free price-raising GK has ruled out.
