@@ -18,6 +18,21 @@ Directors: read the [director guide](GUIDE.md).
 
 Offline tests prove the logic does what it says. They do not prove every Torn industry returns the fields we expect. Use **Reports → Diagnostics** on a live company for that. It lists which fields arrived, with no names, IDs or money, so it is safe to paste in faction chat.
 
+## 4.5.0 changes
+
+- **Company news** (read-only, Torn API v2 `company/news`, needs a Limited key). Read a few seconds after the desk opens, at most every 3 hours, and right after each close. Torn keeps news with the company, so it covers days before the current director.
+  - *Daily reports* ("Sunday report: … customers … gross income …") fill the profit tracker for days before tracking began and gaps in the current week. They give sales only, so gross profit and net stay *Unknown* for those days. The first read pages back up to 400 entries.
+  - *Training* ("… has been trained by the director") is logged in the train ledger per person per day. A day you already logged by hand is left alone, and a day logged from news cannot be logged again by hand, so nothing is counted twice.
+  - *Staff changes* (joined, left, fired with reason, new director) from the last 3 days appear on Today, with the 72-hour recruit hold for new hires.
+  - *Deposits and withdrawals* are listed in Reports, apart from profit, and never counted as sales or profit.
+  - Diagnostics shows when news was read, which categories came back, and how far back the daily reports go.
+- **Price forecast (Estimate)** on the Stock tab, shown next to the existing advice:
+  - customers at the next close, from closes with similar efficiency, environment and ads (popularity does not affect income in Torn);
+  - units per customer for each product at each price you actually charged; price response is fitted only across prices you used, and used no further than 10% outside them;
+  - forecast units and sales (or gross profit in Profit mode) at today's price, and the best forecast price.
+  - Each forecast is saved and scored against the close it predicted. Closes where a price changed are not scored.
+  - After 5 scored closes with a typical miss of 10% or less, the forecast may suggest one price test at a time, at most 5% from today's price, through the existing controlled trial. The trial is still judged on completed reports. Until then the forecast is for comparison only, and the Stock table's *suggested* column keeps following completed-report evidence.
+
 ## 4.4.0 changes
 
 - **Gross profit** in the Operating picture: sales minus the stock replacement cost of what sold. It shows *Unknown* when a product's cost is unknown (for example manufactured or service lines), rather than assuming zero.

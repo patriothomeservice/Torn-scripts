@@ -545,3 +545,123 @@ test('next-star estimate: Sunday reviews, peer lower range, and growth in comple
   const L = { weeks: { '2026-11|2026-11-30': { n: 1, sales: 100 }, '2026-12|2026-11-30': { n: 6, sales: 600 }, '2026-11|2026-11-23': { n: 5, sales: 500 } } };
   assert.deepEqual(t.profitWeeks(L), [{ week: '2026-11-30', sales: 700 }]);
 });
+
+test('company news: daily reports, training, staff and funds lines parse as Torn writes them', () => {
+  const t = candle();
+  const ts = (d, h = 18, m = 8) => Date.UTC(2026, 11, d, h, m) / 1000;
+  const a = (id, name) => `<a href = "http://www.torn.com/profiles.php?XID=${id}">${name}</a>`;
+  const items = [
+    { id: '1', timestamp: ts(6), text: 'Sunday report: We had a total of 2,750 customers and made a gross income of $1,022,941.' },
+    { id: '2', timestamp: ts(5, 21, 3), text: `${a(11, 'OGChigs')} has been made the new director` },
+    { id: '3', timestamp: ts(6, 18, 56), text: `Trainer ${a(22, 'Madrfakr')} has been trained by the director` },
+    { id: '4', timestamp: ts(6, 14, 18), text: `Salesperson ${a(33, 'zozovilla')} has been fired from the company: Too inactive` },
+    { id: '5', timestamp: ts(6, 14, 18), text: `${a(11, 'OGChigs')} has accepted ${a(44, 'TheSaint83')}'s application to join the Company` },
+    { id: '6', timestamp: ts(6, 6, 13), text: `Salesperson ${a(55, 'Depthelement')} has left the company` },
+    { id: '7', timestamp: ts(6, 1, 12), text: `${a(11, 'OGChigs')} has made a deposit of $51,510,000 to the company funds` },
+    { id: '8', timestamp: ts(5, 20, 57), text: `${a(22, 'Madrfakr')} has withdrawn $60,000,000 from the company funds` },
+    { id: '9', timestamp: ts(6, 14, 8), text: `${a(44, 'TheSaint83')} has applied to join the company` },
+  ];
+  const p = items.map(t.parseNews);
+  assert.deepEqual(p[0], { kind: 'report', at: ts(6) * 1000, day: '2026-12-06', customers: 2750, income: 1022941 });
+  assert.deepEqual([p[1].kind, p[1].who], ['director', 11]);
+  assert.deepEqual([p[2].kind, p[2].who, p[2].role, p[2].day], ['trained', 22, 'Trainer', '2026-12-06']);
+  assert.deepEqual([p[3].kind, p[3].who, p[3].role, p[3].reason], ['fired', 33, 'Salesperson', 'Too inactive']);
+  assert.deepEqual([p[4].kind, p[4].who, p[4].name], ['joined', 44, 'TheSaint83']);
+  assert.deepEqual([p[5].kind, p[5].role], ['left', 'Salesperson']);
+  assert.deepEqual([p[6].kind, p[6].amount], ['deposit', 51510000]);
+  assert.deepEqual([p[7].kind, p[7].amount], ['withdrawal', 60000000]);
+  assert.equal(p[8].kind, 'applied');
+  assert.equal(t.parseNews({ text: 'x', timestamp: -1 }), null);
+  const now = Date.UTC(2026, 11, 6, 22);
+  const m = t.newsMerge(null, 'all', items, now);
+  assert.deepEqual(m.state.reports['2026-12-06'], { customers: 2750, income: 1022941 });
+  assert.deepEqual(m.state.staff.map(x => x.kind).sort(), ['director', 'fired', 'joined', 'left']);
+  assert.equal(m.state.funds.length, 2);
+  assert.equal(m.trained.length, 1);
+  // Merging the same page again adds nothing twice.
+  const again = t.newsMerge(m.state, 'all', items, now);
+  assert.equal(again.state.staff.length, 4);
+  assert.equal(again.state.funds.length, 2);
+});
+
+test('daily reports from news fill the profit tracker only where the desk has no reading', () => {
+  const t = candle();
+  const now = Date.UTC(2026, 11, 6, 22);
+  const L = t.profitUpdate(null, [{ reportDay: '2026-12-06', reportSettled: true, at: now, revenue: 1022941, cost: 600000, profit: 100000 }], now);
+  const reports = { '2026-11-29': { income: 865415 }, '2026-11-30': { income: 920146 }, '2026-12-04': { income: 875676 }, '2026-12-05': { income: 921161 }, '2026-12-06': { income: 999 } };
+  const r = t.profitAddReports(L, reports, now);
+  assert.equal(r.added, 4);
+  assert.equal(r.ledger.since, '2026-11-29');
+  assert.equal(r.ledger.days['2026-12-06'].sales, 1022941); // the desk's own reading is kept
+  assert.equal(r.ledger.days['2026-12-05'].gross, null); // sales only
+  assert.equal(r.ledger.weeks['2026-11|2026-11-23'].sales, 865415); // last week folded
+  const w = t.profitView(r.ledger, 'week', null, now);
+  assert.deepEqual([w.total.b.n, w.total.b.gN], [4, 1]);
+  assert.match(t.profitCells(w.total)[2], /1\/4 closes/);
+  // Running it again adds nothing.
+  assert.equal(t.profitAddReports(r.ledger, reports, now).added, 0);
+});
+
+test('training from news is logged once per person per day, never on top of manual entries', () => {
+  const t = candle();
+  const at = (h, m) => Date.UTC(2026, 11, 6, h, m);
+  const trained = [...Array.from({ length: 23 }, (_, i) => ({ kind: 'trained', at: at(18, 30 + i), day: '2026-12-06', who: 22, role: 'Trainer' })),
+    { kind: 'trained', at: Date.UTC(2026, 11, 5, 19), day: '2026-12-05', who: 33, role: 'Salesperson' }];
+  const b = { uses: [{ id: 'm1', day: '2026-12-05', n: 1, at: Date.UTC(2026, 11, 5, 20), void: false }] };
+  const r = t.tlImportTraining(b, trained, at(23, 0));
+  assert.deepEqual([r.added, r.skipped], [23, 1]);
+  assert.deepEqual(b.uses.filter(u => u.src === 'news').map(u => u.n), [20, 3]);
+  assert.ok(b.uses.filter(u => u.src === 'news').every(u => u.who === 22 && u.role === 'Trainer' && u.day === '2026-12-06'));
+  assert.equal(b.newsTrainAt, at(18, 52));
+  // A second read of the same news imports nothing.
+  assert.equal(t.tlImportTraining(b, trained, at(23, 0)).added, 0);
+});
+
+test('price forecast: customers from similar conditions, units per customer from prices actually charged', () => {
+  const t = candle();
+  const D = 86400000, base = Date.UTC(2026, 10, 1, 19);
+  // 12 closes: Scented Candle at $300 for 6 days (0.20 per customer), then $330 for 6 days (0.16 per customer).
+  // Tea Light always $60 (0.5 per customer). Customers 1000 on good days; two low-efficiency days with 600.
+  const rows = Array.from({ length: 12 }, (_, i) => {
+    const at = base + i * D, cust = i === 3 || i === 9 ? 600 : 1000, eff = i === 3 || i === 9 ? 70 : 98, sp = i < 6 ? 300 : 330, su = Math.round(cust * (i < 6 ? 0.2 : 0.16)), tu = cust * 0.5;
+    const stock = [{ name: 'Scented Candle', sold: su, price: sp, currentPrice: sp, worth: su * sp, stock: 500, cost: 100 }, { name: 'Tea Light', sold: tu, price: 60, currentPrice: 60, worth: tu * 60, stock: 900, cost: 20 }];
+    return { schema: 2, reportDay: new Date(at).toISOString().slice(0, 10), reportSettled: true, at, customers: cust, efficiency: eff, environment: 100, ad: 1000, revenue: su * sp + tu * 60, stock };
+  });
+  const now = base + 12 * D;
+  const m = { efficiency: 98, environment: 100, ad: 1000, stock: [{ name: 'Scented Candle', price: 330, cost: 100 }, { name: 'Tea Light', price: 60, cost: 20 }] };
+  const c = t.customerForecast(rows, m);
+  assert.deepEqual([c.customers, c.basis], [1000, 'similar']); // the two low-efficiency days are left out
+  const r = t.priceResponse(rows, 'Scented Candle');
+  assert.equal(r.groups.length, 2);
+  assert.ok(r.fit && r.fit.b < -2 && r.fit.b > -2.5); // ln(0.16/0.20)/ln(330/300) = -2.34
+  const f = t.priceForecast(m, rows, { mode: 'Growth' }, now);
+  const sc = f.rows.find(x => x.name === 'Scented Candle'), tl = f.rows.find(x => x.name === 'Tea Light');
+  assert.equal(Math.round(sc.units), 160);
+  // Measured: $300 sold more value than $330 (200 x 300 > 160 x 330). With that steep response, the fit
+  // prefers $297, 1% below the lowest measured price (inside the 10% limit); nothing beyond 10% is used.
+  assert.deepEqual([sc.best.price, sc.best.how], [297, 'fitted']);
+  assert.ok(sc.best.value > 60000 && sc.value < 53000);
+  assert.equal(tl.best.price, 60); // one price only: no response is invented
+  assert.equal(tl.measuredPrices, 1);
+  // Profit mode ranks by gross profit, using cost: 160 x (330 - 100) = 36,800 at today's price.
+  const pf = t.priceForecast(m, rows, { mode: 'Profit' }, now).rows[0];
+  assert.equal(Math.round(pf.value), 36800);
+  assert.ok(pf.best.value > 40000); // $297: about 204.8 x 197
+  // Track record: the saved forecast is scored when its close is read; a changed price is not scored.
+  let S = t.forecastState(null, m, rows, { mode: 'Growth' }, now);
+  assert.equal(S.next.day, t.nextCloseDay(now));
+  const day = S.next.day, actual = { ...rows[11], reportDay: day, at: Date.parse(day + 'T19:00:00Z') };
+  S = t.forecastState(S, m, [...rows, actual], { mode: 'Growth' }, Date.parse(day + 'T19:00:00Z'));
+  assert.equal(S.scored.length, 1);
+  assert.ok(S.scored[0].miss < 0.01);
+  const changed = { ...actual, reportDay: S.next.day, stock: actual.stock.map(x => x.name === 'Tea Light' ? { ...x, price: 61, currentPrice: 61, worth: x.sold * 61 } : x) };
+  changed.revenue = changed.stock.reduce((a, x) => a + x.worth, 0);
+  const S2 = t.forecastState(S, m, [...rows, actual, changed], { mode: 'Growth' }, Date.parse(changed.reportDay + 'T19:00:00Z'));
+  assert.equal(S2.scored.at(-1).skipped, 'a price changed before the close');
+  const rec = t.forecastRecord(S2);
+  assert.deepEqual([rec.n, rec.skipped, rec.proven], [1, 1, false]);
+  assert.equal(t.forecastRecord({ scored: Array.from({ length: 5 }, (_, i) => ({ day: 'd' + i, miss: 0.04 })) }).proven, true);
+  assert.equal(t.forecastRecord({ scored: Array.from({ length: 5 }, (_, i) => ({ day: 'd' + i, miss: 0.2 })) }).proven, false);
+  // Not proven: no forecast-led test.
+  assert.equal(t.forecastProposal(f, rec, m, rows, { mode: 'Growth' }, [], now), null);
+});

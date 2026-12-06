@@ -28,6 +28,12 @@ const api = {
   'company/5?selections=profile&': { company },
   'company/5?selections=profile,detailed,employees,stock': { company, company_detailed: { ID: 5, company_funds: 900000, trains_available: 20, advertising_budget: 1000, efficiency: 95, environment: 96, popularity: 90, upgrades: { storage_space: 600 } },
     company_employees: Object.fromEntries(staff.map(e => [e.id, e])), company_stock: stock },
+  // Company news (v2), timestamps relative to now: daily reports for the last 12 days, training, staff and funds.
+  'v2/company/news?cat=main': { news: Array.from({ length: 12 }, (_, i) => { const d = new Date(Date.now() - (i + 1) * 86400000); d.setUTCHours(18, 8, 0, 0);
+    return { id: 'r' + i, timestamp: Math.floor(d / 1000), text: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][d.getUTCDay()] + ' report: We had a total of 80 customers and made a gross income of $' + (11000 + i * 100).toLocaleString('en-US') + '.' }; }), _metadata: { links: {} } },
+  'v2/company/news?cat=training': { news: [1, 2, 3].map(i => ({ id: 't' + i, timestamp: Math.floor(Date.now() / 1000) - 3600 - i, text: 'Cleaner <a href = "http://www.torn.com/profiles.php?XID=12">Blake</a> has been trained by the director' })), _metadata: { links: {} } },
+  'v2/company/news?cat=employees': { news: [{ id: 'e1', timestamp: Math.floor(Date.now() / 1000) - 7200, text: '<a href = "http://www.torn.com/profiles.php?XID=1">Director</a> has accepted <a href = "http://www.torn.com/profiles.php?XID=13">Casey</a>\'s application to join the Company' }], _metadata: { links: {} } },
+  'v2/company/news?cat=funds': { news: [{ id: 'f1', timestamp: Math.floor(Date.now() / 1000) - 9000, text: '<a href = "http://www.torn.com/profiles.php?XID=1">Director</a> has made a deposit of $250,000 to the company funds' }], _metadata: { links: {} } },
   'v2/company/applications': { applications: [
     { player: { id: 301, name: 'Applicant One', level: 40, stats: { manual_labor: 2600, intelligence: 300, endurance: 3200 } }, message: 'Hi', expires_at: 1767225600, status: 'active' },
     { player: { id: 302, name: 'Applicant Two', level: 12, stats: { manual_labor: 400, intelligence: 900, endurance: 500 } }, message: null, expires_at: 1767225600, status: 'active' } ] },
@@ -74,6 +80,14 @@ const script = fs.readFileSync(path.join(__dirname, '..', '..', 'gk-company-desk
   const shot = async name => { await page.screenshot({ path: path.join(out, name + '.png'), fullPage: false }); };
   const dump = async name => fs.writeFileSync(path.join(out, name + '.txt'), await page.$eval('#gk-company-desk .gkc-body', n => n.innerText));
   await shot('1-today'); await dump('1-today');
+  // Company news is read a few seconds after opening; Today then lists staff changes.
+  await page.waitForFunction(() => /Company news/.test(document.getElementById('gk-company-status')?.textContent || ''), null, { timeout: 10000 }).catch(() => errors.push('company news not read'));
+  await page.waitForTimeout(200);
+  await dump('1b-today-news');
+  const newsStatus = await page.$eval('#gk-company-status', n => n.textContent);
+  fs.writeFileSync(path.join(out, '1b-news-status.txt'), newsStatus);
+  if (!SERVICE && !/3 train\(s\) on staff logged/.test(newsStatus)) errors.push('training not imported from news: ' + newsStatus);
+  if (!SERVICE && !/joined/.test(fs.readFileSync(path.join(out, '1b-today-news.txt'), 'utf8'))) errors.push('staff change from news not shown on Today');
   for (const [i, tab] of ['Team', 'Stock', 'Trains', 'Reports'].entries()) {
     await page.click(`#gk-company-desk .gkc-nav button:has-text("${tab}")`);
     await page.waitForTimeout(150);
@@ -82,6 +96,9 @@ const script = fs.readFileSync(path.join(__dirname, '..', '..', 'gk-company-desk
   if (SERVICE) { await shot('s1-today'); console.log(JSON.stringify({ service: true, errors, horizontalOverflow: await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth) })); await browser.close(); return; }
   await page.click('#gk-company-desk .gkc-nav button:has-text("Reports")');
   await page.click('#gk-company-desk summary:has-text("Diagnostics")');
+  await page.click('#gk-company-desk summary:has-text("Company news: staff and money movements")');
+  await page.$eval('#gk-company-desk details:has(summary:has-text("Company news"))', n => n.scrollIntoView());
+  await shot('5c-company-news'); fs.writeFileSync(path.join(out, '5c-company-news.txt'), await page.$eval('#gk-company-desk details:has(summary:has-text("Company news"))', n => n.innerText));
   fs.writeFileSync(path.join(out, '5b-diagnostics.txt'), await page.$eval('#gk-company-desk details:has(summary:has-text("Diagnostics"))', n => n.innerText));
   // Hiring help: read applications (one v2 call) and show the comparison.
   await page.click('#gk-company-desk .gkc-nav button:has-text("Team")');
