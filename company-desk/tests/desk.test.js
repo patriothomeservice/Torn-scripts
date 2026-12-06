@@ -518,3 +518,30 @@ test('profit tracker keeps this week by day, months by week, years by month, old
   assert.equal(ky.before.b.n, 12);
   assert.deepEqual(ky.earlier.map(r => r.label), ['2024', '2023']);
 });
+
+test('next-star estimate: Sunday reviews, peer lower range, and growth in complete weeks', () => {
+  const t = candle();
+  const bench = Array.from({ length: 11 }, () => ({ n: 0 }));
+  bench[8] = { n: 20, p25: 7000000, median: 9000000, p75: 11000000 };
+  const now = Date.UTC(2026, 11, 7, 12); // Monday
+  assert.equal(t.nextSunday(now), '2026-12-13');
+  assert.equal(t.nextSunday(Date.UTC(2026, 11, 6, 12)), '2026-12-06'); // Sunday before the close
+  assert.equal(t.nextSunday(Date.UTC(2026, 11, 6, 19)), '2026-12-13'); // Sunday after the close
+  assert.equal(t.starEstimate({ rating: 10, weekly: 1, bench, now }).state, 'top');
+  assert.equal(t.starEstimate({ rating: 7, weekly: 6000000, bench: null, now }).state, 'nobench');
+  assert.equal(t.starEstimate({ rating: 6, weekly: 6000000, bench, now }).state, 'thin');
+  const ready = t.starEstimate({ rating: 7, weekly: 7500000, bench, now });
+  assert.deepEqual([ready.state, ready.days], ['ready', 7]);
+  const noTrend = t.starEstimate({ rating: 7, weekly: 6000000, bench, weeks: [{ sales: 6e6 }], now });
+  assert.deepEqual([noTrend.state, noTrend.gap], ['noTrend', 1000000]);
+  const flat = t.starEstimate({ rating: 7, weekly: 6000000, bench, weeks: [{ sales: 6e6 }, { sales: 5.9e6 }, { sales: 5.8e6 }], now });
+  assert.equal(flat.state, 'flat');
+  assert.match(flat.text, /falling/);
+  // 5% a week: 6.0m -> 7.0m needs ln(7/6)/ln(1.05) = 3.16 -> 4 weeks; reviewed on the 4th Sunday.
+  const g = [6e6 / 1.05 ** 2, 6e6 / 1.05, 6e6].map(sales => ({ sales }));
+  const trend = t.starEstimate({ rating: 7, weekly: 6000000, bench, weeks: g, now });
+  assert.deepEqual([trend.state, trend.weeks, trend.date, trend.days, trend.growth], ['trend', 4, '2027-01-03', 28, 5]);
+  // Complete weeks only, with month parts joined back together.
+  const L = { weeks: { '2026-11|2026-11-30': { n: 1, sales: 100 }, '2026-12|2026-11-30': { n: 6, sales: 600 }, '2026-11|2026-11-23': { n: 5, sales: 500 } } };
+  assert.deepEqual(t.profitWeeks(L), [{ week: '2026-11-30', sales: 700 }]);
+});

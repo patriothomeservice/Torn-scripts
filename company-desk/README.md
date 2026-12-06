@@ -28,6 +28,7 @@ Offline tests prove the logic does what it says. They do not prove every Torn in
   - Columns: sales, gross profit, net (after wages and advertising), train $ received, and net + trains.
   - Missing closes are shown as *not recorded*, and totals say how many closes they cover. A total that includes a close with unknown cost says so.
   - *Export this view (CSV)*.
+- **Next star (estimate)** in Reports, with a one-line summary on Today. Your weekly sales are compared with the lower range (25th percentile) of companies of your type one star higher, from Torn's daily company snapshot. If you are already there, it gives the next Sunday review. If not, it shows the gap per week and per day, and gives a date only when the tracker holds 3 complete weeks of growth. From the Torn wiki: stars change only on Sundays, and ranking follows performance against others of your type. Torn does not publish the rule, so this is labelled an estimate. Benchmarks are reused for up to 7 days.
 - **Compact storage.** Only this week is stored day by day. Finished weeks are folded into week totals, kept for this month and last month. A week that crosses a month boundary is split, so each month adds up exactly. Older weeks are folded into month totals, kept for this calendar year and last year. Older months are folded into year totals, kept for 10 years. Train money is not stored again; it is read from the train ledger, which keeps every payment. The tracker is seeded once from the closes already saved on the device.
 
 ## 4.3.0 changes
