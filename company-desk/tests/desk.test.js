@@ -311,3 +311,73 @@ test('sales check detail explains an unverified day with counts and a ratio only
   assert.doesNotMatch(line, /\$|3,?300/);
   assert.match(t.salesCheckLine(t.salesCheckDetail(list, 3300, Date.UTC(2026, 11, 6, 17, 50))), /INSIDE/);
 });
+
+test('per-train gain is measured from close-to-close stats minus Torn daily gains', () => {
+  const t = candle();
+  const p = Date.UTC(2026, 11, 1, 19), q = Date.UTC(2026, 11, 2, 19);
+  // Quality Controller: main intelligence, second endurance; catalogue daily gains +40 / +20.
+  const ids = ['7', '8', '9'];
+  const history = [
+    { at: p, staffStats: ids.map(id => [id, 'Quality Controller', 0, 1500, 1000]) },
+    { at: q, staffStats: ids.map(id => [id, 'Quality Controller', 0, 1500 + 2 * 60 + 40, 1000 + 2 * 30 + 20]) },
+  ];
+  const uses = ids.map((id, i) => ({ id: 'u' + i, day: '2026-12-02', n: 2, at: Date.UTC(2026, 11, 2, 10), void: false, who: Number(id), role: 'Quality Controller' }));
+  const m = t.measureTrainGain(history, uses);
+  assert.equal(m.n, 3);
+  assert.equal(m.primary, 60);
+  assert.equal(m.secondary, 30);
+  assert.equal(t.applyTrainGain(m), true);
+  assert.equal(t.TRAIN_GAIN.primary, 60);
+  assert.equal(t.TRAIN_GAIN.measured, 3);
+  // Two samples are not enough: back to the labelled assumption.
+  assert.equal(t.applyTrainGain(t.measureTrainGain(history, uses.slice(0, 2))), false);
+  assert.equal(t.TRAIN_GAIN.primary, 50);
+  // Training not tied to an employee is never measured.
+  assert.equal(t.measureTrainGain(history, uses.map(u => ({ ...u, who: undefined }))).n, 0);
+});
+
+test('a storage figure smaller than the stock already held is read as free space', () => {
+  const t = candle();
+  const base = { funds: 10_000_000, payroll: 1000, ad: 1000, ledgerStatus: 'Reported totals reconciled' };
+  const stock = [{ name: 'Scented Candle', order: 50, cost: 100, stock: 300, ordered: 0, demand: 100 }, { name: 'Tea Light', order: 50, cost: 20, stock: 300, ordered: 0, demand: 100 }];
+  const asFree = t.planOrder({ ...base, storage: 80, stock: stock.map(x => ({ ...x })) }, { reserve: 7, days: 3 });
+  assert.equal(asFree.storageMeaning, 'free');
+  assert.ok(asFree.units <= 80);
+  assert.ok(asFree.units > 0, 'free space still allows an order');
+  const asCap = t.planOrder({ ...base, storage: 650, stock: stock.map(x => ({ ...x })) }, { reserve: 7, days: 3 });
+  assert.equal(asCap.storageMeaning, 'capacity');
+  assert.ok(asCap.units <= 50);
+});
+
+test('bank above 20 is reported as evidence against the cap; buyer message adds up', () => {
+  const t = candle();
+  assert.deepEqual(t.bankCapCheck({ trains: 24 }), { read: true, bank: 24, exceeded: true });
+  assert.equal(t.bankCapCheck({ trains: 20 }).exceeded, false);
+  const sale = { id: 's', day: '2026-12-01', buyer: 'Buyer', qty: 10, unit: 400000, pricing: 'unit', term: 'once', events: [{ kind: 'delivery', n: 4, day: '2026-12-02', at: 1, void: false }, { kind: 'payment', n: 1600000, day: '2026-12-02', at: 1, void: false }], void: false };
+  const msg = t.tlBuyerMessage(sale);
+  assert.match(msg, /4 of 10 trains delivered, 6 still owed/);
+  assert.match(msg, /Paid \$1,600,000 of \$4,000,000, \$2,400,000 outstanding/);
+});
+
+test('hiring help scores applicants with the staff basis and compares the weakest incumbent', () => {
+  const t = candle();
+  const staff = [scored(t, employee(1, 'Weak', 'Sales Assistant', [1000, 0, 1500])), scored(t, employee(2, 'Strong', 'Sales Assistant', [3000, 0, 4000]))];
+  const m = { employees: staff, c: { employees_hired: 2, employees_capacity: 2 }, cap: 2 };
+  const s = t.staffing(m);
+  const list = [
+    { player: { id: 50, name: 'Good', level: 30, stats: { manual_labor: 2500, intelligence: 100, endurance: 3500 } }, message: null, expires_at: 1, status: 'active' },
+    { player: { id: 51, name: 'Gone', level: 9, stats: { manual_labor: 9000, intelligence: 9000, endurance: 9000 } }, message: null, expires_at: 1, status: 'withdrawn' },
+    { player: { id: 52, name: 'Meh', level: 5, stats: { manual_labor: 900, intelligence: 50, endurance: 1400 } }, message: null, expires_at: 1, status: 'active' },
+  ];
+  const h = t.hiringAdvice(list, m, s);
+  assert.equal(h.open, 0);
+  assert.deepEqual(h.rows.map(r => r.name), ['Good', 'Meh'], 'withdrawn applications are ignored, best first');
+  assert.equal(h.rows[0].best.role, 'Sales Assistant');
+  assert.equal(h.rows[0].weakest.name, 'Weak');
+  assert.match(h.rows[0].verdict, /Beats your weakest Sales Assistant \(Weak, \d+\) by \d+/);
+  assert.match(h.rows[1].verdict, /Not better/);
+  const withSeat = t.hiringAdvice(list, { ...m, cap: 3, c: { employees_hired: 2, employees_capacity: 3 } }, s);
+  assert.equal(withSeat.open, 1);
+  assert.match(withSeat.rows[0].verdict, /^Could fill an open seat; beats your weakest/);
+  assert.match(withSeat.rows[1].verdict, /Not better/, 'only as many seat suggestions as open seats');
+});

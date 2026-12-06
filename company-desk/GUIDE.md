@@ -8,7 +8,7 @@ For Grassy Knoll [14821] directors. About five minutes a day.
 3. If you used Company Desk 4.0.0, your train ledger and reports are already here.
 
 ## Every day
-1. **Open the desk once a day, outside 17:45 to 18:20 TCT.** That records the last company close. Price and advertising evidence needs every weekday, so a missed day delays it.
+1. **Visit Torn once a day after 18:20 TCT.** The desk records the last company close by itself in the background (about 4 API reads, once a day, only while a Torn tab is in front). You don't need to open it for that. Price and advertising evidence needs every weekday, so a missed day delays it. To turn this off, go to Reports, Planning preferences; then open the desk once a day instead.
 2. **Read Today from the top.** Red "!" items come first: cash shortfalls, empty shelves, a full train bank. Numbered items are things to do, and "i" items are for information. "Keep your current setup today" is a real answer: nothing cleared the evidence bar for a change.
 3. **Check the tag on each item.**
    - *Reported*: Torn's number.
@@ -19,12 +19,17 @@ For Grassy Knoll [14821] directors. About five minutes a day.
 ## Trains
 - **Record every sale** when you agree it: buyer, one-time/weekly/monthly, and quantity, priced per train or as a flat package price.
 - **Log payments and deliveries separately**, when they actually happen. A sale is not a payment, and a payment is not a delivery.
-- **Log trains you use on your own staff.** That keeps "Bank now" correct and lets the desk measure your real trains per close.
+- **Log trains you use on your own staff, and pick the employee.** That keeps "Bank now" correct, measures your real trains per close, and, after the next close, measures how much one train adds to a stat. After 3 matching measurements the desk uses your measured figure instead of the +50/+25 assumption.
+- **Copy status message for buyer** on any sale gives a ready-to-paste line: delivered, still owed, paid and outstanding.
 - Trains promised to buyers are set aside before the Team tab suggests any staff training. New hires are not trained in their first 3 days (GK house rule).
-- **Back up the train ledger** (Trains, History and private exports) before clearing browser data or changing phones. The ledger lives only on your device.
+- **Back up the train ledger** (Trains, History and private exports) before clearing browser data or changing phones. The ledger lives only on your device. Today reminds you weekly if you haven't.
+
+## Team and hiring
+- **Torn work / model.** Torn doesn't publish its working-stat formula. If Torn's number and the desk's differ, the desk first looks for one stat adjustment that reproduces Torn for every employee and uses it (marked *Estimate*). If none fits but Torn scores everyone at or above the desk, the desk's numbers are treated as minimums (▲) and a move is shown only if it still wins clearly. Otherwise suggestions pause and name who doesn't match (⚠).
+- **Job applications (hiring help).** Tap **Check applications** to score each active applicant in every position, compared with your weakest current employee in that position. Hiring is done by you in Torn.
 
 ## Prices and advertising
 Prices and advertising **hold by default**. A change is suggested only when matched weekdays show a whole-company gain at another price. An optional one-step trial is offered only on request (Reports, Controlled trial). The same trial is not offered again within 90 days, whatever its result.
 
 ## If something looks wrong
-Open **Reports, Diagnostics (safe to share)** and tap **Copy diagnostics**. It lists which Torn fields arrived, with no names, IDs or money, so it is safe to paste to faction leadership.
+Open **Reports, Diagnostics (safe to share)** and tap **Copy diagnostics**. It lists which Torn fields arrived, the gap between Torn's and the desk's working-stat numbers by position, and why daily sales are or aren't verified, with no names, IDs or money, so it is safe to paste to faction leadership. Directors in industries other than Candle Shop: please paste yours once so we can confirm your company reads correctly.

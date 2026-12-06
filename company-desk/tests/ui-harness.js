@@ -7,24 +7,30 @@ const { load, catalog } = require('./fixtures');
 const out = process.argv[2] || '/tmp/gk-ui';
 fs.mkdirSync(out, { recursive: true });
 
-const t = load(); t.loadCatalog(catalog, 8);
+// SERVICE=1: a Law Firm (no stock lines) instead of the Candle Shop, to check another industry.
+const SERVICE = process.env.SERVICE === '1', TYPE = SERVICE ? 2 : 8;
+const t = load(); t.loadCatalog(catalog, TYPE);
 const staff = [
   { id: 101, name: 'Avery', position: 'Quality Control', manual_labor: 300, intelligence: 1400, endurance: 900, days_in_company: 40, wage: 2500, effectiveness: { total: 95, addiction: -4 } },
   { id: 102, name: 'Blake', position: 'Sales Assistant', manual_labor: 900, intelligence: 200, endurance: 1600, days_in_company: 12, wage: 2000, effectiveness: { total: 101 } },
   { id: 103, name: 'Casey', position: 'Trainer', manual_labor: 1300, intelligence: 1100, endurance: 100, days_in_company: 2, wage: 3000, effectiveness: { total: 98 } },
 ];
+if (SERVICE) for (const e of staff) { e.position = 'Lawyer'; e.manual_labor = 100; e.intelligence = 1500 + e.id; e.endurance = 900; }
 for (const e of staff) e.effectiveness.working_stats = t.roleStatScore(e, e.position);
-const stock = { 'Scented Candle': { cost: 100, rrp: 300, price: 320, in_stock: 40, on_order: 0, sold_amount: 30, sold_worth: 9600 },
+const stock = SERVICE ? {} : { 'Scented Candle': { cost: 100, rrp: 300, price: 320, in_stock: 40, on_order: 0, sold_amount: 30, sold_worth: 9600 },
   'Tea Light': { cost: 20, rrp: 60, price: 60, in_stock: 0, on_order: 0, sold_amount: 50, sold_worth: 3000 } };
 const MEMBER = process.env.MEMBER === '1';
-const company = { ID: 5, name: 'Magic Test Candles', company_type: 8, director: MEMBER ? 2 : 1, rating: 6, employees_hired: 3, employees_capacity: 10,
+const company = { ID: 5, name: 'Magic Test Candles', company_type: TYPE, director: MEMBER ? 2 : 1, rating: 6, employees_hired: 3, employees_capacity: 10,
   daily_income: 12600, weekly_income: 88000, daily_customers: 80, employees: Object.fromEntries(staff.map(e => [e.id, { name: e.name, position: e.position }])) };
 const api = {
-  'user/?selections=profile': { player_id: 1, name: 'Director', faction: { faction_id: 14821 }, job: { position: 'Director', company_id: 5, company_type: 8 } },
+  'user/?selections=profile': { player_id: 1, name: 'Director', faction: { faction_id: 14821 }, job: { position: 'Director', company_id: 5, company_type: TYPE } },
   'torn/?selections=companies': catalog,
   'company/5?selections=profile&': { company },
   'company/5?selections=profile,detailed,employees,stock': { company, company_detailed: { ID: 5, company_funds: 900000, trains_available: 20, advertising_budget: 1000, efficiency: 95, environment: 96, popularity: 90, upgrades: { storage_space: 600 } },
     company_employees: Object.fromEntries(staff.map(e => [e.id, e])), company_stock: stock },
+  'v2/company/applications': { applications: [
+    { player: { id: 301, name: 'Applicant One', level: 40, stats: { manual_labor: 2600, intelligence: 300, endurance: 3200 } }, message: 'Hi', expires_at: 1767225600, status: 'active' },
+    { player: { id: 302, name: 'Applicant Two', level: 12, stats: { manual_labor: 400, intelligence: 900, endurance: 500 } }, message: null, expires_at: 1767225600, status: 'active' } ] },
   'v2/company/snapshot': ['id,name,created_at,days_old,image,type,rating,director_id,employees_hired,employees_capacity,daily_income,daily_customers,weekly_income,weekly_customers,applications_allowed',
     '5,"Magic Test Candles",0,1,,8,6,1,3,10,12600,80,88000,500,1',
     ...[1, 2, 3, 4, 5, 6].map(i => `${100 + i},"Peer ${i}",0,1,,8,6,9,5,10,1,1,${60000 + i * 10000},1,1`), '200,"Other type",0,1,,2,6,9,5,10,1,1,999999,1,1'].join('\n'),
@@ -71,8 +77,19 @@ const script = fs.readFileSync(path.join(__dirname, '..', '..', 'gk-company-desk
   for (const [i, tab] of ['Team', 'Stock', 'Trains', 'Reports'].entries()) {
     await page.click(`#gk-company-desk .gkc-nav button:has-text("${tab}")`);
     await page.waitForTimeout(150);
-    await shot((i + 2) + '-' + tab.toLowerCase()); await dump((i + 2) + '-' + tab.toLowerCase());
+    await shot((SERVICE ? 's' : '') + (i + 2) + '-' + tab.toLowerCase()); await dump((SERVICE ? 's' : '') + (i + 2) + '-' + tab.toLowerCase());
   }
+  if (SERVICE) { await shot('s1-today'); console.log(JSON.stringify({ service: true, errors, horizontalOverflow: await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth) })); await browser.close(); return; }
+  await page.click('#gk-company-desk .gkc-nav button:has-text("Reports")');
+  await page.click('#gk-company-desk summary:has-text("Diagnostics")');
+  fs.writeFileSync(path.join(out, '5b-diagnostics.txt'), await page.$eval('#gk-company-desk details:has(summary:has-text("Diagnostics"))', n => n.innerText));
+  // Hiring help: read applications (one v2 call) and show the comparison.
+  await page.click('#gk-company-desk .gkc-nav button:has-text("Team")');
+  await page.click('#gk-company-desk summary:has-text("Job applications")');
+  await page.click('#gk-company-desk button:has-text("Check applications")');
+  await page.waitForFunction(() => /application\(s\) read/.test(document.getElementById('gk-company-status')?.textContent || ''), null, { timeout: 5000 });
+  await page.$eval('#gk-company-desk summary:has-text("Job applications")', n => n.scrollIntoView());
+  await shot('3b-team-hiring'); await dump('3b-team-hiring');
   // Record a 25-train monthly package through the real form.
   await page.click('#gk-company-desk .gkc-nav button:has-text("Trains")');
   await page.click('text=Record a sale');

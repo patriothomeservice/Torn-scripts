@@ -18,6 +18,22 @@ Directors: read the [director guide](GUIDE.md).
 
 Offline tests prove the logic does what it says. They do not prove every Torn industry returns the fields we expect. Use **Reports → Diagnostics** on a live company for that. It lists which fields arrived, with no names, IDs or money, so it is safe to paste in faction chat.
 
+## 4.2.0 changes
+
+- **Working-stat fit.** Live data showed Torn scoring every employee 1–4 points above the community formula, which paused all staffing suggestions. The desk now:
+  - searches one company-wide stat multiplier and rounding rule that reproduces Torn within 1 point for everyone, and uses it, labelled *Estimate*;
+  - otherwise, if Torn is never below the formula, treats the formula as a minimum: moves must beat the employee's current Torn score by more than 2;
+  - otherwise pauses and names who doesn't match, as before.
+- **Diagnostics** adds the Torn − formula gap by position, which basis is in use, the sales-check breakdown (close window, lines where value = units × price, product sales as a % of daily income), stock held as a % of the storage figure, the train-bank reading against the 20 cap, and the per-train gain basis. Still no names, IDs or money.
+- **Background daily close.** With a remembered (or PDA) key, the desk records the settled close once per TCT day while a Torn tab is in front, without being opened (about 4 reads). It stops as soon as you open the desk, which then takes over. Opt out in Reports, Planning preferences. The desk's own request cap rose from 6 to 12 per minute (Torn allows 100).
+- **Measured, not assumed:**
+  - Per-train gain is measured from close-to-close stats of an employee you trained (picked in the staff-training log), minus Torn's catalogue daily gains. It is used after 3 samples agreeing within 20%.
+  - A train bank above 20 is reported as evidence against the 20 cap.
+  - If you hold more stock than Torn's storage figure, the figure is read as free space instead of capacity.
+- **Hiring help.** Torn API v2 `company/applications` (Limited key) gives each applicant's working stats. The Team tab scores them in every position with the same basis as your staff and compares them with your weakest current employee there, on request only (1 read).
+- **Train ledger.** Today reminds you weekly to back up the ledger, and each sale has **Copy status message for buyer**.
+- Tested additionally as a Law Firm director (no stock lines): `SERVICE=1` in `npm run ui`.
+
 ## 4.1.1 changes
 
 - **No more signing in each time.** The key is typed once. With **Remember my key on this device** ticked (the default), it is saved in the userscript manager's storage (Tampermonkey) or the page's own storage if the manager has none, and the desk signs in by itself whenever it opens. On Torn PDA the desk uses PDA's key directly and stores nothing of its own.
@@ -70,16 +86,18 @@ Items cover cash shortfalls, out-of-stock lines, a full train bank, owed deliver
 | v2 `Authorization: ApiKey` header; `key=` query | Documented | Torn v2 OpenAPI spec; api.html |
 | v1 accepts the header | Unknown, so not used | Not in any doc we could read |
 | `/v2/company/snapshot` CSV with `type, rating, weekly_income` | Documented | v2 spec |
-| Rate limit 100 requests/min per user | Documented | api.html (desk self-limits to 6/min) |
+| Rate limit 100 requests/min per user | Documented | api.html (desk self-limits to 12/min) |
+| `v2/company/applications` with applicant `stats` (manual_labor, intelligence, endurance) | Documented, Limited key | v2 spec |
+| v2 employee `effectiveness` parts: working_stats, settled_in, book, merits, director_education, management, wrong_gender, addiction, inactivity, total | Documented field names | v2 spec (no descriptions) |
 | v1 field names (`trains_available`, `advertising_budget`, `effectiveness.working_stats`…) | Long-standing, not confirmed in docs | Same names used by other published director scripts; check with Diagnostics |
 | Catalogue per-position gains | Documented as **daily** gains from working | v2 spec `daily_gains`; not per-train gains |
-| +50 main / +25 second stat per train | **Assumption** carried from 4.0.0 | Shown to directors as an assumption |
+| +50 main / +25 second stat per train | **Assumption** until measured | Measured from your own logged training (3+ agreeing samples) replaces it |
 | 3-day hold before training new hires | **GK house rule** (kept by leadership decision) | Another published director tool uses the same hold; not in Torn docs |
-| Working-stat score formula | **Estimate**, checked against Torn | Suggestions pause if it differs from Torn by more than 1 point |
+| Working-stat score formula | **Community formula** (90 at requirement, +5 per doubling), checked against Torn | One live company: Torn 1–4 above it for all staff. Fitted, used as a minimum, or paused, as above |
 | Trains per close = stars + Trainer bonus | **Estimate**; published tools disagree on the bonus | Replaced by measured generation when available |
-| 20-train bank cap | Widely assumed; another published tool also caps at 20 | Not in Torn docs we read |
+| 20-train bank cap | Widely assumed; another published tool also caps at 20 | Not in Torn docs we read; a reading above 20 is flagged |
 | Company day closes about 18:00 TCT | Community knowledge (another tool uses 18:10) | Desk ignores readings 17:45–18:20 |
-| Storage figure = total capacity | **Assumption** | If it is actually free space, orders come out smaller, never larger |
+| Storage figure = total capacity | **Assumption**, checked | v2 names it `upgrades.storage_capacity` (no description). Read as free space if stock held exceeds it |
 | Peer income → star promotion | **Unknown**; Torn does not publish it | Shown as a benchmark only |
 
 ## Ideas taken from published director scripts, and what we left out
