@@ -246,3 +246,68 @@ test('API terms disclosure covers the five topics Torn asks tools to state', () 
   assert.deepEqual(t.TERMS.map(r => r[0]), ['Data storage', 'Data sharing', 'Purpose', 'Key storage', 'Key access level']);
   assert.match(t.TERMS[1][1], /api\.torn\.com/);
 });
+
+// Live report (Candle Shop, 4.1.1): Torn scored all 9 staff 1-4 points above the formula.
+test('a hidden company-wide stat boost is fitted only when it reproduces Torn for everyone', () => {
+  const t = candle();
+  const staff = [
+    employee(1, 'A', 'Quality Controller', [0, 2600, 1900]),
+    employee(2, 'B', 'Sales Assistant', [1700, 0, 3100]),
+    employee(3, 'C', 'Sales Assistant', [2300, 0, 2600]),
+    employee(4, 'D', 'Trainer', [2500, 2900, 0]),
+    employee(5, 'E', 'Quality Controller', [0, 4100, 1300]),
+  ];
+  for (const e of staff) e.effectiveness.working_stats = t.roleStatScore(e, e.position, 1.3, 'floor-total');
+  const r = t.staffing({ employees: staff, c: { employees_hired: 5 } });
+  assert.equal(r.check.ok, true);
+  assert.equal(r.check.basis, 'fitted');
+  for (const a of r.audit) assert.ok(Math.abs(a.torn - a.score) <= 1, 'fitted model within 1 of Torn');
+  assert.match(t.scoreBasisText(r), /fitted to Torn/);
+  assert.match(t.workGapLine(r), /^Working-stat gap \(Torn − formula\) by position: /);
+  assert.doesNotMatch(t.workGapLine(r) + t.workBasisLine(r), /\bA\b|\bB\b/, 'no employee names');
+});
+
+test('when no fit exists but Torn is never below the formula, the formula is used as a minimum', () => {
+  const t = candle();
+  const staff = [
+    scored(t, employee(1, 'A', 'Quality Controller', [0, 2600, 1900])),
+    scored(t, employee(2, 'B', 'Sales Assistant', [1700, 0, 3100])),
+    scored(t, employee(3, 'C', 'Sales Assistant', [2300, 0, 2600])),
+  ];
+  // Inconsistent boosts: +6, +2, +4 cannot come from one multiplier on these stats.
+  staff[0].effectiveness.working_stats += 6; staff[1].effectiveness.working_stats += 2; staff[2].effectiveness.working_stats += 4;
+  const fit = t.fitScores(staff.map(e => ({ e, role: e.position, torn: e.effectiveness.working_stats })));
+  const r = t.staffing({ employees: staff, c: { employees_hired: 3 } });
+  assert.equal(fit, null);
+  assert.equal(r.check.ok, true);
+  assert.equal(r.check.basis, 'minimum');
+  for (const m of r.moves) assert.ok(m.after > m.before + 2, 'a move must beat the Torn score by more than 2');
+  assert.match(t.scoreBasisText(r), /minimum/);
+});
+
+test('Torn below the formula, or a large gap, still pauses with names', () => {
+  const t = candle();
+  const staff = [
+    scored(t, employee(1, 'A', 'Quality Controller', [0, 2600, 1900])),
+    scored(t, employee(2, 'B', 'Sales Assistant', [1700, 0, 3100])),
+    scored(t, employee(3, 'C', 'Sales Assistant', [2300, 0, 2600])),
+  ];
+  staff[0].effectiveness.working_stats -= 9; staff[1].effectiveness.working_stats += 9;
+  const r = t.staffing({ employees: staff, c: { employees_hired: 3 } });
+  assert.equal(r.check.ok, false);
+  assert.deepEqual(r.issues.map(x => x.name).sort(), ['A', 'B']);
+});
+
+test('sales check detail explains an unverified day with counts and a ratio only', () => {
+  const t = candle();
+  const list = [{ name: 'Scented Candle', sold_amount: 10, price: 300, sold_worth: 3000 }, { name: 'Tea Light', sold_amount: 5, price: 60, sold_worth: 290 }];
+  const d = t.salesCheckDetail(list, 3300, Date.UTC(2026, 11, 6, 12));
+  assert.equal(d.settled, true);
+  assert.equal(d.consistent, 1);
+  assert.equal(d.inCatalogue, 2);
+  const line = t.salesCheckLine(d);
+  assert.match(line, /1\/2/);
+  assert.match(line, /99\.7% of daily income/);
+  assert.doesNotMatch(line, /\$|3,?300/);
+  assert.match(t.salesCheckLine(t.salesCheckDetail(list, 3300, Date.UTC(2026, 11, 6, 17, 50))), /INSIDE/);
+});
