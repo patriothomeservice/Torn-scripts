@@ -1,0 +1,86 @@
+# GK Company Desk
+
+A userscript for Torn PDA and Tampermonkey. Only verified Grassy Knoll [14821] directors see private tools, and only for their own company. Everything is read through the official Torn API. Nothing is clicked, bought, moved, trained or paid by the script.
+
+## Install
+
+- **Tampermonkey (desktop):** open the [raw script](https://raw.githubusercontent.com/patriothomeservice/Torn-scripts/main/gk-company-desk.user.js) and accept the install. Updates arrive automatically from this repository.
+- **Torn PDA:** copy the raw script into a new userscript entry, set injection to END, save and reload. If you already have Company Desk 4.0.0, replace that entry's text instead (back up the train ledger first). `npm run build` also makes a copy-and-install page in `company-desk/dist/`.
+
+Directors: read the [director guide](GUIDE.md).
+
+## Files
+
+- `../gk-company-desk.user.js`: the script (source of truth; the update URL points here)
+- `company-desk/tests/`: `npm test` runs offline unit tests (invented data) and Torn PDA compatibility checks; CI runs them on pull requests
+- `npm run ui`: drives the real script in Chromium at phone width against simulated API responses, as director and as member (needs Playwright)
+- `npm run upgrade-check`: records a train sale with 4.0.0, opens the same browser profile with the current script, and checks the debt and payment are unchanged
+
+Offline tests prove the logic does what it says. They do not prove every Torn industry returns the fields we expect. Use **Reports → Diagnostics** on a live company for that. It lists which fields arrived, with no names, IDs or money, so it is safe to paste in faction chat.
+
+## 4.1.0 changes
+
+**Today** now opens with a ranked list headed "N things to do today" or "Keep your current setup today". Each item is tagged with its source:
+- **Reported**: Torn's figure.
+- **Your ledger / Your reports**: recorded on this device.
+- **Estimate**: this desk's model.
+
+Items cover cash shortfalls, out-of-stock lines, a full train bank, owed deliveries (oldest booking first), staffing, addiction and inactivity penalties, the stock order, prices, advertising, any running trial, and how many closes were recorded this week. Items with nothing to change are folded into "Checked and unchanged".
+
+**Fixes**
+- **Director access:** decided only by the company profile's `director` field. Profile job text is ignored, because when it was missing a real director was shown member view.
+- **Repeat trials:** a price or advertising step that was trialled within 90 days is not suggested again, whatever the outcome (inconclusive, interrupted or archived). 4.0.0 only remembered trials that finished "complete", and only for 30 days.
+- **Staffing messages:** suggestions pause by naming the employee and the reason: Unassigned, unknown position, missing stats, or "Torn 82 / model 79". The table marks gaps over 1 point with ⚠.
+- **Equal-requirement positions:** a position whose two required stats are equal is now scored instead of blocking the whole team. It is excluded from training only, because the +50/+25 split is ambiguous there.
+- **Service industries:** a company with no purchasable stock says "nothing to order" instead of "unverified".
+- **Native form autofill removed.** It set values without the page noticing, so what Torn submitted could differ from what the director saw. "Copy order list" remains.
+- **Key passing:** v1 calls send the key as `key=` (the only form Torn documents for v1). v2 calls use the `Authorization: ApiKey` header (documented for v2).
+- **Catalogue shapes:** the catalogue loader accepts both the v1 and v2 layouts.
+- **Phone layout:** the header Close button was clipped at phone width, and table headers broke mid-word. Members' bottom bar no longer has empty slots.
+- **Preferences:** saving no longer resets the advertising cap. The cap is now editable.
+
+**New**
+- **Torn API terms disclosure** on the key screen: data storage, data sharing, purpose, key storage and key access level.
+- **Plain-language Torn API errors** (for example, a key whose access level is too low says a Limited key is needed).
+- **How to use this desk** guide on Today, and a Pricing Strategy education setting in Planning preferences.
+- **Update URL**: Tampermonkey installs update automatically from this repository.
+- **Storage limit:** the order respects Torn's reported storage figure.
+- **Train bank tracking:**
+  - "Bank now" = last Torn reading minus deliveries and staff training logged since.
+  - A full-bank warning (20/20).
+  - A "deliver now" list.
+  - A staff-training log, used to measure real generation per close from bank readings on either side of a close.
+  - The measured figure replaces the estimate once available.
+- **Training opportunity cost:** shows what the free trains would sell for, based on your own sales from the last 60 days.
+- **Peer benchmarks** add 25th and 75th percentiles and one sentence placing your weekly sales. They show the next star level's median as what those companies earn, never as a promotion threshold.
+- **Diagnostics panel.**
+
+## What we know, assume, or don't know
+
+| Topic | Status | Source |
+|---|---|---|
+| v2 `Authorization: ApiKey` header; `key=` query | Documented | Torn v2 OpenAPI spec; api.html |
+| v1 accepts the header | Unknown, so not used | Not in any doc we could read |
+| `/v2/company/snapshot` CSV with `type, rating, weekly_income` | Documented | v2 spec |
+| Rate limit 100 requests/min per user | Documented | api.html (desk self-limits to 6/min) |
+| v1 field names (`trains_available`, `advertising_budget`, `effectiveness.working_stats`…) | Long-standing, not confirmed in docs | Same names used by other published director scripts; check with Diagnostics |
+| Catalogue per-position gains | Documented as **daily** gains from working | v2 spec `daily_gains`; not per-train gains |
+| +50 main / +25 second stat per train | **Assumption** carried from 4.0.0 | Shown to directors as an assumption |
+| 3-day hold before training new hires | **GK house rule** (kept by leadership decision) | Another published director tool uses the same hold; not in Torn docs |
+| Working-stat score formula | **Estimate**, checked against Torn | Suggestions pause if it differs from Torn by more than 1 point |
+| Trains per close = stars + Trainer bonus | **Estimate**; published tools disagree on the bonus | Replaced by measured generation when available |
+| 20-train bank cap | Widely assumed; another published tool also caps at 20 | Not in Torn docs we read |
+| Company day closes about 18:00 TCT | Community knowledge (another tool uses 18:10) | Desk ignores readings 17:45–18:20 |
+| Storage figure = total capacity | **Assumption** | If it is actually free space, orders come out smaller, never larger |
+| Peer income → star promotion | **Unknown**; Torn does not publish it | Shown as a benchmark only |
+
+## Ideas taken from published director scripts, and what we left out
+
+We read two Greasy Fork director scripts for ideas. No code was copied: one is "All Rights Reserved", and we rewrote everything in our own style either way.
+
+- **Pythagoras Project CIS** (all rights reserved; ideas only).
+  - Ideas adopted: storage-capped ordering, a 3-day new-hire hold, flagging addiction and inactivity penalties, and nudging directors to sync daily.
+  - Different by design: that tool syncs through its author's own server. GK Desk keeps the key in page memory and never contacts any server but api.torn.com.
+- **Assistant Director** (MIT).
+  - Confirmed v1 key passing via `key=`.
+  - Left out its retail advisor. It raises or lowers prices from one day's sell-through using a fixed "elasticity", which is the evidence-free price-raising GK has ruled out.
