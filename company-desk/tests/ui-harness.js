@@ -67,10 +67,8 @@ const script = fs.readFileSync(path.join(__dirname, '..', '..', 'gk-company-desk
     const shotM = async name => { await page.screenshot({ path: path.join(out, name + '.png') }); fs.writeFileSync(path.join(out, name + '.txt'), await page.$eval('#gk-company-desk', n => n.innerText)); };
     await shotM('m1-member');
     await page.click('#gk-company-desk .gkc-nav button:has-text("Reports")');
-    await page.click('text=Compare same-type companies');
-    await page.click('text=Load same-type benchmarks');
-    await page.waitForFunction(() => /snapshot read/.test(document.getElementById('gk-company-status')?.textContent || ''), null, { timeout: 5000 });
-    await page.click('text=Compare same-type companies').catch(() => {});
+    await page.click('text=Load same-type companies');
+    await page.waitForFunction(() => /Same-type companies read/.test(document.getElementById('gk-company-status')?.textContent || ''), null, { timeout: 5000 });
     await shotM('m2-member-reports');
     const leaked = await page.$eval('#gk-company-desk', n => /900,000|Avery|addiction|Trains|Funds/.test(n.innerText));
     console.log(JSON.stringify({ errors, privateTextVisible: leaked }));
@@ -140,17 +138,33 @@ const script = fs.readFileSync(path.join(__dirname, '..', '..', 'gk-company-desk
   await page.$eval('#gk-company-desk .gkc-profit', n => n.scrollIntoView());
   await shot('9-profit-month'); await dump('9-profit-month');
   if (!/This month/.test(fs.readFileSync(path.join(out, '9-profit-month.txt'), 'utf8'))) errors.push('month view missing');
-  await page.click('#gk-company-desk .gkc-star button:has-text("Load same-type benchmarks")');
-  await page.waitForFunction(() => /snapshot read/.test(document.getElementById('gk-company-status')?.textContent || ''), null, { timeout: 5000 });
+  if (await page.$('#gk-company-desk .gkc-star button:has-text("Load same-type companies")')) {
+    await page.click('#gk-company-desk .gkc-star button:has-text("Load same-type companies")');
+    await page.waitForFunction(() => /Same-type companies read/.test(document.getElementById('gk-company-status')?.textContent || ''), null, { timeout: 5000 });
+  }
   await page.waitForTimeout(150);
   await page.$eval('#gk-company-desk .gkc-star', n => n.scrollIntoView());
   await shot('11-next-star'); await dump('11-next-star');
-  if (!/to reach the lower range of 7-star/.test(fs.readFileSync(path.join(out, '11-next-star.txt'), 'utf8'))) errors.push('star estimate missing');
+  if (!/lower range of 7-star companies[\s\S]*Typical weekly sales/.test(fs.readFileSync(path.join(out, '11-next-star.txt'), 'utf8'))) errors.push('star estimate missing');
   await page.click('#gk-company-desk button:has-text("Year · by month")');
   await page.waitForTimeout(150);
   await page.$eval('#gk-company-desk .gkc-profit', n => n.scrollIntoView());
   await shot('10-profit-year'); await dump('10-profit-year');
   if (!/This year/.test(fs.readFileSync(path.join(out, '10-profit-year.txt'), 'utf8'))) errors.push('year view missing');
+  // Back up everything, then load the same file back: it merges, so nothing is lost or doubled.
+  await page.click('#gk-company-desk .gkc-nav button:has-text("Reports")');
+  await page.click('#gk-company-desk summary:has-text("Backup and exports")');
+  const [dl] = await Promise.all([page.waitForEvent('download'), page.click('#gk-company-desk button:has-text("Back up everything")')]);
+  const backupFile = path.join(out, 'backup.json');
+  await dl.saveAs(backupFile);
+  const bj = JSON.parse(fs.readFileSync(backupFile, 'utf8'));
+  if (bj.app !== 'gkc-backup' || !bj.book?.sales?.length || !bj.reports?.length || !bj.news || !bj.profit) errors.push('backup incomplete: ' + Object.keys(bj).join(','));
+  await page.click('#gk-company-desk summary:has-text("Backup and exports")');
+  page.once('dialog', d => d.accept());
+  await page.setInputFiles('#gk-company-desk details:has(summary:has-text("Backup and exports")) input[type=file]', backupFile);
+  await page.waitForFunction(() => /Backup added/.test(document.getElementById('gk-company-status')?.textContent || ''), null, { timeout: 5000 }).catch(() => errors.push('backup not loaded'));
+  if (!/Trains owed to buyers\t22\b/.test(await page.$eval('#gk-company-desk .gkc-body', n => n.innerText))) errors.push('backup load changed the ledger totals');
+  await shot('13-backup');
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
   // Message buyer: opens Torn's compose page for Blake [12] and fills it in. It must never press Send.
   await page.route('https://www.torn.com/messages.php**', r => r.fulfill({ contentType: 'text/html', body: '<!doctype html><html><head><meta name="viewport" content="width=device-width"></head><body style="background:#222;color:#ddd"><form onsubmit="window.__sent=1;return false"><input id="ac-search-0"><input name="subject"><div class="editor-content mce-content-body" contenteditable="true"><p><br></p></div><button id="send">Send</button></form></body></html>' }));

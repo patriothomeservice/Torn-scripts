@@ -18,6 +18,22 @@ Directors: read the [director guide](GUIDE.md).
 
 Offline tests prove the logic does what it says. They do not prove every Torn industry returns the fields we expect. Use **Reports → Diagnostics** on a live company for that. It lists which fields arrived, with no names, IDs or money, so it is safe to paste in faction chat.
 
+## 4.7.0 changes
+
+Cleaner screens, better estimates, and records that survive a lost phone.
+
+- **Back up everything.** Reports, *Backup and exports* writes one file with the train ledger, recorded closes, profit tracker, company news, forecast record, trials and preferences. *Load a backup* merges into what is already on the device (matched by IDs and dates; reversals stay reversed), so it restores a device and also joins a phone and a PC. Train-only backups from earlier versions still load. Today reminds you weekly.
+- **Stock cover and overstock.** The Stock table shows days of stock (in hand plus on its way). Over 30 days of sales (or 4× your coverage setting) is marked as too much, with the cash tied up beyond your coverage. When storage is full and a product is running out, Today says so first.
+- **Buyer reminders on Today.** Money unpaid for 2+ days, and weekly or monthly deals ending within 3 days, each with a *Message* button (renewal message for ending deals).
+- **Wages on the Team tab.** Wage per day and wage per effectiveness point for each employee, plus wages as a share of daily sales. For comparison only.
+- **Better estimates.**
+  - Customers at the next close now use Torn's daily reports (kept 120 days) and the usual weekday pattern, so the price forecast can start after a couple of closes instead of waiting for many.
+  - Next star: weekly sales come from Torn's daily reports, so the trend is known from the first read; growth is the slope over up to 8 weeks, so one odd week moves it less. It gives the days to the lower range and to the middle of the next star, and a table of typical weekly sales and customers at each star for your type, read live from Torn once a week (one call).
+  - A price above the retail price is flagged, with the education that allows it.
+- **Removed or moved.** Break-even calculator (the forecast covers it); separate same-type comparison (now the star table); closed-reports table (now a CSV in Backup and exports); source-tag paragraph, help and company specials moved from Today into Reports, *Help and company reference*; Operating picture cut to the numbers you act on; Trains' daily activity folded away.
+
+What the research found (Torn Stats guides and live analytics; the Torn wiki and forums block automated reading): stars are reviewed weekly on Sunday around 18:00 TCT, one star at a time, against companies of the same type, with a widely reported but unpublished lifetime-sales requirement; trains are one per star per day plus Trainer bonus; pricing below the retail price gains customers and loyalty slowly, and BUS2700/BUS2900 allow +10%/+5% without losing customers; popularity does not affect income; low environment can cut income by up to a third. No published per-star income figures exist, which is why the desk reads them live from Torn.
+
 ## 4.6.0 changes
 
 - **Training a buyer counts as their delivery.** When company news shows the director trained someone who is the buyer on an open train sale, the trains are logged on that sale as a delivery (marked *from company news*), not as training on your own staff.
