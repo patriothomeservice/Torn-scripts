@@ -812,3 +812,63 @@ test('same-type snapshot also gives weekly customers per star when Torn includes
   const noCust = t.snapshotCohorts(['id,type,rating,weekly_income', '5,8,6,100', '9,8,7,5'].join('\n'), 5);
   assert.equal(noCust[7].customers, null);
 });
+
+test('snapshot taken-at comes from created_at + days_old, and stays unknown when they disagree or are missing', () => {
+  const t = candle();
+  const made = Date.UTC(2025, 0, 1) / 1000, at = Date.UTC(2026, 10, 27, 6); // a Friday morning
+  const head = 'id,created_at,days_old,type,rating,weekly_income';
+  const rows = [5, 11, 12, 13, 14, 15].map((id, i) => { const c = made + i * 3600 * 7; return `${id},${c},${Math.floor((at / 1000 - c) / 86400)},8,${6 + (i % 2)},${1000 * (i + 1)}`; });
+  const s = t.snapshotRows([head, ...rows].join('\n'));
+  assert.ok(Math.abs(s.at - at) < 86400000, 'within a day of the real time');
+  assert.ok(s.span < 86400000);
+  assert.equal(s.rows.length, 6);
+  assert.equal(t.snapshotRows(['id,type,rating,weekly_income', '5,8,6,1', '6,8,6,1', '7,8,6,1', '8,8,6,1', '9,8,6,1'].join('\n')).at, null);
+  assert.equal(t.snapshotRows([head, '5,0,1,8,6,1', '6,0,1,8,6,1', '7,0,1,8,6,1', '8,0,1,8,6,1', '9,0,1,8,6,1'].join('\n')).at, null, 'created_at 0 is not a date');
+});
+
+test('star reviews: Sunday 18:00 TCT, lists placed before or after, movers found', () => {
+  const t = candle();
+  assert.equal(t.lastReviewDay(Date.UTC(2026, 11, 7, 12)), '2026-12-06'); // Monday
+  assert.equal(t.lastReviewDay(Date.UTC(2026, 11, 6, 17)), '2026-11-29'); // Sunday before the review
+  assert.equal(t.lastReviewDay(Date.UTC(2026, 11, 6, 19)), '2026-12-06');
+  const R = Date.UTC(2026, 11, 6, 18);
+  assert.equal(t.listSide(R - 2 * DAY, 3600000, R), 'before');
+  assert.equal(t.listSide(R + DAY, 3600000, R), 'after');
+  assert.equal(t.listSide(R + 3600000, 0, R), 'other', 'too close to the review to tell');
+  assert.equal(t.listSide(R - 9 * DAY, 0, R), 'other', 'from an earlier week');
+  assert.equal(t.listSide(null, 0, R), null);
+  const before = [{ id: 1, star: 6, week: 100 }, { id: 2, star: 7, week: 300 }, { id: 3, star: 7, week: 50 }, { id: 4, star: 5, week: 10 }];
+  const after = [{ id: 1, star: 7, week: 120, age: 400 }, { id: 2, star: 7, week: 310 }, { id: 3, star: 6, week: 40, age: 900 }, { id: 9, star: 3, week: 1 }];
+  const m = t.starMovers(before, after);
+  assert.deepEqual(m.up, [{ id: 1, from: 6, to: 7, week: 110, age: 400 }]);
+  assert.deepEqual(m.down, [{ id: 3, from: 7, to: 6, week: 45, age: 900 }]);
+  assert.equal(m.n, 3, 'company 9 is new and company 4 closed: not compared');
+  assert.equal(t.starMovers(before, before).changed, 0, 'identical lists show Torn ignored the date');
+});
+
+test('star moves pooled over reviews feed the next-star target and the at-risk note', () => {
+  const t = candle();
+  const up = w => ({ id: w, from: 7, to: 8, week: w, age: 500 }), down = (s, w) => ({ id: w + 1, from: s, to: s - 1, week: w, age: 300 });
+  const store = { v: 1, reviews: {
+    '2026-11-22': { up: [up(5e6), up(6e6)], down: [down(7, 1e6), down(7, 2e6)] },
+    '2026-11-29': { err: 'Torn did not return lists from both sides of this review.' },
+    '2026-12-06': { up: [up(7e6), up(8e6), up(9e6)], down: [down(7, 3e6), down(7, 4e6), down(7, 5e6), down(8, 4e6)] } } };
+  const s = t.moverStats(store, 8);
+  assert.equal(s.reviews, 2, 'reviews with an error are not counted');
+  assert.deepEqual([s.up.n, s.up.median, s.up.p25, s.up.age], [5, 7e6, 6e6, 500]);
+  assert.deepEqual(s.latest, { day: '2026-12-06', up: 3, down: 4 });
+  const bench = Array.from({ length: 11 }, () => ({ n: 0 }));
+  bench[8] = { n: 20, p25: 9e6, median: 12e6 };
+  const now = Date.UTC(2026, 11, 7, 12);
+  const est = t.starEstimate({ rating: 7, weekly: 6.5e6, bench, movers: s, now });
+  assert.equal(est.basis, 'reviews');
+  assert.equal(est.target, 6e6, 'lower range of companies seen reaching 8 stars, not of all 8-star holders');
+  assert.match(est.text, /reached 8 stars at recent reviews/);
+  const few = t.starEstimate({ rating: 7, weekly: 6.5e6, bench, movers: t.moverStats({ v: 1, reviews: { '2026-12-06': { up: [up(1)], down: [] } } }, 8), now });
+  assert.equal(few.basis, 'holders', 'under five seen: holders of the star');
+  assert.equal(few.target, 9e6);
+  const risk = t.starRisk(7, 2.5e6, store);
+  assert.deepEqual(risk, { star: 7, weekly: 2.5e6, median: 3e6, n: 5 });
+  assert.equal(t.starRisk(7, 3.5e6, store), null, 'above the typical company that fell');
+  assert.equal(t.starRisk(8, 1, store), null, 'fewer than five seen');
+});

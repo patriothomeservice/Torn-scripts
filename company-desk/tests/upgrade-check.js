@@ -21,7 +21,7 @@ const newScript = fs.readFileSync(path.join(__dirname, '..', '..', 'gk-company-d
   const page = ctx.pages()[0] || await ctx.newPage();
   const errors = []; page.on('pageerror', e => errors.push(e.message));
   await page.route('https://www.torn.com/**', r => r.fulfill({ contentType: 'text/html', body: '<!doctype html><body></body>' }));
-  await page.exposeFunction('__api', url => { const k = Object.keys(api).sort((a, b) => b.length - a.length).find(p => url.includes(p)); return JSON.stringify(api[k] || { error: { code: 99 } }); });
+  const urls = []; await page.exposeFunction('__api', url => { urls.push(url); const k = Object.keys(api).sort((a, b) => b.length - a.length).find(p => url.includes(p)); return JSON.stringify(api[k] || { error: { code: 99 } }); });
   await ctx.addInitScript(() => { window.GM_xmlhttpRequest = o => { window.__api(o.url).then(b => o.onload({ status: 200, responseText: b, finalUrl: o.url })); return { abort() {} }; }; });
   const open = async script => {
     await page.goto('https://www.torn.com/companies.php'); await page.addScriptTag({ content: script });
@@ -44,7 +44,10 @@ const newScript = fs.readFileSync(path.join(__dirname, '..', '..', 'gk-company-d
   const before = await card();
   await open(newScript);
   const after = await card();
+  // This mock answers only the old API: the desk must fall back once, then stay on it (no second new-API try).
+  const v2tries = urls.filter(u => u.includes('v2/user?selections=profile')).length, v1reads = urls.filter(u => u.includes('user/?selections=profile') && !u.includes('v2/')).length;
+  if (v2tries !== 1 || v1reads < 1) errors.push('old-API fallback: ' + v2tries + ' new-API tries, ' + v1reads + ' old-API reads');
   console.log(JSON.stringify({ before, after, errors }, null, 1));
   await ctx.close();
-  process.exit(before === after && after.includes('12 owed') && after.includes('$3,800,000 unpaid') ? 0 : 1);
+  process.exit(!errors.length && before === after && after.includes('12 owed') && after.includes('$3,800,000 unpaid') ? 0 : 1);
 })().catch(e => { console.error('FAILED', e.message); process.exit(1); });
