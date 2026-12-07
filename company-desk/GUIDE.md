@@ -15,8 +15,8 @@ For Grassy Knoll [14821] directors. About five minutes a day.
    - *Your ledger / Your reports*: what you recorded on this device.
    - *Estimate*: the desk's own model.
 4. **Track profit in Reports, Profit tracker.** Tap *Week · by day*, *Month · by week* or *Year · by month*. Gross profit is sales minus stock cost; net also takes off wages and ads; *Net + trains* adds the train payments you logged. A close the desk did not read shows as *not recorded*.
-5. **Next star.** Reports, Next star (estimate): tap *Load same-type benchmarks* about once a week. It is an estimate; Torn does not publish the star rule.
-6. **Price forecast.** Stock tab, Price forecast (Estimate): what the desk expects at the next close, and the price it forecasts would do better. Its record shows how close past forecasts came. It only suggests a test once that record is good.
+5. **Next star.** Reports, Next star: days to the lower range and the middle of the next star, and typical weekly sales and customers at each star for your type. It refreshes itself weekly. Torn reviews stars every Sunday around 18:00 TCT, one star at a time; it is an estimate.
+6. **Stock and price forecast.** The Stock table shows days of stock and flags anything over 30 days as too much. The price forecast (Estimate) uses your weekday pattern from Torn's daily reports; it only suggests a small test once its record is good.
 7. **Company news.** Read by itself: training is logged for you, staff changes show on Today, and deposits/withdrawals are kept out of profit. Needs a Limited key.
 8. **Make changes yourself in Torn.** The desk never buys, trains, moves staff, changes prices or moves money.
 
@@ -28,7 +28,8 @@ For Grassy Knoll [14821] directors. About five minutes a day.
 - **Message buyer** on any sale opens Torn's message page addressed to that buyer with the status filled in (delivered, still owed, paid and outstanding). Check it and tap Send. The desk never sends it for you.
 - Trains promised to buyers are set aside before the Team tab suggests any staff training. New hires can't be trained in their first 72 hours (Torn's Recruit status; GK keeps the same 3-day hold).
 - **Reports, Operating picture** shows train payments received and sales booked next to company income, and company net with trains added (cash received, or sales booked). Log payments when they arrive so the cash line is right.
-- **Back up the train ledger** (Trains, History and private exports) before clearing browser data or changing phones. The ledger lives only on your device. Today reminds you weekly if you haven't.
+- **Back up everything** (Reports, Backup and exports) before clearing browser data or changing phones. Loading a backup adds to what is there, so it also joins a phone and a PC. Today reminds you weekly.
+- **Unpaid buyers and ending deals** show on Today with a Message button.
 
 ## Team and hiring
 - **Torn work / model.** The desk uses the Torn wiki's working-stat formula. If you completed **BUS2110**, Torn multiplies your employees' working stats by 1.2, so Torn's numbers run 1–4 points above the plain formula; the desk spots this by itself and says so. If Torn's number still differs, the desk looks for one stat adjustment that reproduces Torn for every employee and uses it (marked *Estimate*). If none fits but Torn scores everyone at or above the desk, the desk's numbers are treated as minimums (▲) and a move is shown only if it still wins clearly. Otherwise suggestions pause and name who doesn't match (⚠).

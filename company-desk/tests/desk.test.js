@@ -221,16 +221,22 @@ test('positions with two equal stat requirements are scored but not trained', ()
   assert.match(plan.excluded[0].reason, /split per train is unknown/);
 });
 
-test('peer position is a benchmark sentence, never a promotion threshold', () => {
+test('star trend: weekly sales from daily reports, growth from the slope, not one odd week', () => {
   const t = candle();
-  const b = Array.from({ length: 11 }, () => ({ n: 0 }));
-  b[6] = { n: 6, p25: 70000, median: 85000, p75: 100000 };
-  b[7] = { n: 5, p25: 120000, median: 150000, p75: 190000 };
-  const line = t.peerPosition(b, 6, 88000);
-  assert.match(line, /between the median and the 75th percentile of 6 other 6-star/);
-  assert.match(line, /not the sales needed for a star/);
-  assert.match(t.peerPosition(b, 7, 1), /below the 25th/);
-  assert.match(t.peerPosition(b, 5, 1), /fewer than five/);
+  // 3 complete Monday-Sunday weeks of daily reports plus 3 days of a fourth week (incomplete, ignored).
+  const days = {};
+  const start = Date.UTC(2026, 10, 9); // Monday 9 Nov
+  for (let i = 0; i < 24; i++) days[new Date(start + i * 86400000).toISOString().slice(0, 10)] = { customers: 100, income: 1000 * (1 + Math.floor(i / 7)) };
+  const w = t.salesWeeks(days, null);
+  assert.deepEqual(w.map(x => [x.week, x.sales]), [['2026-11-09', 7000], ['2026-11-16', 14000], ['2026-11-23', 21000]]);
+  // A tracker week for the same Monday is replaced by the complete daily-report week.
+  assert.equal(t.salesWeeks(days, { weeks: { '2026-11|2026-11-09': { n: 7, sales: 1 } } })[0].sales, 7000);
+  // Steady 5% a week with one bad week in the middle: the slope stays close to 5%.
+  const g = [100, 105, 110.25, 60, 121.55, 127.63].map(sales => ({ sales }));
+  const r = t.weeklyGrowth(g);
+  assert.equal(r.n, 6);
+  assert.ok(r.g > 0 && r.g < 0.12, 'growth ' + r.g);
+  assert.equal(t.weeklyGrowth(g.slice(0, 2)), null);
 });
 
 test('Torn API errors read as plain language and never imply an action happened', () => {
@@ -541,6 +547,9 @@ test('next-star estimate: Sunday reviews, peer lower range, and growth in comple
   const g = [6e6 / 1.05 ** 2, 6e6 / 1.05, 6e6].map(sales => ({ sales }));
   const trend = t.starEstimate({ rating: 7, weekly: 6000000, bench, weeks: g, now });
   assert.deepEqual([trend.state, trend.weeks, trend.date, trend.days, trend.growth], ['trend', 4, '2027-01-03', 28, 5]);
+  // The middle of the next star (median 9.0m) is also given: ln(9/6)/ln(1.05) = 8.3 -> 9 weeks.
+  assert.equal(trend.midDays, 7 + 8 * 7);
+  assert.match(trend.text, /middle/);
   // Complete weeks only, with month parts joined back together.
   const L = { weeks: { '2026-11|2026-11-30': { n: 1, sales: 100 }, '2026-12|2026-11-30': { n: 6, sales: 600 }, '2026-11|2026-11-23': { n: 5, sales: 500 } } };
   assert.deepEqual(t.profitWeeks(L), [{ week: '2026-11-30', sales: 700 }]);
@@ -708,4 +717,98 @@ test('price forecast: customers from similar conditions, units per customer from
   assert.equal(t.forecastRecord({ scored: Array.from({ length: 5 }, (_, i) => ({ day: 'd' + i, miss: 0.2 })) }).proven, false);
   // Not proven: no forecast-led test.
   assert.equal(t.forecastProposal(f, rec, m, rows, { mode: 'Growth' }, [], now), null);
+});
+
+test('stock health: days of stock, overstock and a full warehouse (the 499,997 of 500,000 case)', () => {
+  const t = candle();
+  const row = (name, cost, stock, ordered, demand) => ({ name, cost, stock, ordered, demand });
+  const m = { storage: 500000, stock: [row('Scented Candle', 100, 273787, 226200, 5000), row('Tea Light', 20, 10, 0, 100)] };
+  const h = t.stockHealth(m, { days: 3 });
+  assert.equal(h.full, true);
+  assert.deepEqual(h.over.map(r => [r.name, Math.round(r.days)]), [['Scented Candle', 100]]);
+  assert.deepEqual(h.low.map(r => r.name), ['Tea Light']);
+  // Tied up: stock beyond 3 days of sales, at cost.
+  assert.equal(h.tied, (499987 - 15000) * 100);
+  const plan = t.todayPlan({ stock: m.stock, funds: 1e9, payroll: 1, ad: 1 }, { health: h, trains: null });
+  const item = plan.items.find(i => /Storage full/.test(i.title));
+  assert.ok(item && item.level === 'urgent', JSON.stringify(plan.items.map(i => i.title)));
+  assert.match(item.title, /Tea Light runs out in under a day/);
+  assert.match(item.detail, /Scented Candle 100 days/);
+  // Room left: overstock is information, not urgent.
+  const roomy = t.stockHealth({ ...m, storage: 2000000 }, { days: 3 });
+  const p2 = t.todayPlan({ stock: m.stock, funds: 1e9, payroll: 1, ad: 1 }, { health: roomy, trains: null });
+  assert.equal(p2.items.find(i => /Overstocked/.test(i.title)).level, 'info');
+});
+
+test('buyer reminders: unpaid for 2+ days and weekly/monthly deals ending soon', () => {
+  const t = candle();
+  const now = Date.UTC(2026, 11, 7, 12);
+  const sale = (id, buyer, day, extra = {}) => ({ id, buyer, player: '', day, qty: 10, unit: 100, pricing: 'unit', at: Date.parse(day), void: false, events: [], term: 'once', ...extra });
+  const b = { sales: [
+    sale('a', 'Old', '2026-12-04'),
+    sale('b', 'New', '2026-12-07'),
+    sale('c', 'Paid', '2026-12-01', { events: [{ id: 'p', kind: 'payment', n: 1000, day: '2026-12-01', at: 1, void: false }] }),
+    sale('d', 'Weekly', '2026-12-03', { term: 'week', start: '2026-12-03', events: [{ id: 'q', kind: 'payment', n: 1000, day: '2026-12-03', at: 1, void: false }] }),
+    sale('e', 'Renewed', '2026-12-03', { term: 'week', start: '2026-12-03', events: [{ id: 'r', kind: 'payment', n: 1000, day: '2026-12-03', at: 1, void: false }] }),
+    sale('f', 'Renewed', '2026-12-06', { events: [{ id: 's', kind: 'payment', n: 1000, day: '2026-12-06', at: 1, void: false }] }),
+  ] };
+  const c = t.tlChase(b, now);
+  assert.deepEqual(c.map(x => [x.kind, x.buyer]), [['unpaid', 'Old'], ['ending', 'Weekly']]);
+  assert.equal(c[1].end, '2026-12-09');
+  assert.match(t.tlRenewMessage(b.sales[3]), /weekly train deal \(2026-12-03 to 2026-12-09\) ends 2026-12-09\. 0 of 10 trains delivered, 10 still owed\. Would you like to renew\?/);
+  const plan = t.todayPlan({ stock: [], funds: 1e9, payroll: 1, ad: 1 }, { chase: c, trains: null });
+  const collect = plan.items.find(i => /Collect/.test(i.title));
+  assert.deepEqual(collect.act, { label: 'Message Old', sale: 'a', kind: 'status' });
+  assert.equal(plan.items.find(i => /deal ends/.test(i.title)).act.kind, 'renew');
+});
+
+test('backup merge joins two devices without losing or duplicating anything', () => {
+  const t = candle();
+  const ev = (id, kind, n, extra = {}) => ({ id, kind, n, day: '2026-12-05', at: 1, void: false, ...extra });
+  const sale = (id, events) => ({ id, buyer: 'B', player: '12', day: '2026-12-05', qty: 10, unit: 100, pricing: 'unit', at: 1, void: false, events, term: 'once' });
+  const phone = { schema: 2, company: 5, rev: 4, days: { '2026-12-05': [{ at: 10, bank: 3, expected: null }] }, uses: [{ id: 'u1', day: '2026-12-05', n: 1, at: 1, void: false }],
+    sales: [sale('s1', [ev('e1', 'payment', 500)])] };
+  const pc = { schema: 2, company: 5, rev: 9, days: { '2026-12-05': [{ at: 20, bank: 5, expected: null }] }, uses: [{ id: 'u1', day: '2026-12-05', n: 1, at: 1, void: true }, { id: 'u2', day: '2026-12-05', n: 2, at: 2, void: false }],
+    sales: [sale('s1', [ev('e1', 'payment', 500), ev('e2', 'delivery', 3)]), sale('s2', [])] };
+  const m = t.mergeBook(phone, pc);
+  assert.deepEqual(m.sales.map(s => [s.id, s.events.map(e => e.id).join('+')]), [['s1', 'e1+e2'], ['s2', '']]);
+  assert.deepEqual(m.uses.map(u => [u.id, u.void]), [['u1', true], ['u2', false]], 'a reversal on either device stays reversed');
+  assert.deepEqual(m.days['2026-12-05'].map(o => o.at), [10, 20]);
+  assert.equal(m.rev, 9);
+  // Merging the same backup again changes nothing.
+  assert.deepEqual(t.mergeBook(m, pc).sales, m.sales);
+  // Closes: one per day, existing kept, sorted.
+  const r = t.mergeReports([{ reportDay: '2026-12-05', stock: [], v: 'here' }], [{ reportDay: '2026-12-05', stock: [], v: 'there' }, { reportDay: '2026-12-04', stock: [] }]);
+  assert.deepEqual(r.map(x => [x.reportDay, x.v]), [['2026-12-04', undefined], ['2026-12-05', 'here']]);
+  // Forecast record: scored closes joined by day.
+  assert.equal(t.mergeForecast({ v: 1, scored: [{ day: 'a' }] }, { v: 1, scored: [{ day: 'a' }, { day: 'b' }] }).scored.length, 2);
+  // Only backups of this company are accepted; old train-only backups still load.
+  assert.throws(() => t.backupParts({ app: 'gkc-backup', v: 1, company: 6 }, 5), /not a backup of this company/);
+  assert.deepEqual(Object.keys(t.backupParts({ app: 'gkc-train-ledger', book: phone }, 5)), ['book']);
+});
+
+test('customer forecast uses daily reports and the weekday pattern', () => {
+  const t = candle();
+  // 8 weeks of daily reports: Saturdays get 1,500 customers, other days 1,000.
+  const days = {};
+  const start = Date.UTC(2026, 9, 12); // Monday 12 Oct
+  for (let i = 0; i < 56; i++) { const d = new Date(start + i * 86400000); days[d.toISOString().slice(0, 10)] = { customers: d.getUTCDay() === 6 ? 1500 : 1000, income: 1 }; }
+  const now = Date.UTC(2026, 11, 5, 12); // Saturday 5 Dec, before the close
+  const f = t.weekdayFactors(days, now);
+  assert.ok(Math.abs(f[6] - 1.5) < 1e-9 && Math.abs(f[1] - 1) < 1e-9);
+  const sat = t.customerForecast([], {}, { days, day: '2026-12-05', now });
+  assert.deepEqual([sat.basis, sat.weekday, Math.round(sat.customers)], ['reports', true, 1500]);
+  const mon = t.customerForecast([], {}, { days, day: '2026-12-07', now });
+  assert.equal(Math.round(mon.customers), 1000);
+  // Without reports and with fewer than 3 closes there is no forecast.
+  assert.equal(t.customerForecast([], {}, {}), null);
+});
+
+test('same-type snapshot also gives weekly customers per star when Torn includes them', () => {
+  const t = candle();
+  const rows = ['id,type,rating,weekly_income,weekly_customers', '5,8,6,100,10', ...[1, 2, 3, 4, 5].map(i => `${10 + i},8,7,${1000 * i},${100 * i}`)];
+  const b = t.snapshotCohorts(rows.join('\n'), 5);
+  assert.deepEqual([b[7].n, b[7].median, b[7].customers], [5, 3000, 300]);
+  const noCust = t.snapshotCohorts(['id,type,rating,weekly_income', '5,8,6,100', '9,8,7,5'].join('\n'), 5);
+  assert.equal(noCust[7].customers, null);
 });
