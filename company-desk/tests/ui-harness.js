@@ -86,7 +86,7 @@ const script = fs.readFileSync(path.join(__dirname, '..', '..', 'gk-company-desk
   await dump('1b-today-news');
   const newsStatus = await page.$eval('#gk-company-status', n => n.textContent);
   fs.writeFileSync(path.join(out, '1b-news-status.txt'), newsStatus);
-  if (!SERVICE && !/3 train\(s\) on staff logged/.test(newsStatus)) errors.push('training not imported from news: ' + newsStatus);
+  if (!SERVICE && !/3 train\(s\) logged from company news · 3 on your own staff/.test(newsStatus)) errors.push('training not imported from news: ' + newsStatus);
   if (!SERVICE && !/joined/.test(fs.readFileSync(path.join(out, '1b-today-news.txt'), 'utf8'))) errors.push('staff change from news not shown on Today');
   for (const [i, tab] of ['Team', 'Stock', 'Trains', 'Reports'].entries()) {
     await page.click(`#gk-company-desk .gkc-nav button:has-text("${tab}")`);
@@ -107,16 +107,28 @@ const script = fs.readFileSync(path.join(__dirname, '..', '..', 'gk-company-desk
   await page.waitForFunction(() => /application\(s\) read/.test(document.getElementById('gk-company-status')?.textContent || ''), null, { timeout: 5000 });
   await page.$eval('#gk-company-desk summary:has-text("Job applications")', n => n.scrollIntoView());
   await shot('3b-team-hiring'); await dump('3b-team-hiring');
-  // Record a 25-train monthly package through the real form.
+  // Record a 25-train monthly package through the real form, for Blake [12], whom company news shows
+  // was trained 3 times: those 3 must move from staff training to deliveries on this sale.
   await page.click('#gk-company-desk .gkc-nav button:has-text("Trains")');
   await page.click('text=Record a sale');
-  await page.fill('#gk-company-desk label:has-text("Buyer name") input', 'Test Buyer');
+  await page.fill('#gk-company-desk label:has-text("Buyer name") input', 'Blake');
+  await page.fill('#gk-company-desk label:has-text("Torn ID") input', '12');
+  await page.fill('#gk-company-desk label:has-text("Purchase date") input', new Date(Date.now() - 86400000).toISOString().slice(0, 10));
   await page.selectOption('#gk-company-desk label:has-text("Sale term") select', 'Monthly');
   await page.fill('#gk-company-desk label:has-text("Trains bought") input', '25');
   await page.fill('#gk-company-desk label:has-text("Price per train") input', '450000');
   await page.click('#gk-company-desk button:has-text("Save sale")');
   await page.waitForFunction(() => /Sale saved/.test(document.getElementById('gk-company-status')?.textContent || ''), null, { timeout: 5000 });
+  const saleStatus = await page.$eval('#gk-company-status', n => n.textContent);
+  if (!/3 train\(s\) already given to this buyer/.test(saleStatus)) errors.push('news training not matched to the sale: ' + saleStatus);
   await shot('6-trains-after-sale'); await dump('6-trains-after-sale');
+  if (!/Blake \[12\] · Monthly · 22 owed/.test(fs.readFileSync(path.join(out, '6-trains-after-sale.txt'), 'utf8'))) errors.push('delivery not shown on the sale');
+  await page.click('#gk-company-desk summary:has-text("Blake [12]")');
+  if (!/3 delivered \(from company news\)/.test(await page.$eval('#gk-company-desk details:has(summary:has-text("Blake [12]"))', n => n.innerText))) errors.push('news delivery line missing on the sale card');
+  await page.click('#gk-company-desk summary:has-text("Trains used on your own staff")');
+  if (/used on Blake/.test(await page.$eval('#gk-company-desk details:has(summary:has-text("Trains used on your own staff"))', n => n.innerText))) errors.push('buyer training still listed as staff training');
+  await page.$eval('#gk-company-desk details:has(summary:has-text("Blake [12]"))', n => n.scrollIntoView());
+  await shot('6b-sale-card');
   await page.click('#gk-company-desk .gkc-nav button:has-text("Today")');
   await page.waitForTimeout(200);
   await shot('7-today-after-sale'); await dump('7-today-after-sale');
@@ -140,6 +152,19 @@ const script = fs.readFileSync(path.join(__dirname, '..', '..', 'gk-company-desk
   await shot('10-profit-year'); await dump('10-profit-year');
   if (!/This year/.test(fs.readFileSync(path.join(out, '10-profit-year.txt'), 'utf8'))) errors.push('year view missing');
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+  // Message buyer: opens Torn's compose page for Blake [12] and fills it in. It must never press Send.
+  await page.route('https://www.torn.com/messages.php**', r => r.fulfill({ contentType: 'text/html', body: '<!doctype html><html><head><meta name="viewport" content="width=device-width"></head><body style="background:#222;color:#ddd"><form onsubmit="window.__sent=1;return false"><input id="ac-search-0"><input name="subject"><div class="editor-content mce-content-body" contenteditable="true"><p><br></p></div><button id="send">Send</button></form></body></html>' }));
+  await page.click('#gk-company-desk .gkc-nav button:has-text("Trains")');
+  await page.$eval('#gk-company-desk details:has(summary:has-text("Blake [12]"))', n => { n.open = true; });
+  await page.click('#gk-company-desk details:has(summary:has-text("Blake [12]")) button:has-text("Message buyer")');
+  await page.waitForURL(/messages\.php#\/p=compose&XID=12$/, { timeout: 5000 }).catch(() => errors.push('compose page not opened for XID 12: ' + page.url()));
+  await page.addScriptTag({ content: script });
+  await page.waitForFunction(() => /Train sale booked/.test(document.querySelector('.editor-content')?.textContent || ''), null, { timeout: 5000 }).catch(() => errors.push('message text not filled'));
+  const mail = await page.evaluate(() => ({ to: document.querySelector('#ac-search-0').value, subject: document.querySelector('input[name=subject]').value, body: document.querySelector('.editor-content').textContent, sent: !!window.__sent, banner: document.getElementById('gk-company-mail')?.textContent || '' }));
+  fs.writeFileSync(path.join(out, '12-message-buyer.txt'), JSON.stringify(mail, null, 1));
+  await shot('12-message-buyer');
+  if (mail.sent) errors.push('message was sent by the script');
+  if (mail.to !== 'Blake [12]' || mail.subject !== 'Train sale update' || !/3 of 25 trains delivered, 22 still owed/.test(mail.body) || !/tap Send yourself/.test(mail.banner)) errors.push('compose fill wrong: ' + JSON.stringify(mail));
   console.log(JSON.stringify({ errors, horizontalOverflow: overflow }, null, 1));
   await browser.close();
 })().catch(e => { console.error('HARNESS FAILED:', e.message); process.exit(1); });

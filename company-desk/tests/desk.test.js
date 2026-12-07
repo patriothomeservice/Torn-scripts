@@ -617,6 +617,50 @@ test('training from news is logged once per person per day, never on top of manu
   assert.equal(t.tlImportTraining(b, trained, at(23, 0)).added, 0);
 });
 
+test('training a buyer is logged as a delivery on their open sale, not as staff training', () => {
+  const t = candle();
+  const at = h => Date.UTC(2026, 11, 7, h);
+  const sale = (id, player, buyer, qty, day, events = []) => ({ id, buyer, player, qty, unit: 400000, pricing: 'unit', day, at: Date.parse(day + 'T12:00:00Z'), void: false, events, term: 'once' });
+  const b = { sales: [sale('s1', '12', 'Blake', 2, '2026-12-06'), sale('s2', '12', 'Blake', 5, '2026-12-07'), sale('s3', '', 'Dana', 4, '2026-12-07')], uses: [] };
+  const trained = [...[1, 2, 3, 4].map(i => ({ kind: 'trained', at: at(10) + i, day: '2026-12-07', who: 12, name: 'Blake', role: 'Cleaner' })),
+    ...[1, 2].map(i => ({ kind: 'trained', at: at(11) + i, day: '2026-12-07', who: 44, name: 'Dana', role: 'Cleaner' })),
+    { kind: 'trained', at: at(12), day: '2026-12-07', who: 22, name: 'Avery', role: 'Trainer' }];
+  const r = t.tlImportTraining(b, trained, at(20));
+  assert.deepEqual([r.added, r.delivered, r.covered], [7, 6, 0]);
+  // Oldest open sale first: 2 to s1, then 2 to s2. Dana's sale has no Torn ID, so she is matched by name.
+  const given = id => b.sales.find(s => s.id === id).events.filter(e => !e.void && e.kind === 'delivery').reduce((a, e) => a + e.n, 0);
+  assert.deepEqual([given('s1'), given('s2'), given('s3')], [2, 2, 2]);
+  assert.ok(b.sales[0].events.every(e => e.src === 'news' && e.who === 12 && e.name === 'Blake'));
+  // Only Avery (not a buyer) stays as staff training, with a name.
+  const staff = b.uses.filter(u => !u.void);
+  assert.deepEqual(staff.map(u => [u.who, u.n, u.name]), [[22, 1, 'Avery']]);
+  assert.equal(b.uses.filter(u => u.void && u.moved === 'sale').length, 2);
+  // Bank arithmetic is unchanged: every train is either delivered or used, once.
+  assert.equal(staff.reduce((a, u) => a + u.n, 0) + given('s1') + given('s2') + given('s3'), 7);
+  // A sale recorded after the training was imported picks it up.
+  b.sales.push(sale('s4', '22', 'Avery', 3, '2026-12-07'));
+  assert.equal(t.tlMatchNews(b).moved, 1);
+  assert.equal(b.uses.filter(u => !u.void).length, 0);
+  // Running again changes nothing.
+  assert.deepEqual(t.tlMatchNews(b), { moved: 0, covered: 0 });
+});
+
+test('trains beyond what a buyer is owed stay as staff training; a hand-logged delivery that day wins', () => {
+  const t = candle();
+  const at = h => Date.UTC(2026, 11, 7, h);
+  const b = { sales: [{ id: 's1', buyer: 'Blake', player: '12', qty: 2, unit: 1, pricing: 'unit', day: '2026-12-07', at: at(9), void: false, term: 'once', events: [] },
+    { id: 's2', buyer: 'Casey', player: '13', qty: 5, unit: 1, pricing: 'unit', day: '2026-12-07', at: at(9), void: false, term: 'once', events: [{ id: 'm1', kind: 'delivery', n: 3, day: '2026-12-07', at: at(9), void: false }] }], uses: [] };
+  const trained = [...[1, 2, 3].map(i => ({ kind: 'trained', at: at(10) + i, day: '2026-12-07', who: 12, name: 'Blake', role: 'Cleaner' })),
+    ...[1, 2, 3].map(i => ({ kind: 'trained', at: at(11) + i, day: '2026-12-07', who: 13, name: 'Casey', role: 'Cleaner' }))];
+  const r = t.tlImportTraining(b, trained, at(20));
+  assert.deepEqual([r.added, r.delivered, r.covered], [6, 2, 3]);
+  assert.deepEqual(b.uses.filter(u => !u.void).map(u => [u.who, u.n]), [[12, 1]]);
+  assert.equal(b.sales[1].events.length, 1);
+  // A sale booked after the training day does not claim it.
+  const c = { sales: [{ id: 's9', buyer: 'Blake', player: '12', qty: 2, unit: 1, pricing: 'unit', day: '2026-12-08', at: at(30), void: false, term: 'once', events: [] }], uses: [] };
+  assert.equal(t.tlImportTraining(c, trained.slice(0, 1), at(20)).delivered, 0);
+});
+
 test('price forecast: customers from similar conditions, units per customer from prices actually charged', () => {
   const t = candle();
   const D = 86400000, base = Date.UTC(2026, 10, 1, 19);
