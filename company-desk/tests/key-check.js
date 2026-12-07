@@ -10,12 +10,12 @@ const MODE = process.argv[2] || 'gm';
 const script = fs.readFileSync(path.join(__dirname, '..', '..', 'gk-company-desk.user.js'), 'utf8')
   .replace(/###PDA-APIKEY###/g, MODE === 'pda' ? 'abcdefghABCDEFGH' : '###PDA-APIKEY###'); // what Torn PDA does
 const company = { ID: 5, name: 'Test Candles', company_type: 8, director: 1, rating: 6, employees_hired: 0, employees_capacity: 10, daily_income: 0, weekly_income: 0, employees: {} };
-let rejectKey = false, calls = 0;
+let rejectKey = false, calls = 0, keyInUrl = '';
 const api = {
-  'user/?selections=profile': { player_id: 1, name: 'Director', faction: { faction_id: 14821 }, job: { position: 'Director', company_id: 5, company_type: 8 } },
-  'torn/?selections=companies': catalog,
-  'company/5?selections=profile&': { company },
-  'company/5?selections=profile,detailed,employees,stock': { company, company_detailed: { ID: 5, company_funds: 1, trains_available: 0 }, company_employees: {}, company_stock: {} },
+  'v2/user?selections=profile': { player_id: 1, name: 'Director', faction: { faction_id: 14821 }, job: { position: 'Director', company_id: 5, company_type: 8 } },
+  'v2/torn?selections=companies': catalog,
+  'v2/company?id=5&selections=profile&': { company },
+  'v2/company?id=5&selections=profile,detailed': { company, company_detailed: { ID: 5, company_funds: 1, trains_available: 0 }, company_employees: {}, company_stock: {} },
 };
 const statusIs = (page, re) => page.waitForFunction(r => new RegExp(r).test(document.getElementById('gk-company-status')?.textContent || ''), re.source, { timeout: 8000 });
 let PAGE, STEP = 0; const fail = async m => { const s = PAGE ? await PAGE.textContent('#gk-company-status').catch(() => '?') : ''; console.error('KEY CHECK FAILED (' + MODE + '): step ' + STEP + ': ' + m + ' / status: ' + s); process.exit(1); };
@@ -29,7 +29,7 @@ let PAGE, STEP = 0; const fail = async m => { const s = PAGE ? await PAGE.textCo
   page.on('pageerror', e => errors.push(e.message));
   await page.route('https://www.torn.com/**', r => r.fulfill({ contentType: 'text/html', body: '<!doctype html><html><body><p>Torn</p></body></html>' }));
   await page.exposeFunction('__api', url => {
-    calls++;
+    calls++; if (/[?&]key=/.test(url)) keyInUrl = url.replace(/key=[^&]+/, 'key=…');
     if (rejectKey) return JSON.stringify({ error: { code: 2, error: 'Incorrect key' } });
     const k = Object.keys(api).sort((a, b) => b.length - a.length).find(p => url.includes(p));
     return JSON.stringify(k ? api[k] : { error: { code: 99, error: 'unmocked' } });
@@ -63,7 +63,8 @@ let PAGE, STEP = 0; const fail = async m => { const s = PAGE ? await PAGE.textCo
     const before = calls; await boot(); await page.waitForTimeout(1500);
     if (calls !== before) await fail('background read twice on the same day');
     if (errors.length) fail('page errors: ' + errors.join(' | '));
-    console.log(JSON.stringify({ mode: MODE, ok: true }));
+    if (keyInUrl) await fail('key sent in a web address: ' + keyInUrl);
+  console.log(JSON.stringify({ mode: MODE, ok: true }));
     await browser.close(); return;
   }
   STEP = 1; // 1. First use: type the key once.
@@ -126,6 +127,7 @@ let PAGE, STEP = 0; const fail = async m => { const s = PAGE ? await PAGE.textCo
   if (await stored()) fail('key stored with Remember unticked');
 
   if (errors.length) fail('page errors: ' + errors.join(' | '));
+  if (keyInUrl) await fail('key sent in a web address: ' + keyInUrl);
   console.log(JSON.stringify({ mode: MODE, ok: true, tabAfterRenew: tabAfter }));
   await browser.close();
 })().catch(e => fail(e.message));

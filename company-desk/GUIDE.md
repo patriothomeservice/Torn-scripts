@@ -15,7 +15,7 @@ For Grassy Knoll [14821] directors. About five minutes a day.
    - *Your ledger / Your reports*: what you recorded on this device.
    - *Estimate*: the desk's own model.
 4. **Track profit in Reports, Profit tracker.** Tap *Week · by day*, *Month · by week* or *Year · by month*. Gross profit is sales minus stock cost; net also takes off wages and ads; *Net + trains* adds the train payments you logged. A close the desk did not read shows as *not recorded*.
-5. **Next star.** Reports, Next star: days to the lower range and the middle of the next star, and typical weekly sales and customers at each star for your type. It refreshes itself weekly. Torn reviews stars every Sunday around 18:00 TCT, one star at a time; it is an estimate.
+5. **Next star.** Reports, Next star: days to the lower range and the middle of the next star, and typical weekly sales and customers at each star for your type. Once a week it also compares Torn's company lists from before and after the Sunday review, so you see which companies of your type actually gained or lost a star and what they were selling. It refreshes itself weekly. Torn reviews stars every Sunday around 18:00 TCT, one star at a time; it is an estimate.
 6. **Stock and price forecast.** The Stock table shows days of stock and flags anything over 30 days as too much. The price forecast (Estimate) uses your weekday pattern from Torn's daily reports; it only suggests a small test once its record is good.
 7. **Company news.** Read by itself: training is logged for you, staff changes show on Today, and deposits/withdrawals are kept out of profit. Needs a Limited key.
 8. **Make changes yourself in Torn.** The desk never buys, trains, moves staff, changes prices or moves money.

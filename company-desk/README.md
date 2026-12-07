@@ -18,6 +18,19 @@ Directors: read the [director guide](GUIDE.md).
 
 Offline tests prove the logic does what it says. They do not prove every Torn industry returns the fields we expect. Use **Reports → Diagnostics** on a live company for that. It lists which fields arrived, with no names, IDs or money, so it is safe to paste in faction chat.
 
+## 4.8.0 changes
+
+Star evidence from Torn's own lists, and the key kept out of web addresses.
+
+- **Star moves.** Torn's daily company list (`v2/company/snapshot`) takes a `timestamp` for a past day. Once a week the desk compares the list from before the latest Sunday review with the list after it, and records which companies of your type gained or lost a star, with their weekly sales and age. Reports, Next star shows the last review's count and a table pooled over up to 12 reviews: who reached your next star, who fell from it, and who fell from yours. At most two extra reads a week; the list the desk already holds is reused when its date fits.
+- **Taken-at check.** The list has no date column, so the desk works it out from each company's `created_at` and `days_old`. A list is used only if its date sits on the right side of the review, or, when the date can't be worked out, if it differs from the other list. Otherwise the review is shown as not read. It is never guessed.
+- **Next-star target.** Once five or more companies of your type have been seen reaching your next star, the target is their lower range instead of the lower range of every company that holds that star. Until then it is unchanged.
+- **Star at risk (Today, information only).** When your weekly sales are below the typical company of your type that lost your star at recent reviews (five or more seen).
+- **Key never in a web address.** Profile, catalogue and company reads now use the new API with the key in a header and `legacy=`, which returns the old layout the desk already reads. Torn documents `legacy=`, and it was checked live for the company selections. If Torn refuses or answers in another layout, the desk uses the old API for 7 days, then tries again. Key problems are never retried.
+- **Advertising explained.** The ad reason now says how ads work: they are ranked among companies of your type, up to 40% more customers for the top budget and about 0.5% less for each company ahead of you (Torn wiki, community-derived). Other budgets are not public, so it holds unless your own reports show a gain.
+- **Plain-language errors** for Torn errors 11, 14, 17, 22 and 23.
+- **Checks.** Unit tests for the list date, review sides, star moves and the at-risk note. The phone-width run reads dated lists either side of a review. The key check fails if a key ever appears in a web address. The upgrade check answers only the old API and confirms the desk falls back once.
+
 ## 4.7.0 changes
 
 Cleaner screens, better estimates, and records that survive a lost phone.
@@ -127,7 +140,7 @@ Items cover cash shortfalls, out-of-stock lines, a full train bank, owed deliver
 - **Equal-requirement positions:** a position whose two required stats are equal is now scored instead of blocking the whole team. It is excluded from training only, because the +50/+25 split is ambiguous there.
 - **Service industries:** a company with no purchasable stock says "nothing to order" instead of "unverified".
 - **Native form autofill removed.** It set values without the page noticing, so what Torn submitted could differ from what the director saw. "Copy order list" remains.
-- **Key passing:** v1 calls send the key as `key=` (the only form Torn documents for v1). v2 calls use the `Authorization: ApiKey` header (documented for v2).
+- **Key passing:** all reads use v2 with the `Authorization: ApiKey` header; old-layout reads go through `legacy=`. Only if Torn refuses that does the desk fall back to v1 with `key=` (the only form Torn documents for v1), for 7 days.
 - **Catalogue shapes:** the catalogue loader accepts both the v1 and v2 layouts.
 - **Phone layout:** the header Close button was clipped at phone width, and table headers broke mid-word. Members' bottom bar no longer has empty slots.
 - **Preferences:** saving no longer resets the advertising cap. The cap is now editable.
