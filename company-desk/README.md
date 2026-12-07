@@ -18,6 +18,17 @@ Directors: read the [director guide](GUIDE.md).
 
 Offline tests prove the logic does what it says. They do not prove every Torn industry returns the fields we expect. Use **Reports → Diagnostics** on a live company for that. It lists which fields arrived, with no names, IDs or money, so it is safe to paste in faction chat.
 
+## 4.6.0 changes
+
+- **Training a buyer counts as their delivery.** When company news shows the director trained someone who is the buyer on an open train sale, the trains are logged on that sale as a delivery (marked *from company news*), not as training on your own staff.
+  - The buyer is matched by Torn ID, or by exact name when the sale has no Torn ID. The sale must be booked on or before the training day; the oldest open sale is filled first.
+  - Trains beyond what the buyer is owed stay as staff training, and are picked up if you book another sale for that buyer.
+  - Recording a sale also picks up training already read from news, so you can book the sale after the training.
+  - If you logged a delivery to that buyer by hand on the same day, the news entry is dropped so nothing is counted twice.
+  - Reversing a delivery that came from news moves it back to staff training, and it is not matched again.
+  - Staff training entries now show who was trained.
+- **Message buyer** replaces *Copy status message for buyer*. Torn's API cannot send mail, and the script must not send it for you. The button copies the message, opens Torn's compose page addressed to the buyer's Torn ID, and fills in the subject and text. You check it and tap Send. If Torn's page changes and the text box stays empty, paste: the message is on your clipboard.
+
 ## 4.5.0 changes
 
 - **Company news** (read-only, Torn API v2 `company/news`, needs a Limited key). Read a few seconds after the desk opens, at most every 3 hours, and right after each close. Torn keeps news with the company, so it covers days before the current director.
