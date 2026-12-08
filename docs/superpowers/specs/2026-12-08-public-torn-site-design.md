@@ -1,7 +1,9 @@
-# Public Torn site: recruitment, stats and faction plan — design
+# Orca: recruitment, stats and faction plan — design
 
 Date: 2026-12-08. Status: draft for owner approval.
-Working name: **the site** (product name and domain are not chosen yet).
+Product name: **Orca** (chosen by the owner). Called "the site" below.
+Repository: new private `patriothomeservice/orca`. Domain: not bought yet; the site runs on
+its `workers.dev` address until one is.
 
 ## 1. Intent and why
 
@@ -358,6 +360,5 @@ selectors; test strategy; how to split the work into releases.
 
 ## 16. Open items for the owner
 
-- Product name and domain.
-- Name of the new private GitHub repository (creation needs the owner's go-ahead).
+- Domain (the site uses its `workers.dev` address until one is bought).
 - Final prices.
