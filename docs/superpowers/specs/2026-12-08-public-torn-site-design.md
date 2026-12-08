@@ -24,7 +24,9 @@ Why this can win:
   stats but needs a trained model. The site does both, plus the user's own spies.
 
 The first release is **recruitment + stats**, with a **faction plan** that bundles
-premium estimates and faction tools. War coordination (CAT's territory) is later.
+premium estimates and faction tools. A **war feature**, paid per war (section 10a),
+competes with CAT Script and is built from Grassy Knoll's War Targets script and HQ's
+War Room.
 
 ## 2. Goals, non-goals, anti-goals
 
@@ -41,11 +43,16 @@ premium estimates and faction tools. War coordination (CAT's territory) is later
 5. Faction plan tools: OC help (pass rates vs minimums, best seats, leader view) and
    member stat growth for leaders, with member consent.
 6. Payments in Xanax sent to OGChigs [2133812], detected and applied automatically.
+7. War feature, paid per war: Orca spots who the faction is fighting, shows every
+   enemy's estimated stats, status, and each member's fair fight and win chance, and
+   gets members to the right attack page fast, with short shared target claims.
 
 **Non-goals (first release)**
 
-- War coordination: target calls, live enemy statuses, chain tools, kill feed, Discord
-  war bots. Later phase.
+- Live push connections for war (statuses within a second), reading Torn's own war
+  page traffic, leader-assigned target plans, chain-save pools, kill feed, Discord war
+  bots. Possible later additions to the war feature.
+- The personal War Command / Candle Director build (kept private by the owner).
 - Bounty board, losses market, mortgages, insurance, flight or activity trackers.
 - Real-money payments.
 - Changing Grassy Knoll HQ or the three existing Grassy Knoll scripts. They stay as is.
@@ -285,11 +292,85 @@ at the next roster check.
   leaders only.
 - **Faction stat tables**: estimates for an enemy faction's members, sortable, exportable.
 
+## 10a. War feature (paid per war)
+
+Built from Grassy Knoll's War Targets userscript (v2.0.3) and HQ's War Room, made
+multi-faction, using Orca's estimates instead of stat guesses typed into a plan.
+
+**Finding the war.** Orca reads the faction's wars from Torn (`faction/wars`, ranked wars
+first; raids and territory wars Torn lists are included) with the key of the leader who
+set up the faction, and detects the opponent automatically. Nobody types an enemy ID.
+
+**Enemy board.** For every enemy member: Orca estimate (value, source, age), Torn status
+(okay, hospital with time left, travelling, jail, federal), last action, level. For the
+viewing member: expected fair fight and win chance against each enemy, worked out from
+the member's own stats (read with their own key, or entered by hand) and the estimate.
+Win chance uses War Targets' existing stat-ratio heuristic and is labelled an estimate.
+
+**Ranking and Next Target (combination chosen by the owner).**
+- Every member sees all enemies ranked for them: available now first, then best fair
+  fight and win chance. Anyone may pick anyone.
+- Opening an attack through Orca records a **claim**: that target shows "taken by
+  <name>" for about **2 minutes** for the whole faction.
+- **Next Target** opens Torn's attack page for the best enemy who is available and not
+  claimed. Claimed targets stay visible in the list; a member can still choose one.
+- **Hard limit:** Orca opens Torn's attack page. The member presses Attack. Orca never
+  starts, joins or finishes a fight.
+
+**How it stays current (approach A, chosen).** While a paid war is running, the server
+reads the enemy faction's members and statuses from Torn about every **30 seconds**,
+with the leader's key, and keeps them with the claims. Members' userscripts and the war
+page on the site fetch the board from Orca about every **10 seconds**, only while the
+war page is visible. Statuses can be up to about 30 seconds old, and the board says how
+old. Considered and not chosen: live push connections (faster, costlier, later if
+needed) and reading Torn's own war page traffic like CAT (freshest, but fragile and the
+greyest area of the scripting rules).
+
+**Where it shows.** A war page on the site and a panel in the userscript on Torn's war
+and faction pages, plus colour badges on enemy names (War Targets' Best / Decent /
+Risky / Avoid bands) and on profiles and the attack page.
+
+**Paid per war.**
+- A faction's **first war is free**.
+- After that, priced like CAT Script: **price per war = base price for the faction's
+  ranked-war tier × size multiplier**, rounded to whole Xanax. Tier from Torn's faction
+  rank; size from member count.
+- Starting numbers (my call; the admin can change them): base price unranked 4, metal 5,
+  bronze 6, silver 8, gold 10, platinum 12, diamond 15 Xanax; size multiplier small
+  (1–30 members) ×0.8, medium (31–70) ×1.0, large (71+) ×1.2.
+- Payment: Xanax to OGChigs [2133812] with message `ORCA W-<factionId>`. Each payment
+  buys war credits at the current price. A credit is used when Orca detects a new war
+  for that faction. It covers that war until Torn shows it ended. A war already
+  running when credit arrives is switched on at once.
+- Leaders and co-leaders see the price, how it's worked out, and the faction's balance.
+- War access is separate from the faction plan. A faction plan is not needed to buy wars.
+
+**Balance, not credits (my call).** Payments add Xanax to the faction's **war balance**.
+When a covered war starts, its current price is taken from the balance; leftover Xanax
+stays for the next war. If the balance is short, the war isn't switched on, and leaders
+see how much is missing; topping up switches it on at once. Anyone may pay for a faction.
+
+**War key (my call).** Any leader or co-leader of the faction can sign in and store a
+key for the purpose `war` (Limited, with faction access), with its own consent and ToS
+table. Several leaders may store one; Orca uses whichever works, so the war keeps running
+if one leader's key dies or they leave. These are the faction's own leaders' keys, not a
+shared pool of strangers' keys. The free first war needs one such key stored before the
+war is detected. If no war key works during a paid war, leaders are told, and the admin
+can return that war's Xanax by hand.
+
+**Enemy estimates (my call).** During a paid or free war, every member of the faction sees
+**exact** estimates (not bands) for the enemy's members, for that war only. Missing
+estimates are looked up with the war key within its 20-a-minute budget, spread over
+the first minutes of the war, cached ones first. Fair fight, win chance, badges and
+Next Target use exact values. A member's own spies and own FFScouter numbers (which
+never leave their browser) override the server estimate in that member's own view, so
+the final ranking is computed in the browser from the board the server sends.
+
 ## 11. Payments
 
 - Currency: **Xanax** sent to **OGChigs [2133812]** with the purpose code in the message
-  (for example `SITE F-12345` for a faction plan, `SITE C-67890` for a company plan;
-  no code means individual premium for the sender).
+  (`ORCA F-<factionId>` faction plan, `ORCA C-<companyId>` company plan,
+  `ORCA W-<factionId>` war credits; no code means individual premium for the sender).
 - Detection: a scheduled job reads OGChigs' own events/log with OGChigs' key (stored
   encrypted with the same consent rules) about once a minute, matches incoming Xanax by
   sender ID and message, and credits time. Each Torn event is applied once (stored by
@@ -317,6 +398,9 @@ at the next roster check.
 | Derived estimates | Kept, newest replaces older | Signed-in users (free band) and premium (exact) |
 | Payments | Permanent | The payer and the admin |
 | Contact records (who contacted whom, when) | 90 days | The two players and the admin |
+| War board (enemy members, statuses, last action) | While the war runs, plus 7 days | Members of the paying faction |
+| Target claims (who opened an attack on whom, when) | 2 minutes live; deleted 7 days after the war | Members of the paying faction |
+| War credits and wars covered | Permanent | Faction leaders and the admin |
 
 The Torn ToS table at every key field is written from this table.
 
@@ -346,10 +430,13 @@ The Torn ToS table at every key field is written from this table.
 
 **Decided by the owner**: open to all players; paid; recruitment and stats first;
 seekers free, directors pay per company, factions can buy a plan covering all members;
-payments in Xanax to OGChigs [2133812]; separate new site (approach A).
+payments in Xanax to OGChigs [2133812]; separate new site (approach A); name Orca; war
+feature paid per war, first war free, priced like CAT (tier × size); war targeting is
+per-member ranking plus 2-minute shared claims; war data refreshed by server polling
+(about 30 s) with members fetching about every 10 s.
 
 **My calls (owner can override)**: faction plan includes OC tools and member growth
-(not war coordination); individual premium exists; prices in section 11; free-tier
+(war is separate, per war); individual premium exists; war starting prices (10a); prices in section 11; free-tier
 limits in 7.5; lookups use the requesting user's own key, no shared key pool (6);
 no import of HQ data, Grassy Knoll members invited to opt in (9.6); 30-day listing expiry; data-sharing reward of 1 month; battle stats on
 listings off by default; estimates shown as bands for free users.
@@ -357,6 +444,11 @@ listings off by default; estimates shown as bands for free users.
 **Left to the builder**: model type and training threshold; cache lifetimes; database
 schema; site page layout and visual design; contact limit number; exact userscript page
 selectors; test strategy; how to split the work into releases.
+
+## 15a. Build order
+
+Plan 1 foundation and recruitment → Plan 2 stats and estimates → Plan 4 userscript →
+Plan 5 war → Plan 3 rest of the faction plan.
 
 ## 16. Open items for the owner
 
