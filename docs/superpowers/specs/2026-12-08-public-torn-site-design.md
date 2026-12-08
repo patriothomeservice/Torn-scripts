@@ -207,7 +207,69 @@ Posts close when the company is full or after 30 days without a refresh.
 - Seekers: everything free.
 - Directors without a plan: can post one job and see how many seekers match, not who.
 - Directors with a company plan: unlimited posts for that company, full search, seeker
-  details, contact, applicant scoring for their own Torn applications.
+  details, contact, applicant scoring for their own Torn applications, and the company
+  tools in 7.6.
+
+### 7.6 Company tools (company plan)
+
+Ideas taken from Solenya's Company Manager (TCM/SCM 11.5.5; all rights reserved, so
+ideas only, no code) where it does more than Company Desk. Everything is read through the
+Torn API with the director's stored key (purpose `director`, Limited or custom key with
+company access). Orca suggests; the director acts in Torn. Orca never presses Torn's
+buttons or fills Torn's forms (no Train, Submit Changes, stock order, withdraw/deposit or
+Send automation, all of which TCM does).
+
+- **Company day.** A day runs from Torn's daily company reset (about 18:00–18:15 TCT, read
+  from the daily report in `company/news`), not midnight. Trains and income after the
+  reset count for the next day. Wages and ad budget for a day are the ones set at its
+  reset.
+- **Training planner.** Plans who gets each day's company trains for the next 7 days.
+  Modes:
+  - *Priority*: whoever is closest to their next effectiveness tier.
+  - *Rotation*: whoever is most behind their fair share ("debt") goes first.
+  - *Weekly targets*: set trains per person per week; the rest rotate.
+  Options: exclude chosen employees; leave out employees with the inactivity penalty;
+  per-employee stat profile (primary and secondary stat) with the position that trains
+  it. Trains done are read from `company/news` (as Company Desk 4.6 does), so the plan
+  tracks what really happened and shows who got more or fewer than planned.
+- **Trains-lost warning.** Torn keeps at most 20 stored trains at the reset. In the last
+  6 hours before the reset Orca warns (site and userscript) when trains would be lost,
+  and counts trains lost per day and week.
+- **Train contracts.** Record a sale of trains to a buyer (count, price per train or per
+  contract, start date, trains reserved per day). The planner gives reserved trains to
+  buyers first and never before the start date. A calculator gives the trains needed to
+  reach a target stat in a chosen position, or the stats after N trains. Builds on
+  Company Desk's train ledger and buyer delivery from news.
+- **Roster optimiser.** From each employee's working stats, finds the position assignment
+  with the highest total effectiveness, keeps a move only if it gains at least a set
+  amount (default 2 points), and can respect a role plan (how many people in each
+  position). Shows each person's positions coloured best to worst and marks who moves.
+  The director makes the moves in Torn.
+- **Wage advisor.** Suggested pay per employee = highest working stat × multiplier +
+  merit effectiveness × rate, with a per-employee multiplier, a company maximum, and
+  "leave alone" for hand-set wages. Shows wages as a share of income and flags over- and
+  under-paid staff. Builds on Company Desk's wage per effectiveness point.
+- **Advertising check.** Groups past days by ad budget and marks the budget that made the
+  most profit after ads, once each budget has 3 or more days. Warns when the ad budget is
+  above daily income.
+- **Same-type benchmark (Orca's edge).** TCM gets community numbers by asking users to
+  share them. Orca already holds every paying company of a type, so with each company's
+  opt-in it shows anonymous averages, only when 3 or more companies are in the group:
+  average effectiveness per position, staffing per position at each star, and the price
+  range (as % of retail price) that earned the most. Never a single company's figures.
+- **Recommendations.** One list of changes, worth the most money first, each saying what
+  to do and why. Dismiss, or snooze until the next reset.
+- **Several companies.** One account can follow up to 3 companies (its own and those it
+  helps), each with the director's own consented key and its own data. If a key suddenly
+  returns a different company, Orca saves nothing and asks.
+- **Director key link.** A *Make a key* button opens Torn's new-key page with the needed
+  access pre-selected, and a link the helper can send to a director.
+- **Watch list.** Inactive staff (thresholds set by the director), addiction lowering
+  effectiveness, and low stock, shown at the top of the company page and in the
+  userscript.
+
+Not taken from TCM: auto-clicking or form filling in Torn; tax collection from employees;
+Google Sheets sync (Orca is the server); lifetime licences (Orca sells time only).
 
 ## 8. Own stats (free)
 
@@ -381,6 +443,12 @@ the final ranking is computed in the browser from the board the server sends.
   - Company plan: 2 Xanax per company per 15 days.
   - Faction plan: by member count bands, priced at about 60% off the cost of every
     member buying individual premium (FFScouter's faction discount).
+- **Gifts** (idea from TCM): `ORCA P-<playerId>` buys individual premium for another
+  player; `ORCA C-` and `ORCA F-` already work for anyone paying for that company or
+  faction. Adding the word `ANON` hides the payer's name from the receiver, who otherwise
+  sees who paid.
+- For comparison, TCM charges 10 Xanax per 30 days (100 for lifetime) per director;
+  Orca's company plan at 2 Xanax per 15 days is well under that.
 - One free 14-day trial per faction and per company.
 - No automatic refunds. Admin can add or remove time by hand, with an audit entry.
 - A payments page shows each user what was received and what it bought.
@@ -401,6 +469,9 @@ the final ranking is computed in the browser from the board the server sends.
 | War board (enemy members, statuses, last action) | While the war runs, plus 7 days | Members of the paying faction |
 | Target claims (who opened an attack on whom, when) | 2 minutes live; deleted 7 days after the war | Members of the paying faction |
 | War credits and wars covered | Permanent | Faction leaders and the admin |
+| Company days (income, wages, ads, trains, staff, prices) | While the company plan runs, plus 90 days | The director and helpers they added |
+| Training plan, train contracts | Same as company days | The director and helpers they added |
+| Same-type benchmark inputs | While the company opts in | Nobody directly; only averages of 3+ companies are shown |
 
 The Torn ToS table at every key field is written from this table.
 
@@ -418,6 +489,9 @@ The Torn ToS table at every key field is written from this table.
   the licence notice; candidates are the stat-split hints and page-reading helpers.
 - **FF Scouter v2.2 and BSP**: no licence; ideas only (batch lookups, gauge display,
   source icons, spy priority, data-sharing reward). No code copied.
+- **Solenya's Company Manager (TCM 11.5.5)**: "All rights reserved"; ideas only
+  (section 7.6 and gifts in section 11). No code copied. Its Torn button and form
+  automation is deliberately not copied.
 
 ## 14. Success measures
 
@@ -439,7 +513,9 @@ per-member ranking plus 2-minute shared claims; war data refreshed by server pol
 (war is separate, per war); individual premium exists; war starting prices (10a); prices in section 11; free-tier
 limits in 7.5; lookups use the requesting user's own key, no shared key pool (6);
 no import of HQ data, Grassy Knoll members invited to opt in (9.6); 30-day listing expiry; data-sharing reward of 1 month; battle stats on
-listings off by default; estimates shown as bands for free users.
+listings off by default; estimates shown as bands for free users; company tools in 7.6
+(from the TCM review) belong to the company plan; benchmark groups need 3+ companies;
+up to 3 companies per account; gift codes `ORCA P-` and `ANON`.
 
 **Left to the builder**: model type and training threshold; cache lifetimes; database
 schema; site page layout and visual design; contact limit number; exact userscript page
@@ -448,7 +524,8 @@ selectors; test strategy; how to split the work into releases.
 ## 15a. Build order
 
 Plan 1 foundation and recruitment → Plan 2 stats and estimates → Plan 4 userscript →
-Plan 5 war → Plan 3 rest of the faction plan.
+Plan 5 war → Plan 3 rest of the faction plan → Plan 6 company tools (7.6). Plan 1
+already reads `company/applications` and the director's key, which Plan 6 builds on.
 
 ## 16. Open items for the owner
 
