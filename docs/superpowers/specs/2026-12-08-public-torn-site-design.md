@@ -1,0 +1,363 @@
+# Public Torn site: recruitment, stats and faction plan — design
+
+Date: 2026-12-08. Status: draft for owner approval.
+Working name: **the site** (product name and domain are not chosen yet).
+
+## 1. Intent and why
+
+OGChigs [2133812] wants a public, paid Torn tools site that competes directly with
+FFScouter (ffscouter.com), Battle Stats Predictor (BSP, lol-manager.com) and CAT Script
+(cat-script.com / torn-intel.com). It is open to any Torn player and faction, not just
+Grassy Knoll [14821].
+
+Why this can win:
+
+- **Company recruitment is an open gap.** None of the three competitors has a job board.
+  FFScouter only has a "finding employees" guide. Grassy Knoll's Company Desk already
+  does the hard part (working-stat and effectiveness maths, applicant scoring).
+- **Verified, not claimed, stats.** Job seekers' working stats are read from their own
+  Torn key, so directors can trust them.
+- **Better estimates by combining sources.** FFScouter only estimates players someone
+  recently attacked (fair-fight reverse). BSP predicts any player from public personal
+  stats but needs a trained model. The site does both, plus the user's own spies.
+
+The first release is **recruitment + stats**, with a **faction plan** that bundles
+premium estimates and faction tools. War coordination (CAT's territory) is later.
+
+## 2. Goals, non-goals, anti-goals
+
+**Goals (first release)**
+
+1. Job seekers can post a listing with verified working stats, the company types and
+   positions they want, and the pay or trains they expect. Free.
+2. Directors can post jobs, search seekers, see each seeker's effectiveness in each
+   position of their company, and contact them through Torn. Paid per company.
+3. Any signed-in player sees basic battle stat estimates on Torn pages (userscript) and
+   on the site. Free.
+4. Premium estimates (more sources, stat-split guesses, history) for individuals and
+   for every member of a paying faction.
+5. Faction plan tools: OC help (pass rates vs minimums, best seats, leader view) and
+   member stat growth for leaders, with member consent.
+6. Payments in Xanax sent to OGChigs [2133812], detected and applied automatically.
+
+**Non-goals (first release)**
+
+- War coordination: target calls, live enemy statuses, chain tools, kill feed, Discord
+  war bots. Later phase.
+- Bounty board, losses market, mortgages, insurance, flight or activity trackers.
+- Real-money payments.
+- Changing Grassy Knoll HQ or the three existing Grassy Knoll scripts. They stay as is.
+
+**Anti-goals (failure even if it works)**
+
+- Anything that clicks, applies, hires, attacks, sends or buys in Torn for the user.
+  Every Torn action is the user's own click on Torn's own page.
+- Storing a Torn key, or battle stats, without explicit consent, or putting a key in a
+  URL or a log.
+- Presenting an estimate as fact. Every number shows its source and age.
+- Copying code from scripts without a licence (FF Scouter v2.2, BSP). CAT Script is MIT
+  and may be reused with credit.
+- Bulk-copying FFScouter's database. Their numbers appear only when a user's own browser
+  fetches them with that user's own FFScouter key.
+- Selling or sharing users' private data.
+
+## 3. Constraints
+
+- **Torn API Terms of Service.** Every key field shows Torn's disclosure table (data
+  storage, data sharing, purpose, key storage, access level). The site follows the
+  pattern already used by HQ and the Grassy Knoll scripts.
+- **Torn scripting rules.** The userscript only reads the page the user is actively
+  viewing (tab visible and focused), sends no requests to www.torn.com, and does nothing
+  in background tabs.
+- **Torn API limits.** About 100 requests per minute per player across all their keys.
+  Server-side calls with a stored key stay well under that (target: under 20 per minute
+  per key) and stop at once on key errors 1, 2, 10, 13, 18.
+- **Keys go in the Authorization header** (`ApiKey <key>`), never in a URL.
+- **Hosting.** Cloudflare Workers (paid plan, about $5/month) with D1, on its own domain
+  (about $10/year). Model training runs off-Worker (section 9.5).
+- **Phone use.** Site and userscript must work at phone width and in Torn PDA.
+
+## 4. Approaches
+
+Considered (owner chose **A**):
+
+- **A. New separate site (chosen).** New private repository, new Cloudflare Worker and
+  D1 database, own domain. Copy and generalise HQ's sign-in, encrypted key storage and
+  OC planner, and Company Desk's working-stat maths. One companion userscript. HQ and
+  the existing scripts are untouched. Cost: two sites to run.
+- **B. Grow Grassy Knoll HQ into the public site.** One codebase, but HQ assumes faction
+  14821 in config, sign-in and sync; opening it risks Grassy Knoll's private data and
+  breaks members' daily tools; its free-plan limits are already tight.
+- **C. Rented server with a regular database.** More room for model training, but a
+  server to patch, $10–40/month, and less existing code carries over. FFScouter-scale
+  load (about 2 million requests a day) fits Cloudflare's paid plan, so C isn't needed.
+
+## 5. Users and roles
+
+- **Visitor**: not signed in. Sees the landing page, pricing, guides, terms.
+- **Player**: signed in with a Torn key. Free features: own stats tracking, basic
+  estimates, job seeker listing, browsing jobs.
+- **Premium player**: individual premium, or member of a faction with an active plan.
+- **Director**: a player Torn confirms is a company director. Can buy a company plan.
+- **Faction leader / co-leader**: can buy and manage a faction plan.
+- **Admin**: OGChigs [2133812], matched by numeric ID. Pricing, refunds/credits by hand,
+  abuse handling, audit log.
+
+## 6. Accounts and keys
+
+- Sign in with a Torn API key. The site calls `key/info` and `user/basic` (or `user`
+  profile) to get player ID, name, faction and key access level. Minimal is enough to
+  sign in.
+- Features ask for the level they need and say why:
+  - Working stats for a seeker listing: `user/workstats` (Minimal).
+  - Own battle stats, stat tracking, estimate training data: `user/battlestats`
+    (Limited).
+  - Attack-log sharing: `user/attacks` (Limited or custom).
+  - Director tools: `company/applications`, `company/news` (Limited), plus public
+    `company/profile`, `company/employees`.
+  - Faction plan OC tools: `faction/crimes`, `faction/members`, `user/organizedcrimes`.
+- A key is stored only when the user ticks a consent box for a named purpose. Stored keys
+  are encrypted (AES-GCM, bound to the player ID, as in HQ). Without consent, the key is
+  used for that request and discarded.
+- Sessions: opaque random tokens, stored hashed, Secure/HttpOnly/SameSite cookies (as in
+  HQ). The userscript uses a separate per-device site token, not the Torn key.
+- **Whose key looks up other players (my call).** Lookups of other players' public data
+  (personal stats for the model, profiles, last action, company profiles, faction
+  rosters) use the **requesting user's own stored key**, the way BSP's server uses the
+  requester's key. Turning on estimates asks for one consent: "use my key for the
+  lookups I ask for". Results are cached and shared (an estimate fetched with Alice's
+  key can be shown to Bob), so one key covers many viewers. Faction-plan background jobs
+  (roster checks, enemy tables, OC) use the key of the leader who set up the plan, with
+  its own consent. There is **no shared pool** of other users' keys in the first release.
+  Users without a stored key still see cached estimates; a lookup that isn't cached waits
+  until they enable their key. Server calls per key stay under 20 a minute.
+- **Delete my data**: one button removes stored keys, listings, stats history and
+  private data. Torn rejecting a stored key (paused, deleted, owner inactive) also
+  removes it at the next use.
+
+## 7. Recruitment
+
+### 7.1 Seeker listing (free)
+
+Fields:
+
+- **Verified working stats**: manual labour, intelligence, endurance, read from
+  `user/workstats` with the date read. Refreshed automatically each day while the
+  listing is open (needs a stored key) or by the seeker pressing *Refresh*.
+- **Wanted company types** (one or more, from `torn/companies`) and optional wanted
+  positions.
+- **Pay**: minimum daily pay wanted, and/or **trains**: trains per week wanted instead of,
+  or on top of, pay.
+- **Job points** in each company type (`user/jobpoints`), shown because they unlock
+  company specials. Optional.
+- **Activity**: last action (from Torn), plus the seeker's own note on hours/timezone.
+- **Free-text note** (length-limited, plain text, no links).
+- **Optional battle stats**: off by default. If on, total and split from
+  `user/battlestats` (Limited), dated.
+
+Rules:
+
+- One open listing per player. It expires after 30 days without a refresh.
+- When the seeker's job changes (`user/job` shows a new company), the listing closes and
+  the site asks whether they were hired through the site. That answer is the main
+  success measure.
+- Seekers choose visibility: all paying directors (default), or only directors of the
+  company types they picked.
+
+### 7.2 Job posts (directors)
+
+Fields: company (read from Torn; the poster must be its director), type, stars, open
+slots (capacity minus hired), positions offered, pay per day per position, trains
+offered, minimum effectiveness or working stats, activity expectation, note.
+Posts close when the company is full or after 30 days without a refresh.
+
+### 7.3 Search and match
+
+- Directors filter seekers by wanted company type, position, pay asked at or below their
+  offer, trains wanted, last active, and stat freshness.
+- For each seeker the site shows the **working-stat part of effectiveness in each of the
+  director's positions**, using the formula in Company Desk
+  (`FLOOR(MIN(45, 45 / required × stat) + MAX(0, 5 × log2(stat / required)))`) and the
+  position requirements from `torn/companies`. Labelled as the working-stat part only;
+  settled-in, merits, addiction and education are not known for outsiders.
+- Each result is compared with the director's weakest current employee in that position
+  (as Company Desk's hiring help does), when the director's key allows reading staff.
+- Seekers browsing jobs see the same effectiveness number for themselves in each posted
+  job.
+
+### 7.4 Contact
+
+- **Message** opens Torn's compose page addressed to the other player with subject and
+  text filled in, like Company Desk's *Message buyer*. The user presses Send in Torn.
+- **Apply** opens the company's Torn page. The seeker applies in Torn.
+- The site records that contact was started (for limits and stats), not message content.
+- Per-director daily contact limit to stop spam (builder picks the number; start at 50).
+
+### 7.5 What's free and what's paid
+
+- Seekers: everything free.
+- Directors without a plan: can post one job and see how many seekers match, not who.
+- Directors with a company plan: unlimited posts for that company, full search, seeker
+  details, contact, applicant scoring for their own Torn applications.
+
+## 8. Own stats (free)
+
+- Daily snapshots of the player's battle stats, working stats and selected personal
+  stats (with consent and a stored Limited key), charts and tables, CSV export.
+- Battle stat score, `√STR + √DEF + √SPD + √DEX`, and what fair fight others get on them.
+- Gains per day/week and simple gym projections using the reference library's gym
+  formulas (left to the builder to pick which).
+
+## 9. Estimates
+
+### 9.1 Sources, in priority order
+
+1. **User's own spy** (TornStats or YATA, fetched by the user's browser with the user's
+   own keys, kept in that browser only). Used if newer than the user's setting
+   (default 30 days).
+2. **Fair-fight reverse from shared attack logs.** For attacks with FF between 1.10 and
+   2.99 where the attacker's stats are known: defender score =
+   `(3/8) × (FF − 1) × attacker score`. Newest wins; older never overwrites newer.
+3. **Personal-stats model**: predicts total battle stats from a player's public personal
+   stats (`user/{id}/personalstats`, public key), trained on consenting users' real
+   battle stats. Gives an estimate for any player.
+4. **Hall of Fame**: top-ranked players by battle stats get a marker; FF 3 assumed.
+5. **FFScouter**, only in the userscript, only with the user's own FFScouter key, only
+   for the players on the page, never stored on our server.
+
+An old spy that is higher than the current estimate is still shown, marked as old (as
+BSP does).
+
+### 9.2 What is shown
+
+- Free: estimated total battle stats (rounded band), expected fair fight against you,
+  source icon and age.
+- Premium: exact estimate, stat-split guess (for example "likely DEF heavy") where the
+  data supports it, history of estimates for that player, and faction-wide tables.
+- Colours: bands as a percentage of the viewer's own stats, adjustable by the user.
+- Every estimate shows source and age. Older than 14 days gets a "?".
+
+### 9.3 Userscript placement
+
+Profiles, attack page, mini-profiles, faction member lists (with sort), war page,
+company and job list pages (with recruitment badges), hospital, bounties, search,
+friends/enemies/targets lists, forums, Hall of Fame. Each page can be switched off.
+Batch lookups (one request per page of players), cached in the browser (builder picks
+lifetimes; start at 1 hour for estimates).
+
+### 9.4 Data sharing incentive
+
+Users who turn on attack-log sharing get free premium time once their first usable
+attack is processed (FF under 3, under 48 hours old). Proposed: 1 month (BSP gives 3).
+Attack logs are processed and deleted; only the derived estimate and its date are kept.
+
+### 9.5 Model training
+
+- Training data: consenting users' daily (battle stats, personal stats) pairs.
+- Trained off-Worker on a schedule (GitHub Actions or a local script), output is a small
+  set of model parameters uploaded to the site. The Worker only applies it.
+- Accuracy is published on the site (error by stat bracket), refreshed with each model.
+- Until enough training users exist (builder sets the threshold), source 3 is hidden.
+
+### 9.6 Cold start (my call)
+
+- Data Grassy Knoll HQ already holds is **not** copied in. Members agreed to a private
+  faction tool, not a public paid one.
+- Instead, Grassy Knoll members are invited to sign up at launch and opt in under the
+  new site's terms. They are the first training users and attack-log sharers.
+- Launch leads with recruitment, which works from day one. Estimates show Hall of Fame
+  markers, the user's own spies and their own FFScouter numbers until sources 2 and 3
+  fill in, and the site says so plainly.
+
+## 10. Faction plan
+
+Bought by a leader or co-leader. Covers every current member; members who leave lose it
+at the next roster check.
+
+- Premium estimates for every member.
+- **OC tools** (from OC Assistant and HQ's OC planner, made multi-faction): open crimes
+  and seats, each member's pass rate vs the faction's minimums, best-seat suggestions,
+  expiring and stalled crimes, leader view. Needs a leader key with faction access, plus
+  members' own keys for their pass rates (with consent).
+- **Member growth for leaders**: battle stat growth for members who agree, shown to
+  leaders only.
+- **Faction stat tables**: estimates for an enemy faction's members, sortable, exportable.
+
+## 11. Payments
+
+- Currency: **Xanax** sent to **OGChigs [2133812]** with the purpose code in the message
+  (for example `SITE F-12345` for a faction plan, `SITE C-67890` for a company plan;
+  no code means individual premium for the sender).
+- Detection: a scheduled job reads OGChigs' own events/log with OGChigs' key (stored
+  encrypted with the same consent rules) about once a minute, matches incoming Xanax by
+  sender ID and message, and credits time. Each Torn event is applied once (stored by
+  its ID). The exact selection and event text must be checked against a live send before
+  launch.
+- Proposed prices (admin can change them; owner to confirm):
+  - Individual premium: 1 Xanax per 15 days (matches FFScouter and BSP).
+  - Company plan: 2 Xanax per company per 15 days.
+  - Faction plan: by member count bands, priced at about 60% off the cost of every
+    member buying individual premium (FFScouter's faction discount).
+- One free 14-day trial per faction and per company.
+- No automatic refunds. Admin can add or remove time by hand, with an audit entry.
+- A payments page shows each user what was received and what it bought.
+
+## 12. Data stored and who sees it
+
+| Data | Kept | Who sees it |
+| --- | --- | --- |
+| Player ID, name, faction, company | While the account exists | The player; directors (for listings) |
+| Stored Torn key (encrypted) | Until consent is withdrawn or Torn rejects it | Nobody; used by the server only |
+| Working stats on a listing | While the listing is open, plus 30 days | Paying directors |
+| Battle stats (own) | Until deleted by the player | The player; leaders only if the member agrees |
+| Personal stats for training | Until deleted by the player | Service owner only (model training) |
+| Attack logs | Deleted after processing | Nobody |
+| Derived estimates | Kept, newest replaces older | Signed-in users (free band) and premium (exact) |
+| Payments | Permanent | The payer and the admin |
+| Contact records (who contacted whom, when) | 90 days | The two players and the admin |
+
+The Torn ToS table at every key field is written from this table.
+
+## 13. Reuse and credit
+
+- **From Grassy Knoll HQ** (owner's code, private repository
+  `patriothomeservice/grassy-knoll-hq`, Cloudflare Worker + D1; read-only for this
+  project): sign-in, session handling, AES-GCM key storage
+  bound to player ID, Torn request helper (header auth, redirect checks), OC planner,
+  personal stats collection, ToS table.
+- **From Company Desk** (owner's code): working-stat formula, `torn/companies`
+  requirements handling, applicant scoring, compose-message helper.
+- **From OC Assistant** (owner's code): CPR vs minimums, best seat, Join Guard idea.
+- **From CAT Script** (MIT, credit JESUUS [2353554]): ideas and code may be reused with
+  the licence notice; candidates are the stat-split hints and page-reading helpers.
+- **FF Scouter v2.2 and BSP**: no licence; ideas only (batch lookups, gauge display,
+  source icons, spy priority, data-sharing reward). No code copied.
+
+## 14. Success measures
+
+- Hires that seekers confirm happened through the site.
+- Paying companies and factions after the trial.
+- Players with attack-log sharing on (feeds estimates).
+- Published estimate error by bracket, falling over time.
+
+## 15. Decided vs left to the builder
+
+**Decided by the owner**: open to all players; paid; recruitment and stats first;
+seekers free, directors pay per company, factions can buy a plan covering all members;
+payments in Xanax to OGChigs [2133812]; separate new site (approach A).
+
+**My calls (owner can override)**: faction plan includes OC tools and member growth
+(not war coordination); individual premium exists; prices in section 11; free-tier
+limits in 7.5; lookups use the requesting user's own key, no shared key pool (6);
+no import of HQ data, Grassy Knoll members invited to opt in (9.6); 30-day listing expiry; data-sharing reward of 1 month; battle stats on
+listings off by default; estimates shown as bands for free users.
+
+**Left to the builder**: model type and training threshold; cache lifetimes; database
+schema; site page layout and visual design; contact limit number; exact userscript page
+selectors; test strategy; how to split the work into releases.
+
+## 16. Open items for the owner
+
+- Product name and domain.
+- Name of the new private GitHub repository (creation needs the owner's go-ahead).
+- Final prices.
