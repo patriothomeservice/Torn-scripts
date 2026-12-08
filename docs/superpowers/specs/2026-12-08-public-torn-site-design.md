@@ -59,8 +59,12 @@ War Room.
 
 **Anti-goals (failure even if it works)**
 
-- Anything that clicks, applies, hires, attacks, sends or buys in Torn for the user.
-  Every Torn action is the user's own click on Torn's own page.
+- Any Torn action the user did not tap for. Orca's userscript may press Torn's buttons
+  and fill Torn's forms (owner's decision), but only under the one-tap rule in 3a: one
+  tap by the user is at most one action in Torn, and nothing runs on a timer, in a
+  loop, in the background or in a chain.
+- Starting, joining or finishing a fight. The member always presses Attack on Torn's
+  attack page.
 - Storing a Torn key, or battle stats, without explicit consent, or putting a key in a
   URL or a log.
 - Presenting an estimate as fact. Every number shows its source and age.
@@ -85,6 +89,48 @@ War Room.
 - **Hosting.** Cloudflare Workers (paid plan, about $5/month) with D1, on its own domain
   (about $10/year). Model training runs off-Worker (section 9.5).
 - **Phone use.** Site and userscript must work at phone width and in Torn PDA.
+
+## 3a. Pressing buttons and filling forms (owner's decision)
+
+The owner chose to let Orca press Torn's buttons and fill Torn's forms, as TCM does.
+Only the userscript can do this (the site cannot touch Torn's pages). Rules, so it stays
+within Torn's scripting rule that one click is one action:
+
+- **One tap, one Torn action.** Each tap on an Orca button causes at most one request to
+  Torn (one train, one Submit Changes, one Send, one Withdraw). Filling a form without
+  submitting it is not an action, so a tap may fill and submit, but never submit twice.
+- **No unattended actions.** Nothing is pressed on a timer, on page load, in a loop, after
+  a delay, or by another tab. A sequence (move, train, move back) is one tap per step,
+  and the button says which step comes next ("Move 1 of 2", "Train 3 of 13").
+- **What you see is what is sent.** Values are set the way Torn's page notices (native
+  value setter plus input and change events), then read back from Torn's own fields. If
+  they differ, Orca stops and says so. (Company Desk 4.1.0 removed its autofill because
+  Torn could submit something other than what the director saw; this is the fix.)
+- **Double-tap guard.** A button is disabled for 0.3 seconds after each press and while
+  its request is in flight.
+- **Money and items show first.** Before a tap that sends Xanax or moves company money,
+  the button shows the exact amount, receiver and message.
+- **Off by default per area.** Each area (training, roster, wages, stock, funds,
+  payments, messages) can be switched off in settings, and then Orca only fills.
+- **Never:** attacking, travel, buying from players or the market, or anything Torn's
+  rules ban outright. If Torn tells the owner a feature breaks its rules, that feature
+  is switched off from the server for everyone.
+- **Check before launch.** Read Torn's current scripting rules and record the date
+  checked in LAUNCH.md; the rule above is from memory of the rules, not a fresh read.
+
+Where it is used:
+
+| Area | Tap does |
+| --- | --- |
+| Training (7.6) | *Train next*: one train for the planned employee, or one position move with Submit Changes when they must move first, and one to move them back |
+| Roster (7.6) | Sets Torn's position dropdowns to the plan; one tap presses Submit Changes |
+| Wages (7.6) | Sets suggested salaries; one tap presses Submit |
+| Stock (7.6) | Fills order quantities to balance stock to capacity; one tap presses Order |
+| Company funds | Preset amounts; one tap fills and presses Withdraw or Deposit |
+| Hiring (7.3) | On Torn's applications page, one tap accepts or declines one applicant |
+| Messages (7.4) | Fills compose with receiver, subject and text; one tap presses Send |
+| Apply (7.4) | Fills the company application message; one tap presses Apply |
+| Payments (11) | On Torn's items page, fills Xanax amount, receiver OGChigs [2133812] and the `ORCA` code; one tap presses Send |
 
 ## 4. Approaches
 
@@ -197,8 +243,10 @@ Posts close when the company is full or after 30 days without a refresh.
 ### 7.4 Contact
 
 - **Message** opens Torn's compose page addressed to the other player with subject and
-  text filled in, like Company Desk's *Message buyer*. The user presses Send in Torn.
-- **Apply** opens the company's Torn page. The seeker applies in Torn.
+  text filled in, like Company Desk's *Message buyer*. With the userscript, one more tap
+  presses Send (3a); without it, the user presses Send in Torn.
+- **Apply** opens the company's Torn page with the application message filled in; one
+  tap presses Apply (3a).
 - The site records that contact was started (for limits and stats), not message content.
 - Per-director daily contact limit to stop spam (builder picks the number; start at 50).
 
@@ -215,9 +263,9 @@ Posts close when the company is full or after 30 days without a refresh.
 Ideas taken from Solenya's Company Manager (TCM/SCM 11.5.5; all rights reserved, so
 ideas only, no code) where it does more than Company Desk. Everything is read through the
 Torn API with the director's stored key (purpose `director`, Limited or custom key with
-company access). Orca suggests; the director acts in Torn. Orca never presses Torn's
-buttons or fills Torn's forms (no Train, Submit Changes, stock order, withdraw/deposit or
-Send automation, all of which TCM does).
+company access). Orca suggests, and with the userscript the director carries each
+change out with one tap per Torn action under the rules in 3a (Train, Submit Changes,
+stock order, withdraw/deposit, as TCM does).
 
 - **Company day.** A day runs from Torn's daily company reset (about 18:00–18:15 TCT, read
   from the daily report in `company/news`), not midnight. Trains and income after the
@@ -268,7 +316,7 @@ Send automation, all of which TCM does).
   effectiveness, and low stock, shown at the top of the company page and in the
   userscript.
 
-Not taken from TCM: auto-clicking or form filling in Torn; tax collection from employees;
+Not taken from TCM: tax collection from employees;
 Google Sheets sync (Orca is the server); lifetime licences (Orca sells time only).
 
 ## 8. Own stats (free)
@@ -359,9 +407,10 @@ at the next roster check.
 Built from Grassy Knoll's War Targets userscript (v2.0.3) and HQ's War Room, made
 multi-faction, using Orca's estimates instead of stat guesses typed into a plan.
 
-**Finding the war.** Orca reads the faction's wars from Torn (`faction/wars`, ranked wars
-first; raids and territory wars Torn lists are included) with the key of the leader who
-set up the faction, and detects the opponent automatically. Nobody types an enemy ID.
+**Finding the war.** Orca reads the faction's wars from Torn (`faction/wars`) with the
+key of the leader who set up the faction, and detects the opponent automatically. Nobody
+types an enemy ID. **Only ranked wars** are covered (owner's decision): raids and
+territory wars get no board and are never charged.
 
 **Enemy board.** For every enemy member: Orca estimate (value, source, age), Torn status
 (okay, hospital with time left, travelling, jail, federal), last action, level. For the
@@ -393,7 +442,7 @@ and faction pages, plus colour badges on enemy names (War Targets' Best / Decent
 Risky / Avoid bands) and on profiles and the attack page.
 
 **Paid per war.**
-- A faction's **first war is free**.
+- A faction's **first ranked war is free**.
 - After that, priced like CAT Script: **price per war = base price for the faction's
   ranked-war tier × size multiplier**, rounded to whole Xanax. Tier from Torn's faction
   rank; size from member count.
@@ -401,8 +450,10 @@ Risky / Avoid bands) and on profiles and the attack page.
   bronze 6, silver 8, gold 10, platinum 12, diamond 15 Xanax; size multiplier small
   (1–30 members) ×0.8, medium (31–70) ×1.0, large (71+) ×1.2.
 - Payment: Xanax to OGChigs [2133812] with message `ORCA W-<factionId>`. Each payment
-  buys war credits at the current price. A credit is used when Orca detects a new war
-  for that faction. It covers that war until Torn shows it ended. A war already
+  buys war credits at the current price. A credit is used when a new ranked war for
+  that faction starts (Torn's start time, not the matchup). It covers that war until
+  Torn shows it ended. Between matchup and start the board is shown free, so leaders
+  can plan. A war already
   running when credit arrives is switched on at once.
 - Leaders and co-leaders see the price, how it's worked out, and the faction's balance.
 - War access is separate from the faction plan. A faction plan is not needed to buy wars.
@@ -490,8 +541,8 @@ The Torn ToS table at every key field is written from this table.
 - **FF Scouter v2.2 and BSP**: no licence; ideas only (batch lookups, gauge display,
   source icons, spy priority, data-sharing reward). No code copied.
 - **Solenya's Company Manager (TCM 11.5.5)**: "All rights reserved"; ideas only
-  (section 7.6 and gifts in section 11). No code copied. Its Torn button and form
-  automation is deliberately not copied.
+  (sections 3a, 7.6 and gifts in section 11). No code copied; the button and form
+  helpers are written fresh under the rules in 3a.
 
 ## 14. Success measures
 
@@ -507,7 +558,9 @@ seekers free, directors pay per company, factions can buy a plan covering all me
 payments in Xanax to OGChigs [2133812]; separate new site (approach A); name Orca; war
 feature paid per war, first war free, priced like CAT (tier × size); war targeting is
 per-member ranking plus 2-minute shared claims; war data refreshed by server polling
-(about 30 s) with members fetching about every 10 s.
+(about 30 s) with members fetching about every 10 s; ranked wars only, charged at
+war start; the userscript may press Torn's buttons and fill Torn's forms, one tap per
+Torn action (3a).
 
 **My calls (owner can override)**: faction plan includes OC tools and member growth
 (war is separate, per war); individual premium exists; war starting prices (10a); prices in section 11; free-tier
@@ -515,7 +568,8 @@ limits in 7.5; lookups use the requesting user's own key, no shared key pool (6)
 no import of HQ data, Grassy Knoll members invited to opt in (9.6); 30-day listing expiry; data-sharing reward of 1 month; battle stats on
 listings off by default; estimates shown as bands for free users; company tools in 7.6
 (from the TCM review) belong to the company plan; benchmark groups need 3+ companies;
-up to 3 companies per account; gift codes `ORCA P-` and `ANON`.
+up to 3 companies per account; gift codes `ORCA P-` and `ANON`; board free between matchup and war start; the 3a
+safeguards (read-back check, 0.3 s guard, per-area switch, server kill switch).
 
 **Left to the builder**: model type and training threshold; cache lifetimes; database
 schema; site page layout and visual design; contact limit number; exact userscript page
