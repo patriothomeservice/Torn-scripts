@@ -46,6 +46,9 @@ War Room.
 7. War feature, paid per war: Orca spots who the faction is fighting, shows every
    enemy's estimated stats, status, and each member's fair fight and win chance, and
    gets members to the right attack page fast, with short shared target claims.
+8. Travel tools (10b) as a benefit of individual premium and the faction plan: abroad
+   stock predicted for your landing time, restock windows, a trip planner and your
+   own trip history. Current stock stays free.
 
 **Non-goals (first release)**
 
@@ -53,7 +56,8 @@ War Room.
   page traffic, leader-assigned target plans, chain-save pools, kill feed, Discord war
   bots. Possible later additions to the war feature.
 - The personal War Command / Candle Director build (kept private by the owner).
-- Bounty board, losses market, mortgages, insurance, flight or activity trackers.
+- Bounty board, losses market, mortgages, insurance, activity trackers. (Travel moved
+  into scope as 10b.)
 - Real-money payments.
 - Changing Grassy Knoll HQ or the three existing Grassy Knoll scripts. They stay as is.
 
@@ -130,6 +134,7 @@ Where it is used:
 | Hiring (7.3) | On Torn's applications page, one tap accepts or declines one applicant |
 | Messages (7.4) | Fills compose with receiver, subject and text; one tap presses Send |
 | Apply (7.4) | Fills the company application message; one tap presses Apply |
+| Travel (10b) | Abroad, fills the planned quantity in the shop's buy box; the member presses Buy. Orca never presses Buy or Fly (Never list above) |
 | Payments (11) | On Torn's items page, fills Xanax amount, receiver OGChigs [2133812] and the `ORCA` code; one tap presses Send |
 
 ## 4. Approaches
@@ -413,7 +418,11 @@ types an enemy ID. **Only ranked wars** are covered (owner's decision): raids an
 territory wars get no board and are never charged.
 
 **Enemy board.** For every enemy member: Orca estimate (value, source, age), Torn status
-(okay, hospital with time left, travelling, jail, federal), last action, level. For the
+(okay, hospital with time left, travelling, jail, federal), last action, level.
+Travelling enemies show an **estimated landing time** (idea from CAT Script's Travel
+ETA): the destination and direction come from Torn's status text, the flight time from
+the table in 10b, and the board offers all four travel types (Standard, Airstrip, WLT,
+Business), since Orca can't see which one the enemy used. For the
 viewing member: expected fair fight and win chance against each enemy, worked out from
 the member's own stats (read with their own key, or entered by hand) and the estimate.
 Win chance uses War Targets' existing stat-ratio heuristic and is labelled an estimate.
@@ -479,6 +488,83 @@ Next Target use exact values. A member's own spies and own FFScouter numbers (wh
 never leave their browser) override the server estimate in that member's own view, so
 the final ranking is computed in the browser from the board the server sends.
 
+## 10b. Travel (premium benefit)
+
+Built from ideas in four travel scripts (credits in 13). It gives individual premium,
+which until now only bought better estimates, a reason to exist from the first travel
+release, and every member of a faction plan gets it too. Nothing here is paid
+separately.
+
+**Free for every signed-in player**
+- Current stock and price for every item in all 11 countries, with its age, on the site
+  and on Torn's travel page (userscript). Torn Intel and the free scripts already show
+  this, so charging for it would not sell.
+- Flight times for each country and travel type.
+
+**Premium (individual premium or faction plan)**
+- **Stock when you land.** For each item: the stock projected for your landing time,
+  with a label saying how sure it is: *Live* (seen in the last 20 minutes), *Projected*
+  (sold down at the learned rate), *Restock window* (sold out; refill expected between
+  two times), *Old data* or *Unknown*. Items with few readings say so rather than guess.
+  A verdict for your trip: **Safe** (stock should last 8+ minutes past landing),
+  **Risky**, or **Gone**, with the next restock window.
+- **Restock windows.** For a sold-out item, when it should refill: the earliest likely
+  time and the time it is 50% likely, from that item's own history.
+- **Trip planner ("Best run now").** The best trip from where you are, then the next
+  four: country, item, how many, cash needed, profit per trip and per hour. Inputs:
+  travel type, Mailing Yourself Abroad book, carry capacity (default 29, plus 5 flowers
+  or plushies for a 7-star company perk), cash cap, sell to (item market with Torn's 5%
+  tax, or selling back abroad), and a minimum confidence (default 75%). Profit takes off
+  the plane fare (Standard) and the market tax.
+- **Take-out-and-sell.** Shops abroad buy back items they stock: the Black Market at
+  its current price, others at about 75% (community-observed; labelled as such). The
+  planner includes these trips.
+- **Landing alerts.** While Orca's site or Torn's travel page is open and visible: a
+  browser notification a set time before landing (default 5 minutes) and when a watched
+  item comes back in stock. No background tabs, no alerts with Torn closed (Discord
+  alerts are a later option).
+- **Trip history.** Trips Orca saw (country, items, cost, what they sold for when the
+  member tells Orca) with profit per trip, per day and per hour.
+- **Fill the buy box.** Abroad, Orca fills the planned quantity in the shop's buy box.
+  The member presses Buy. Orca never presses Buy or Fly (3a).
+
+**Where the data comes from**
+1. **Orca's own readings (main source).** When a member is abroad and viewing a shop,
+   the userscript reads the stock and prices on that page and sends them to Orca. This
+   is **off until the member turns it on**. Readings are kept without the member's
+   name; the sender's ID is kept 14 days only to block bad data. Members who share
+   earn premium days (proposed: 1 day per 10 useful readings, up to 15 days a month).
+2. **Public stock feeds (fallback): YATA and Prometheus.** The server reads each feed
+   about every 5 minutes, only after their owners agree to use in a paid site, with a
+   credit on the travel page. If an owner says no, Orca uses its own readings only.
+3. **Torn API.** Item market prices from `torn/items` with the owner's stored key,
+   every 3 hours. A member's own flight (destination, landing time) from their key's
+   travel data, which needs a Limited key, or read from Torn's travel page by the
+   userscript when no key is stored.
+
+**How the prediction works (my call)**
+- Torn restocks an item abroad a roughly fixed wait after it sells out, within about
+  10% (community-observed, from Torn Foreign Stock). For each item Orca keeps, from its
+  readings: the sell-down rate (units per minute) and the empty-to-refill gaps.
+- Stock at landing = last reading − rate × minutes until landing. If that runs out
+  before landing, add the refill gap: the window is the gap's 25th to 75th percentile,
+  or ±10% of the usual wait with under 5 gaps seen.
+- Safe / Risky uses the rate × 1.15 for safety. Landing time = now + flight time + 2
+  minutes.
+- Flight times: Torn wiki table after the 23 June 2026 travel patch, minutes for
+  Standard / Airstrip / WLT / Business: Mexico 24/17/12/7, Cayman 33/23/17/10, Canada
+  39/27/19/12, Hawaii 127/89/63/38, UK 151/106/75/45, Argentina 158/111/79/47,
+  Switzerland 166/116/83/50, Japan 213/149/107/64, China 229/160/114/69, UAE
+  257/180/128/77, South Africa 282/197/141/85. The book cuts these by 25%. Checked
+  against Torn before launch.
+- The model runs on the Worker on a schedule (small sums per item), not off-Worker like
+  the estimate model.
+- Accuracy is published: how often *Safe* items were still in stock on landing.
+
+**Pricing (my call).** Part of individual premium (1 Xanax per 15 days) and the faction
+plan; no separate travel price. The 14-day trial applies to factions; individuals
+can earn premium days by sharing shop readings.
+
 ## 11. Payments
 
 - Currency: **Xanax** sent to **OGChigs [2133812]** with the purpose code in the message
@@ -522,6 +608,9 @@ the final ranking is computed in the browser from the board the server sends.
 | War credits and wars covered | Permanent | Faction leaders and the admin |
 | Company days (income, wages, ads, trains, staff, prices) | While the company plan runs, plus 90 days | The director and helpers they added |
 | Training plan, train contracts | Same as company days | The director and helpers they added |
+| Abroad shop readings (country, item, stock, price, time) | 1 year, for the restock model | Everyone (current stock), premium (predictions) |
+| Sender of a shop reading | 14 days | Admin only (to block bad data) |
+| Trip history | While premium or faction plan runs, plus 90 days | The player |
 | Same-type benchmark inputs | While the company opts in | Nobody directly; only averages of 3+ companies are shown |
 
 The Torn ToS table at every key field is written from this table.
@@ -543,6 +632,21 @@ The Torn ToS table at every key field is written from this table.
 - **Solenya's Company Manager (TCM 11.5.5)**: "All rights reserved"; ideas only
   (sections 3a, 7.6 and gifts in section 11). No code copied; the button and form
   helpers are written fresh under the rules in 3a.
+- **Travel (10b)**:
+  - Torn Foreign Stock (RussianRob, GPL-3.0): ideas only, no code copied. Ideas taken:
+    the restock rule (fixed wait after sell-out, ±10%), Safe / Risky verdicts and the
+    1.15 safety factor.
+  - Torn Oracle: Travel (Ruinbringer, GPL-3.0): ideas only, no code copied. Ideas
+    taken: the trip planner settings, the confidence target, the 2-minute landing
+    buffer and warn-before-landing.
+  - Torn Travel Run Planner (Microddot [4347781], MIT): ideas and code may be reused
+    with the licence notice. Candidates: the stock projection, confidence labels,
+    sell-back rule, fares and book handling.
+  - CAT Script (MIT): the enemy Travel ETA idea, used on the war board (10a).
+  - Torn Intel's free stock / paid prediction split shaped what is free in 10b.
+  - The flight-time table is game data from the Torn wiki.
+  - The YATA and Prometheus feeds are used only with their owners' agreement and are
+    credited.
 
 ## 14. Success measures
 
@@ -560,12 +664,15 @@ feature paid per war, first war free, priced like CAT (tier × size); war target
 per-member ranking plus 2-minute shared claims; war data refreshed by server polling
 (about 30 s) with members fetching about every 10 s; ranked wars only, charged at
 war start; the userscript may press Torn's buttons and fill Torn's forms, one tap per
-Torn action (3a).
+Torn action (3a); travel tools built from public travel scripts and CAT's travel ETA
+are a benefit of paying (10b).
 
 **My calls (owner can override)**: faction plan includes OC tools and member growth
 (war is separate, per war); individual premium exists; war starting prices (10a); prices in section 11; free-tier
 limits in 7.5; lookups use the requesting user's own key, no shared key pool (6);
-no import of HQ data, Grassy Knoll members invited to opt in (9.6); 30-day listing expiry; data-sharing reward of 1 month; battle stats on
+no import of HQ data, Grassy Knoll members invited to opt in (9.6); travel (10b) is a
+premium and faction-plan benefit, current stock stays free, shop-reading sharing is off
+by default and earns premium days, Orca fills the abroad buy box but never presses Buy; 30-day listing expiry; data-sharing reward of 1 month; battle stats on
 listings off by default; estimates shown as bands for free users; company tools in 7.6
 (from the TCM review) belong to the company plan; benchmark groups need 3+ companies;
 up to 3 companies per account; gift codes `ORCA P-` and `ANON`; board free between matchup and war start; the 3a
@@ -578,10 +685,14 @@ selectors; test strategy; how to split the work into releases.
 ## 15a. Build order
 
 Plan 1 foundation and recruitment → Plan 2 stats and estimates → Plan 4 userscript →
-Plan 5 war → Plan 3 rest of the faction plan → Plan 6 company tools (7.6). Plan 1
+Plan 5 war → Plan 7 travel (10b) → Plan 3 rest of the faction plan → Plan 6 company
+tools (7.6). Plan 7 needs Plan 4's userscript for shop readings and the travel page
+panel. Plan 1
 already reads `company/applications` and the director's key, which Plan 6 builds on.
 
 ## 16. Open items for the owner
 
 - Domain (the site uses its `workers.dev` address until one is bought).
+- Ask the YATA and Prometheus owners whether Orca may read their stock feeds in a paid
+  site (10b). Without it, travel starts on Orca's own readings only.
 - Final prices.
