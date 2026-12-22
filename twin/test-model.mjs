@@ -1,0 +1,577 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const Core = require('../twin.user.js');
+
+let passed = 0;
+const queuedTests = [];
+function test(name, fn) {
+  queuedTests.push({ name, fn });
+}
+
+// 1. Calibration dataset accuracy check (calib_clean.json)
+test('Calibration samples (calib_clean.json) match profit-model.md accuracy', () => {
+  const calibPath = '/workspace/wanted-reward-research/profit/calib_clean.json';
+  if (!fs.existsSync(calibPath)) {
+    console.log('  -> skipped: calibration dataset not present in this repo');
+    return;
+  }
+  const calib = JSON.parse(fs.readFileSync(calibPath, 'utf8'));
+  assert.ok(calib.length >= 30, 'Expected >= 30 calibration samples');
+
+  const absErrors = [];
+  let inRange = 0;
+  for (const s of calib) {
+    const est = Core.estimateWarrant({
+      cur: s.at,
+      base: s.base,
+      pre: s.pre,
+      jailedTimestamp: s.jt,
+      nowSec: s.T,
+      skills: s.skills,
+      version: s.version,
+      domStatus: 'Okay',
+    });
+    assert.equal(est.status, 'ok');
+    assert.ok(est.mid > 0);
+    const err = Math.abs(est.mid - s.warrant) / s.warrant;
+    absErrors.push(err);
+    if (s.warrant >= est.low && s.warrant <= est.high) inRange++;
+  }
+  absErrors.sort((a, b) => a - b);
+  const medianErr = absErrors[Math.floor(absErrors.length / 2)];
+  const coverage = inRange / calib.length;
+  console.log(`  -> n=${calib.length}, median abs error=${(medianErr * 100).toFixed(1)}%, range coverage=${inRange}/${calib.length} (${(coverage * 100).toFixed(1)}%)`);
+  assert.ok(medianErr < 0.35, 'Median error should be under 35%');
+  assert.ok(coverage >= 0.70, 'Range coverage should be >= 70%');
+});
+
+// 2. Ken's live snapshot (2133812) matches profit-model.md ($2.86M mid, $1.43M-$4.86M, 728 offenses)
+test('Ken (2133812) live snapshot matches profit-model.md worked example', () => {
+  const examplesPath = '/workspace/wanted-reward-research/profit/current_examples.json';
+  if (!fs.existsSync(examplesPath)) {
+    console.log('  -> skipped: live snapshot dataset not present in this repo');
+    return;
+  }
+  const examples = JSON.parse(fs.readFileSync(examplesPath, 'utf8'));
+  const ken = examples['2133812'];
+  const jailedTs = Math.floor(new Date(ken.last_jail_snap + 'T00:00:00Z').getTime() / 1000);
+  const nowSec = jailedTs + Math.round(ken.days_since * 86400);
+
+  const est = Core.estimateWarrant({
+    cur: ken.cur,
+    base: ken.base,
+    pre: ken.pre,
+    jailedTimestamp: jailedTs,
+    nowSec,
+    skills: ken.skills,
+    version: ken.version,
+    domStatus: ken.status,
+  });
+
+  console.log(`  -> Ken: offenses=${est.totalOffenses}, mid=${Core.formatMoney(est.mid)}, range=${Core.formatMoney(est.low)}–${Core.formatMoney(est.high)}, tier=${est.tierLabel}`);
+  assert.equal(est.totalOffenses, 728);
+  assert.ok(Math.abs(est.mid - 2860000) < 30000, `Expected ~$2.86M, got ${est.mid}`);
+  assert.equal(est.tier, 'high');
+  assert.equal(est.tierLabel, 'HIGH VALUE');
+});
+
+// 3. Skill tiebreaker: Graffiti vs Arson (Vandalism)
+test('Skill tiebreaker lowers Vandalism when Arson <= 5 (Graffiti)', () => {
+  const base = { vandalism: 1000, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1000 };
+  const cur = { vandalism: 1300, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1300 };
+  const nowSec = 1798000000;
+  const jailedTs = nowSec - 10 * 86400;
+
+  const noSkill = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: null, version: 'v2' });
+  const graffiti = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: { arson: 2, graffiti: 100 }, version: 'v2' });
+
+  // 300 * 15875 * 0.2 = 952,500 vs 300 * 1500 * 0.2 = 90,000
+  assert.equal(noSkill.mid, 952500);
+  assert.equal(graffiti.mid, 90000);
+  assert.ok(graffiti.notes.some((n) => n.includes('Graffiti')));
+  assert.equal(graffiti.tier, 'low');
+});
+
+// 4. Skill tiebreaker: Forgery vs Bootlegging (Counterfeiting)
+test('Skill tiebreaker adjusts Counterfeiting for Forgery vs Bootlegging', () => {
+  const base = { vandalism: 0, theft: 0, counterfeiting: 500, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 500 };
+  const cur = { vandalism: 0, theft: 0, counterfeiting: 700, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 700 };
+  const nowSec = 1798000000;
+  const jailedTs = nowSec - 15 * 86400;
+
+  const forgery = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: { forgery: 86, bootlegging: 1 }, version: 'v2' });
+  const bootleg = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: { forgery: 1, bootlegging: 80 }, version: 'v2' });
+
+  // 200 * 20000 * 0.2 = 800,000 vs 200 * 800 * 0.2 = 32,000
+  assert.equal(forgery.mid, 800000);
+  assert.equal(bootleg.mid, 32000);
+  assert.ok(forgery.notes.some((n) => n.includes('Forgery')));
+  assert.ok(bootleg.notes.some((n) => n.includes('Bootlegging')));
+});
+
+// 5. Skill tiebreaker: Fraud without Scamming
+test('Skill tiebreaker lowers Fraud when Scamming <= 5', () => {
+  const base = { vandalism: 0, theft: 0, counterfeiting: 0, fraud: 100, illicitservices: 0, cybercrime: 0, criminaloffenses: 100 };
+  const cur = { vandalism: 0, theft: 0, counterfeiting: 0, fraud: 200, illicitservices: 0, cybercrime: 0, criminaloffenses: 200 };
+  const nowSec = 1798000000;
+  const jailedTs = nowSec - 10 * 86400;
+
+  const scam = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: { scamming: 80 }, version: 'v2' });
+  const noScam = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: { scamming: 3, hustling: 90 }, version: 'v2' });
+
+  assert.equal(scam.mid, 947300);
+  assert.equal(noScam.mid, 120000);
+  assert.ok(noScam.notes.some((n) => n.includes('Fraud without Scamming')));
+});
+
+// 6. Crimes 1.0 handling
+test('Crimes 1.0 players are cleanly flagged as unmodeled', () => {
+  const parsed = Core.parsePersonalStatsArray({
+    personalstats: [{ name: 'jailed', value: 120, timestamp: 1797000000 }],
+  });
+  assert.equal(parsed.hasV2, false);
+  const est = Core.estimateWarrant({
+    cur: parsed.map,
+    jailedTimestamp: parsed.timestamps.jailed,
+    nowSec: 1797500000,
+    hasV2: parsed.hasV2,
+  });
+  assert.equal(est.status, 'v1');
+  assert.equal(est.tier, 'v1');
+  assert.equal(est.mid, null);
+});
+
+// 7. Recently jailed (<2d), 0 offenses, In Jail RESET, and >90d caution
+test('Edge cases: 0 offenses, <2d jail, Jail RESET, >90d streak caution', () => {
+  const nowSec = 1798000000;
+  const zero = Core.estimateWarrant({
+    cur: { criminaloffenses: 100, theft: 100 },
+    base: { criminaloffenses: 100, theft: 100 },
+    pre: { criminaloffenses: 100, theft: 100 },
+    jailedTimestamp: nowSec - 10 * 86400,
+    nowSec,
+    version: 'v2',
+  });
+  assert.equal(zero.mid, 0);
+  assert.equal(zero.tier, 'low');
+
+  const recent = Core.estimateWarrant({
+    cur: { criminaloffenses: 500, cybercrime: 500 },
+    base: { criminaloffenses: 400, cybercrime: 400 },
+    pre: { criminaloffenses: 400, cybercrime: 400 },
+    jailedTimestamp: nowSec - 1 * 86400, // 1 day ago
+    nowSec,
+    version: 'v2',
+  });
+  assert.equal(recent.tier, 'low', 'Jailed <2d ago should be NOT WORTH IT even if mid >= $100k');
+
+  const inJail = Core.estimateWarrant({
+    cur: { criminaloffenses: 1000, cybercrime: 1000 },
+    base: { criminaloffenses: 500, cybercrime: 500 },
+    jailedTimestamp: nowSec - 20 * 86400,
+    nowSec,
+    version: 'v2',
+    domStatus: 'Jail',
+  });
+  assert.equal(inJail.tier, 'reset');
+  assert.equal(inJail.tierLabel, 'RESET');
+
+  const longStreak = Core.estimateWarrant({
+    cur: { criminaloffenses: 2000, cybercrime: 2000 },
+    base: { criminaloffenses: 1000, cybercrime: 1000 },
+    jailedTimestamp: nowSec - 120 * 86400,
+    nowSec,
+    version: 'v2',
+  });
+  assert.equal(longStreak.tier, 'high');
+  assert.equal(longStreak.longStreakCaution, true);
+  assert.ok(longStreak.notes.some((n) => n.includes('>90d')));
+});
+
+// 8. Sorting & Filtering logic for UserList
+test('UserList filterAndSortRows sorts and filters accurately', () => {
+  const rows = [
+    { id: '1', origIdx: 0, domStatus: 'Okay', estimate: { status: 'ok', tier: 'maybe', mid: 300000, daysSinceJail: 5, totalOffenses: 90 } },
+    { id: '2', origIdx: 1, domStatus: 'Hospital', estimate: { status: 'ok', tier: 'high', mid: 3500000, daysSinceJail: 40, totalOffenses: 800 } },
+    { id: '3', origIdx: 2, domStatus: 'Okay', estimate: { status: 'ok', tier: 'low', mid: 40000, daysSinceJail: 1, totalOffenses: 10 } },
+    { id: '4', origIdx: 3, domStatus: 'Okay', estimate: { status: 'v1', tier: 'v1', mid: null, daysSinceJail: 20, totalOffenses: 0 } },
+    { id: '5', origIdx: 4, domStatus: 'Okay', estimate: null },
+    { id: '6', origIdx: 5, domStatus: 'Okay', estimate: { status: 'ok', tier: 'worth', mid: 1200000, daysSinceJail: 15, totalOffenses: 350 } },
+  ];
+
+  // Sort warrant desc
+  const s1 = Core.filterAndSortRows(rows, { sortBy: 'warrant_desc' });
+  assert.deepEqual(s1.visible.map((r) => r.id), ['2', '6', '1', '3', '4', '5']);
+
+  // Restore original order
+  const sOrig = Core.filterAndSortRows(rows, { sortBy: 'original' });
+  assert.deepEqual(sOrig.visible.map((r) => r.id), ['1', '2', '3', '4', '5', '6']);
+
+  // Filter: minWarrant >= 500k + Okay Only
+  const sFilt = Core.filterAndSortRows(rows, { sortBy: 'warrant_desc', minWarrant: 500000, okayOnly: true });
+  // v1.1.0: unscanned rows stay visible under a warrant filter (row 5)
+  assert.deepEqual(sFilt.visible.map((r) => r.id), ['6', '5']);
+
+  // Filter: hideNotWorthIt + hideV1
+  const sHide = Core.filterAndSortRows(rows, { hideNotWorthIt: true, hideV1: true });
+  assert.deepEqual(sHide.visible.map((r) => r.id), ['1', '2', '5', '6']);
+
+  // Sort by days_desc
+  const sDays = Core.filterAndSortRows(rows, { sortBy: 'days_desc' });
+  assert.deepEqual(sDays.visible.slice(0, 4).map((r) => r.id), ['2', '6', '1', '3']);
+});
+
+
+// 9. Min–max warrant range filtering (dual slider)
+test('Range filter: $500k–$1M, $750k–$2M, $0–Any and boundaries', () => {
+  const mk = (id, mid, tier, domStatus) => ({ id, origIdx: Number(id), domStatus: domStatus || 'Okay', estimate: mid == null && tier == null ? null : { status: tier === 'v1' ? 'v1' : 'ok', tier: tier || 'maybe', mid } });
+  const rows = [
+    mk('0', 100000, 'maybe'),
+    mk('1', 499999, 'maybe'),
+    mk('2', 500000, 'worth'),
+    mk('3', 750000, 'worth'),
+    mk('4', 1000000, 'worth'),
+    mk('5', 1000001, 'worth'),
+    mk('6', 2000000, 'high'),
+    mk('7', 2000001, 'high'),
+    mk('8', 600000, 'reset', 'Jail'),
+    mk('9', null, 'v1'),
+    mk('10', null, null),        // unscanned
+    mk('11', 900000, 'worth', 'Hospital'),
+  ];
+  const ids = (r) => r.visible.map((x) => x.id);
+
+  const a = Core.filterAndSortRows(rows, { minWarrant: 500000, maxWarrant: 1000000 });
+  assert.deepEqual(ids(a), ['2', '3', '4', '10', '11'], '$500k–$1M inclusive, unscanned kept, reset/v1 hidden');
+
+  const b = Core.filterAndSortRows(rows, { minWarrant: 750000, maxWarrant: 2000000 });
+  assert.deepEqual(ids(b), ['3', '4', '5', '6', '10', '11'], '$750k–$2M inclusive');
+
+  const c = Core.filterAndSortRows(rows, { minWarrant: 0, maxWarrant: Infinity });
+  assert.deepEqual(ids(c), rows.map((r) => r.id), '$0–Any shows everyone');
+  const c2 = Core.filterAndSortRows(rows, {});
+  assert.deepEqual(ids(c2), rows.map((r) => r.id), 'no range options = Any');
+
+  const d = Core.filterAndSortRows(rows, { minWarrant: 750000, maxWarrant: Infinity });
+  assert.deepEqual(ids(d), ['3', '4', '5', '6', '7', '10', '11'], '$750k+ with no upper cap');
+
+  const e = Core.filterAndSortRows(rows, { minWarrant: 0, maxWarrant: 500000 });
+  assert.deepEqual(ids(e), ['0', '1', '2', '10'], 'up to $500k');
+
+  const f = Core.filterAndSortRows(rows, { minWarrant: 750000, maxWarrant: 750000 });
+  assert.deepEqual(ids(f), ['3', '10'], 'single-stop range');
+
+  const g = Core.filterAndSortRows(rows, { minWarrant: 500000, maxWarrant: 1000000, okayOnly: true });
+  assert.deepEqual(ids(g), ['2', '3', '4', '10'], 'Okay Only still applies with range (hides Hospital row 11)');
+
+  const h = Core.filterAndSortRows(rows, { minWarrant: 750000, maxWarrant: 2000000, sortBy: 'warrant_desc' });
+  assert.deepEqual(ids(h), ['6', '5', '4', '11', '3', '10'], 'range + sort high to low');
+});
+
+// 10. Slider scale, labels and thumb clamping
+test('Slider scale includes $500k, $750k, $1M, $2M and labels read correctly', () => {
+  const S = Core.WARRANT_SCALE;
+  assert.equal(S.length, 17);
+  assert.equal(S[0], 0);
+  assert.equal(S[S.length - 1], Infinity);
+  for (const v of [500000, 750000, 1000000, 2000000]) assert.ok(S.includes(v), 'scale has ' + v);
+  for (let i = 1; i < S.length; i++) assert.ok(S[i] > S[i - 1], 'scale strictly increasing');
+
+  const idx = (v) => S.indexOf(v);
+  const r1 = Core.normalizeRangeIndices(idx(500000), idx(1000000));
+  assert.equal(r1.minWarrant, 500000); assert.equal(r1.maxWarrant, 1000000);
+  assert.equal(Core.formatRangeLabel(r1.minWarrant, r1.maxWarrant), 'Warrant: $500k – $1M');
+  const r2 = Core.normalizeRangeIndices(idx(750000), idx(2000000));
+  assert.equal(Core.formatRangeLabel(r2.minWarrant, r2.maxWarrant), 'Warrant: $750k – $2M');
+  assert.equal(Core.formatRangeLabel(0, Infinity), 'Warrant: Any');
+  assert.equal(Core.formatRangeLabel(750000, Infinity), 'Warrant: $750k+');
+  assert.equal(Core.formatRangeLabel(0, 500000), 'Warrant: up to $500k');
+  assert.equal(Core.formatScaleValue(1500000), '$1.5M');
+  assert.equal(Core.formatScaleValue(7500000), '$7.5M');
+
+  const crossed = Core.normalizeRangeIndices(12, 4);
+  assert.equal(crossed.loIdx, 4); assert.equal(crossed.hiIdx, 12);
+  const oob = Core.normalizeRangeIndices(-3, 99);
+  assert.equal(oob.loIdx, 0); assert.equal(oob.hiIdx, S.length - 1);
+});
+
+
+// ---------- TWIN v1.2.0 ----------
+test('TWIN version is 1.3.0', () => {
+  assert.equal(Core.VERSION, '1.3.0');
+});
+
+// 11. Pre-filter: skip non-Okay rows before API calls when Okay Only is on
+test('Pre-filter skips non-Okay rows before API calls (Okay Only) and always skips Jail/Federal', () => {
+  const statuses = ['Okay', 'Hospital', 'Abroad', 'Jail', 'Federal', 'Okay', 'Fallen'];
+  const plan = (okayOnly) => {
+    const scan = [];
+    let skippedNonOkay = 0;
+    let skippedJail = 0;
+    statuses.forEach((st, i) => {
+      const d = Core.scanSkipDecision(st, okayOnly);
+      if (d.skip) { if (d.markReset) skippedJail++; else skippedNonOkay++; }
+      else scan.push(i);
+    });
+    return { scan, skippedNonOkay, skippedJail };
+  };
+  const on = plan(true);
+  assert.deepEqual(on.scan, [0, 5], 'only Okay rows reach the API when Okay Only is on');
+  assert.equal(on.skippedNonOkay, 3);
+  assert.equal(on.skippedJail, 2);
+
+  const off = plan(false);
+  assert.deepEqual(off.scan, [0, 1, 2, 5, 6], 'Hospital/Abroad/Fallen are scanned when Okay Only is off');
+  assert.equal(off.skippedNonOkay, 0);
+  assert.equal(off.skippedJail, 2, 'Jail/Federal always skipped at 0 calls');
+
+  assert.deepEqual(Core.scanSkipDecision(undefined, true), { skip: false, reason: '', markReset: false });
+});
+
+// 12. Auto-Deep-Check trigger logic
+test('Auto-Deep-Check triggers for in-range hits (Any: mid >= $100k) only', () => {
+  const fast = (mid, tier) => ({ status: tier === 'v1' ? 'v1' : 'ok', tier: tier || 'maybe', mid, hasSkills: false, hasPre: false });
+  const any = { enabled: true, minWarrant: 0, maxWarrant: Infinity };
+  assert.equal(Core.shouldAutoDeepCheck(fast(150000), any), true);
+  assert.equal(Core.shouldAutoDeepCheck(fast(100000), any), true, '$100k boundary included');
+  assert.equal(Core.shouldAutoDeepCheck(fast(99999), any), false);
+
+  const band = { enabled: true, minWarrant: 500000, maxWarrant: 1000000 };
+  assert.equal(Core.shouldAutoDeepCheck(fast(600000), band), true);
+  assert.equal(Core.shouldAutoDeepCheck(fast(500000), band), true);
+  assert.equal(Core.shouldAutoDeepCheck(fast(1000000), band), true);
+  assert.equal(Core.shouldAutoDeepCheck(fast(499999), band), false);
+  assert.equal(Core.shouldAutoDeepCheck(fast(1000001), band), false, 'above max is out of range');
+  assert.equal(Core.shouldAutoDeepCheck(fast(300000), band), false);
+
+  const openTop = { enabled: true, minWarrant: 750000, maxWarrant: Infinity };
+  assert.equal(Core.shouldAutoDeepCheck(fast(5000000), openTop), true);
+  assert.equal(Core.shouldAutoDeepCheck(fast(700000), openTop), false);
+
+  const capOnly = { enabled: true, minWarrant: 0, maxWarrant: 500000 };
+  assert.equal(Core.shouldAutoDeepCheck(fast(400000), capOnly), true);
+  assert.equal(Core.shouldAutoDeepCheck(fast(600000), capOnly), false);
+
+  assert.equal(Core.shouldAutoDeepCheck(fast(600000), Object.assign({}, band, { enabled: false })), false, 'toggle off');
+  assert.equal(Core.shouldAutoDeepCheck(fast(null, 'v1'), any), false, 'Crimes 1.0');
+  assert.equal(Core.shouldAutoDeepCheck(fast(900000, 'reset'), any), false, 'Jail/Federal reset');
+  assert.equal(Core.shouldAutoDeepCheck(null, any), false, 'unscanned');
+  assert.equal(Core.shouldAutoDeepCheck(Object.assign(fast(600000), { hasSkills: true, hasPre: true }), band), false, 'already deep');
+  assert.equal(Core.shouldAutoDeepCheck(Object.assign(fast(0), { fastSkipped: true }), any), false, 'fast-skipped recent jail');
+});
+
+test('Skill tiebreaker can drop an auto-deep-checked hit out of the slider range', () => {
+  const nowSec = 1798000000;
+  const base = { vandalism: 1000, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1000 };
+  const cur = { vandalism: 1300, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1300 };
+  const jailedTs = nowSec - 10 * 86400;
+  const fastEst = Core.estimateWarrant({ cur, base, pre: null, jailedTimestamp: jailedTs, nowSec, skills: null, version: 'v2' });
+  const band = { minWarrant: 500000, maxWarrant: 1000000 };
+  assert.equal(Core.shouldAutoDeepCheck(fastEst, Object.assign({ enabled: true }, band)), true);
+  const deepEst = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: { arson: 2, graffiti: 90 }, version: 'v2' });
+  assert.ok(deepEst.mid < 500000, 'Graffiti-only vandalism drops below $500k');
+  const rows = [{ id: '1', origIdx: 0, domStatus: 'Okay', estimate: deepEst }];
+  assert.deepEqual(Core.filterAndSortRows(rows, band).visible.map((r) => r.id), [], 'row drops out of range after deep check');
+});
+
+// 13. Saved Targets
+test('Saved Targets: add, dedupe, update, remove, sort, persistence round-trip', () => {
+  const est = (mid, tier) => ({ tier: tier || 'worth', tierLabel: 'WORTH IT', mid, low: mid * 0.5, high: mid * 1.7, daysSinceJail: 12, totalOffenses: 300, status: 'ok' });
+  let list = [];
+  list = Core.addSavedTarget(list, Core.savedTargetFromEstimate('101', 'Alpha', est(600000), 'Okay', 1000));
+  list = Core.addSavedTarget(list, Core.savedTargetFromEstimate('102', 'Bravo', est(2500000, 'high'), 'Okay', 2000));
+  list = Core.addSavedTarget(list, Core.savedTargetFromEstimate('103', 'Charlie', est(900000), 'Hospital', 3000));
+  assert.deepEqual(list.map((t) => t.id), ['102', '103', '101'], 'sorted by mid high -> low');
+
+  // dedupe: saving Alpha again updates it instead of duplicating
+  list = Core.addSavedTarget(list, Core.savedTargetFromEstimate('101', 'Alpha', est(3000000, 'high'), 'Okay', 4000));
+  assert.equal(list.length, 3);
+  assert.equal(list[0].id, '101');
+  assert.equal(list[0].mid, 3000000);
+
+  assert.equal(Core.isSavedTarget(list, 102), true);
+  assert.equal(Core.isSavedTarget(list, '999'), false);
+
+  // refresh keeps savedAt
+  list = Core.refreshSavedTarget(list, '103', est(1200000), 'Okay');
+  const charlie = list.find((t) => t.id === '103');
+  assert.equal(charlie.savedAt, 3000);
+  assert.equal(charlie.mid, 1200000);
+
+  list = Core.removeSavedTarget(list, '102');
+  assert.deepEqual(list.map((t) => t.id).sort(), ['101', '103']);
+
+  // persistence round-trip (what GM storage / localStorage would hold)
+  const stored = JSON.parse(JSON.stringify(list));
+  const reloaded = Core.normalizeSavedTargets(stored);
+  assert.deepEqual(reloaded, list);
+
+  // corrupt / duplicate stored data is cleaned
+  const dirty = Core.normalizeSavedTargets([{ id: '7', mid: 1, savedAt: 1 }, { id: '7', mid: 5, savedAt: 2 }, { id: 'abc' }, null, { mid: 3 }, { id: '8', name: '  X   Y ' }]);
+  assert.equal(dirty.length, 2);
+  assert.equal(dirty.find((t) => t.id === '7').mid, 5);
+  assert.equal(dirty.find((t) => t.id === '8').name, 'X Y');
+  assert.deepEqual(Core.normalizeSavedTargets(null), []);
+});
+
+// ---------- TWIN v1.3.0 ----------
+test('Rate-limit code 5 retry stays in the same task and respects abort', async () => {
+  let queueBusy = false;
+  let nestedEnqueue = false;
+  async function fakeEnqueue(fn) {
+    if (queueBusy) {
+      nestedEnqueue = true;
+      throw new Error('deadlock: retried onto the same queue');
+    }
+    queueBusy = true;
+    try { return await fn(); } finally { queueBusy = false; }
+  }
+
+  let calls = 0;
+  const data = await fakeEnqueue(() => Core.retryTornRequest({
+    sleep: async () => {},
+    request: async () => {
+      calls++;
+      if (calls < 3) return { error: { code: 5, error: 'Too many requests' } };
+      return { ok: true };
+    },
+  }));
+  assert.equal(nestedEnqueue, false);
+  assert.equal(calls, 3);
+  assert.equal(data.ok, true);
+
+  let aborted = false;
+  await assert.rejects(
+    () => Core.retryTornRequest({
+      sleep: async () => { aborted = true; },
+      shouldAbort: () => aborted,
+      request: async () => ({ error: { code: 5, error: 'Too many requests' } }),
+    }),
+    (err) => err && err.code === 'ABORTED'
+  );
+});
+
+test('Cached player later detected as Jailed flips to RESET', () => {
+  const nowSec = 1798000000;
+  const raw = {
+    cur: { vandalism: 1300, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1300 },
+    base: { vandalism: 1000, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1000 },
+    pre: { vandalism: 1000, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1000 },
+    jailedTimestamp: nowSec - 10 * 86400,
+    nowSec,
+    skills: { arson: 40 },
+    version: 'v2',
+    hasV2: true,
+  };
+  const okay = Core.estimateFromRaw(raw, 'Okay', nowSec);
+  assert.equal(okay.tier, 'worth');
+  const jailed = Core.estimateFromRaw(raw, 'Jail', nowSec);
+  assert.equal(jailed.tier, 'reset');
+  assert.equal(jailed.tierLabel, 'RESET');
+});
+
+test('Stop/abort halts mid-scan and while Auto-Deep-Check runs', async () => {
+  let stop = false;
+  const seen = [];
+  const scan = Core.runAbortableLoop(['a', 'b', 'c', 'd'], async (id) => {
+    seen.push(id);
+    if (id === 'b') stop = true;
+    return id;
+  }, { stopRequested: () => stop, paused: () => false, sleep: async () => {} });
+  const scanRes = await scan;
+  assert.deepEqual(seen, ['a', 'b']);
+  assert.equal(scanRes.stopped, true);
+
+  stop = false;
+  const deepSeen = [];
+  const deep = Core.runAbortableLoop(['x', 'y', 'z'], async (id) => {
+    deepSeen.push(id);
+    if (id === 'x') stop = true;
+    return id;
+  }, { stopRequested: () => stop, paused: () => false, sleep: async () => {} });
+  const deepRes = await deep;
+  assert.deepEqual(deepSeen, ['x']);
+  assert.equal(deepRes.stopped, true);
+
+  assert.deepEqual(Core.scanButtonsEnabled({ scanning: false, deepRunning: true }), { pause: true, stop: true, scan: true });
+  assert.deepEqual(Core.scanButtonsEnabled({ scanning: true, deepRunning: false }), { pause: true, stop: true, scan: false });
+});
+
+test('Stale daysSinceJail recomputes against current now', () => {
+  const jailedTs = 1798000000 - 5 * 86400;
+  const cachedNow = 1798000000;
+  const laterNow = cachedNow + 2 * 86400;
+  const raw = {
+    cur: { cybercrime: 200, criminaloffenses: 200 },
+    base: { cybercrime: 100, criminaloffenses: 100 },
+    pre: { cybercrime: 100, criminaloffenses: 100 },
+    jailedTimestamp: jailedTs,
+    nowSec: cachedNow,
+    version: 'v2',
+    hasV2: true,
+  };
+  const stale = Core.estimateWarrant(Object.assign({}, raw, { domStatus: 'Okay' }));
+  const fresh = Core.estimateFromRaw(raw, 'Okay', laterNow);
+  assert.ok(Math.abs(stale.daysSinceJail - 5) < 0.01);
+  assert.ok(Math.abs(fresh.daysSinceJail - 7) < 0.01);
+  assert.equal(Core.daysSinceJailNow(jailedTs, laterNow), fresh.daysSinceJail);
+});
+
+test('Fast Scan does not overwrite a Deep Check cache entry', () => {
+  const deep = { ts: 2, hasPre: true, hasSkills: true, raw: { skills: { arson: 40 } } };
+  const fast = { ts: 3, hasPre: false, hasSkills: false, raw: { skills: null } };
+  const kept = Core.mergeCacheEntry(deep, fast);
+  assert.equal(kept.hasSkills, true);
+  assert.equal(kept.raw.skills.arson, 40);
+  const upgraded = Core.mergeCacheEntry(fast, deep);
+  assert.equal(upgraded.hasSkills, true);
+});
+
+test('Moving the slider only filters rows and does not auto-deep hidden hits', () => {
+  const hit = {
+    id: '1', origIdx: 0, domStatus: 'Okay',
+    estimate: { status: 'ok', tier: 'worth', mid: 600000, hasSkills: false, hasPre: false },
+  };
+  const hiddenByOkay = {
+    id: '2', origIdx: 1, domStatus: 'Hospital',
+    estimate: { status: 'ok', tier: 'worth', mid: 800000, hasSkills: false, hasPre: false },
+  };
+  const band = { minWarrant: 500000, maxWarrant: 1000000, okayOnly: true, hideNotWorthIt: false, hideV1: false };
+  assert.equal(Core.shouldAutoDeepCheck(hit.estimate, { enabled: true, minWarrant: 500000, maxWarrant: 1000000 }), true);
+  assert.equal(Core.shouldAutoDeepCheckRow(hit, { enabled: true, minWarrant: 0, maxWarrant: Infinity, filterOpts: { minWarrant: 0, maxWarrant: Infinity } }), true);
+  assert.equal(Core.shouldAutoDeepCheckRow(hit, { enabled: true, minWarrant: 750000, maxWarrant: 2000000, filterOpts: { minWarrant: 750000, maxWarrant: 2000000 } }), false);
+  assert.equal(Core.rowPassesFilters(hiddenByOkay, band), false);
+  assert.equal(Core.shouldAutoDeepCheckRow(hiddenByOkay, { enabled: true, minWarrant: 500000, maxWarrant: 1000000, filterOpts: band }), false);
+  const filtered = Core.filterAndSortRows([hit, hiddenByOkay], band);
+  assert.deepEqual(filtered.visible.map((r) => r.id), ['1']);
+});
+
+test('Cross-tab rolling-minute limiter math and minimal-move DOM sort', () => {
+  const now = 1_000_000;
+  const stamps = [now - 59000, now - 30000, now - 1000];
+  const under = Core.rollingWindowState(stamps, now, 5, 60000);
+  assert.equal(under.allowed, true);
+  assert.equal(under.count, 3);
+  const full = Core.rollingWindowState(stamps, now, 3, 60000);
+  assert.equal(full.allowed, false);
+  assert.equal(full.waitMs, 1000);
+  const aged = Core.rollingWindowState([now - 60001, now - 10], now, 2, 60000);
+  assert.equal(aged.count, 1);
+  assert.equal(aged.allowed, true);
+
+  const moves = Core.minimalMovePlan(['a', 'b', 'c', 'd'], ['a', 'c', 'b', 'd']);
+  assert.deepEqual(moves.map((m) => m.id), ['c']);
+  assert.deepEqual(Core.minimalMovePlan(['a', 'b', 'c'], ['a', 'b', 'c']), []);
+  assert.deepEqual(Core.minimalMovePlan(['d', 'c', 'b', 'a'], ['a', 'b', 'c', 'd']).map((m) => m.id), ['a', 'b', 'c']);
+});
+
+for (const t of queuedTests) {
+  await t.fn();
+  passed++;
+  console.log('PASS:', t.name);
+}
+
+console.log(`\nAll ${passed} test suites passed!`);
