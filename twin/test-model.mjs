@@ -127,8 +127,8 @@ test('Skill tiebreaker lowers Fraud when Scamming <= 5', () => {
   assert.ok(noScam.notes.some((n) => n.includes('Fraud without Scamming')));
 });
 
-// 6. Crimes 1.0 handling
-test('Crimes 1.0 players are cleanly flagged as unmodeled', () => {
+// 6. Crimes 1.0 handling (legacy unmodeled assertion replaced in v1.4.0)
+test('Crimes 1.0 call-1 parse still reports hasV2 false', () => {
   const parsed = Core.parsePersonalStatsArray({
     personalstats: [{ name: 'jailed', value: 120, timestamp: 1797000000 }],
   });
@@ -138,10 +138,11 @@ test('Crimes 1.0 players are cleanly flagged as unmodeled', () => {
     jailedTimestamp: parsed.timestamps.jailed,
     nowSec: 1797500000,
     hasV2: parsed.hasV2,
+    domStatus: 'Okay',
   });
-  assert.equal(est.status, 'v1');
-  assert.equal(est.tier, 'v1');
-  assert.equal(est.mid, null);
+  assert.equal(est.version, 'v1');
+  assert.equal(est.v1Prior, true);
+  assert.equal(est.mid, Core.V1_PRIOR_MID);
 });
 
 // 7. Recently jailed (<2d), 0 offenses, In Jail RESET, and >90d caution
@@ -300,8 +301,13 @@ test('Slider scale includes $500k, $750k, $1M, $2M and labels read correctly', (
 
 
 // ---------- TWIN v1.2.0 ----------
-test('TWIN version is 1.3.0', () => {
-  assert.equal(Core.VERSION, '1.3.0');
+test('TWIN version is 1.4.0', () => {
+  assert.equal(Core.VERSION, '1.4.0');
+});
+test('mergeSettings defaults autoScan on and keeps an explicit off', () => {
+  assert.equal(Core.mergeSettings(null).autoScan, true);
+  assert.equal(Core.mergeSettings({}).autoScan, true);
+  assert.equal(Core.mergeSettings({ autoScan: false }).autoScan, false);
 });
 
 // 11. Pre-filter: skip non-Okay rows before API calls when Okay Only is on
@@ -357,6 +363,7 @@ test('Auto-Deep-Check triggers for in-range hits (Any: mid >= $100k) only', () =
 
   assert.equal(Core.shouldAutoDeepCheck(fast(600000), Object.assign({}, band, { enabled: false })), false, 'toggle off');
   assert.equal(Core.shouldAutoDeepCheck(fast(null, 'v1'), any), false, 'Crimes 1.0');
+  assert.equal(Core.shouldAutoDeepCheck({ status: 'ok', version: 'v1', v1Prior: true, tier: 'high', mid: Core.V1_PRIOR_MID, hasSkills: false, hasPre: false }, any), false, 'Crimes 1.0 prior is never auto-deep-checked');
   assert.equal(Core.shouldAutoDeepCheck(fast(900000, 'reset'), any), false, 'Jail/Federal reset');
   assert.equal(Core.shouldAutoDeepCheck(null, any), false, 'unscanned');
   assert.equal(Core.shouldAutoDeepCheck(Object.assign(fast(600000), { hasSkills: true, hasPre: true }), band), false, 'already deep');
@@ -566,6 +573,303 @@ test('Cross-tab rolling-minute limiter math and minimal-move DOM sort', () => {
   assert.deepEqual(moves.map((m) => m.id), ['c']);
   assert.deepEqual(Core.minimalMovePlan(['a', 'b', 'c'], ['a', 'b', 'c']), []);
   assert.deepEqual(Core.minimalMovePlan(['d', 'c', 'b', 'a'], ['a', 'b', 'c', 'd']).map((m) => m.id), ['a', 'b', 'c']);
+});
+
+// ---------- TWIN v1.4.0: Crimes 1.0 ----------
+test('v1 RESET when DOM status is Jail or Federal', () => {
+  const nowSec = 1798000000;
+  const jailedTs = nowSec - 20 * 86400;
+  const jail = Core.estimateWarrant({
+    cur: { jailed: 12 },
+    jailedTimestamp: jailedTs,
+    nowSec,
+    hasV2: false,
+    version: 'v1',
+    domStatus: 'Jail',
+  });
+  assert.equal(jail.version, 'v1');
+  assert.equal(jail.tier, 'reset');
+  assert.equal(jail.tierLabel, 'RESET');
+  assert.equal(jail.mid, 0);
+  assert.equal(jail.low, 0);
+  assert.equal(jail.high, 0);
+
+  const fed = Core.estimateWarrant({
+    cur: { jailed: 12 },
+    jailedTimestamp: jailedTs,
+    nowSec,
+    hasV2: false,
+    domStatus: 'Federal',
+  });
+  assert.equal(fed.tier, 'reset');
+  assert.equal(fed.mid, 0);
+});
+
+test('v1 recent jail (<2d) is RECENT JAIL with mid 0', () => {
+  const nowSec = 1798000000;
+  const est = Core.estimateWarrant({
+    cur: { jailed: 4 },
+    jailedTimestamp: nowSec - 1 * 86400,
+    nowSec,
+    hasV2: false,
+    version: 'v1',
+    domStatus: 'Okay',
+  });
+  assert.equal(est.version, 'v1');
+  assert.equal(est.tier, 'low');
+  assert.equal(est.tierLabel, 'RECENT JAIL');
+  assert.equal(est.mid, 0);
+  assert.ok(est.daysSinceJail < Core.V1_MIN_DAYS);
+});
+
+test('v1 prior values, range, High value tier, and C1.0 note', () => {
+  const nowSec = 1798000000;
+  const est = Core.estimateWarrant({
+    cur: { jailed: 40 },
+    jailedTimestamp: nowSec - 12 * 86400,
+    nowSec,
+    hasV2: false,
+    version: 'v1',
+    domStatus: 'Okay',
+  });
+  assert.equal(est.version, 'v1');
+  assert.equal(est.v1Prior, true);
+  assert.equal(est.mid, 2342926);
+  assert.equal(est.low, 1569760);
+  assert.equal(est.high, 4053268);
+  assert.equal(est.low, Math.round(est.mid * 0.67));
+  assert.equal(est.tier, 'high');
+  assert.equal(est.tierLabel, 'HIGH VALUE');
+  assert.ok(est.notes.some((n) => n.includes('Low confidence') && n.includes('Most Wanted')));
+  assert.equal(Core.v1PriorRange().mid, 2342926);
+});
+
+test('v1 cache re-estimate uses live now and live Jail status with no extra fields required', () => {
+  const jailedTs = 1798000000 - 5 * 86400;
+  const cachedNow = 1798000000;
+  const laterNow = cachedNow + 3 * 86400;
+  const raw = {
+    cur: { jailed: 9 },
+    base: null,
+    pre: null,
+    jailedTimestamp: jailedTs,
+    nowSec: cachedNow,
+    version: 'v1',
+    hasV2: false,
+    v1Crimes: null,
+  };
+  const stale = Core.estimateWarrant(Object.assign({}, raw, { domStatus: 'Okay' }));
+  const fresh = Core.estimateFromRaw(raw, 'Okay', laterNow);
+  assert.ok(Math.abs(stale.daysSinceJail - 5) < 0.01);
+  assert.ok(Math.abs(fresh.daysSinceJail - 8) < 0.01);
+  assert.equal(fresh.mid, Core.V1_PRIOR_MID);
+  const jailed = Core.estimateFromRaw(raw, 'Jail', laterNow);
+  assert.equal(jailed.tier, 'reset');
+  assert.equal(jailed.mid, 0);
+});
+
+test('v1 rows with a mid take part in warrant slider and warrant sort; Hide Crimes 1.0 still works', () => {
+  const v1 = Core.estimateWarrant({
+    cur: { jailed: 8 },
+    jailedTimestamp: 1798000000 - 10 * 86400,
+    nowSec: 1798000000,
+    hasV2: false,
+    version: 'v1',
+    domStatus: 'Okay',
+  });
+  const rows = [
+    { id: '1', origIdx: 0, domStatus: 'Okay', estimate: { status: 'ok', version: 'v2', tier: 'maybe', mid: 300000, daysSinceJail: 5, totalOffenses: 90 } },
+    { id: '2', origIdx: 1, domStatus: 'Okay', estimate: v1 },
+    { id: '3', origIdx: 2, domStatus: 'Okay', estimate: { status: 'ok', version: 'v2', tier: 'worth', mid: 1200000, daysSinceJail: 15, totalOffenses: 350 } },
+    { id: '4', origIdx: 3, domStatus: 'Okay', estimate: null },
+  ];
+  const sorted = Core.filterAndSortRows(rows, { sortBy: 'warrant_desc' });
+  assert.deepEqual(sorted.visible.map((r) => r.id), ['2', '3', '1', '4']);
+
+  const band = Core.filterAndSortRows(rows, { minWarrant: 2000000, maxWarrant: 3000000 });
+  assert.deepEqual(band.visible.map((r) => r.id), ['2', '4'], 'v1 prior mid sits in $2M–$3M; unscanned stays');
+
+  const hidden = Core.filterAndSortRows(rows, { hideV1: true, sortBy: 'warrant_desc' });
+  assert.deepEqual(hidden.visible.map((r) => r.id), ['3', '1', '4']);
+
+  const hideLow = Core.filterAndSortRows([
+    { id: 'r', origIdx: 0, domStatus: 'Okay', estimate: Core.estimateWarrant({ cur: { jailed: 1 }, jailedTimestamp: 1798000000 - 86400, nowSec: 1798000000, hasV2: false, version: 'v1', domStatus: 'Okay' }) },
+    { id: 'p', origIdx: 1, domStatus: 'Okay', estimate: v1 },
+  ], { hideNotWorthIt: true });
+  assert.deepEqual(hideLow.visible.map((r) => r.id), ['p']);
+});
+
+test('parseCrimesCat reads Crimes 1.0 lifetime category totals', () => {
+  const parsed = Core.parseCrimesCat({
+    personalstats: {
+      crimes: {
+        total: 7018,
+        sell_illegal_goods: 810,
+        theft: 5352,
+        auto_theft: 12,
+        drug_deals: 40,
+        computer: 501,
+        fraud: 93,
+        murder: 7,
+        other: 243,
+        organized_crimes: 18,
+        version: 'v1',
+      },
+    },
+  });
+  assert.equal(parsed.version, 'v1');
+  assert.equal(parsed.skills, null);
+  assert.equal(parsed.organizedCrimes, 18);
+  assert.equal(parsed.v1Crimes.total, 7018);
+  assert.equal(parsed.v1Crimes.sell_illegal_goods, 810);
+  assert.equal(parsed.v1Crimes.theft, 5352);
+  assert.equal(parsed.v1Crimes.auto_theft, 12);
+  assert.equal(parsed.v1Crimes.drug_deals, 40);
+  assert.equal(parsed.v1Crimes.computer, 501);
+  assert.equal(parsed.v1Crimes.fraud, 93);
+  assert.equal(parsed.v1Crimes.murder, 7);
+  assert.equal(parsed.v1Crimes.other, 243);
+  assert.equal(parsed.v1Crimes.organized_crimes, 18);
+
+  const v2 = Core.parseCrimesCat({
+    personalstats: {
+      crimes: {
+        version: 'v2',
+        skills: { arson: 40 },
+        offenses: { organized_crimes: 3, vandalism: 10 },
+      },
+    },
+  });
+  assert.equal(v2.version, 'v2');
+  assert.equal(v2.skills.arson, 40);
+  assert.equal(v2.organizedCrimes, 3);
+  assert.equal(v2.v1Crimes, null);
+
+  const withBreakdown = Core.estimateWarrant({
+    cur: { jailed: 8 },
+    jailedTimestamp: 1798000000 - 10 * 86400,
+    nowSec: 1798000000,
+    hasV2: false,
+    version: 'v1',
+    v1Crimes: parsed.v1Crimes,
+    organizedCrimes: parsed.organizedCrimes,
+    domStatus: 'Okay',
+  });
+  assert.equal(withBreakdown.totalOffenses, 7018);
+  assert.equal(withBreakdown.v1Crimes.computer, 501);
+  assert.equal(withBreakdown.mid, Core.V1_PRIOR_MID, 'lifetime crimes do not change the C1.0 prior');
+});
+
+test('v1 cache merge keeps a Deep Check cat=crimes breakdown over a later Fast Scan write', () => {
+  const deep = { ts: 2, hasPre: false, hasSkills: false, raw: { version: 'v1', hasV2: false, v1Crimes: { total: 10 } } };
+  const fast = { ts: 3, hasPre: false, hasSkills: false, raw: { version: 'v1', hasV2: false, v1Crimes: null } };
+  const kept = Core.mergeCacheEntry(deep, fast);
+  assert.equal(kept.raw.v1Crimes.total, 10);
+});
+
+// ---------- TWIN v1.4.0: Auto-scan ----------
+test('Auto-scan starts on attach when enabled and keyed', () => {
+  const decision = Core.autoScanOnAttach({
+    isUserList: true,
+    autoScan: true,
+    hasKey: true,
+    hidden: false,
+    autoStoppedForView: false,
+    scanning: false,
+  });
+  assert.equal(decision.start, true);
+  assert.equal(decision.pending, false);
+  assert.equal(Core.autoScanCanStart({ isUserList: true, autoScan: true, hasKey: true, hidden: false }), true);
+  assert.ok(Core.AUTO_SCAN_DEBOUNCE_MS >= 600 && Core.AUTO_SCAN_DEBOUNCE_MS <= 800);
+});
+
+test('Auto-scan does not start when disabled, unkeyed, hidden, or off the User List', () => {
+  assert.equal(Core.autoScanOnAttach({ isUserList: true, autoScan: false, hasKey: true, hidden: false }).start, false);
+  assert.equal(Core.autoScanOnAttach({ isUserList: true, autoScan: false, hasKey: true, hidden: false }).reason, 'disabled');
+  assert.equal(Core.autoScanOnAttach({ isUserList: true, autoScan: true, hasKey: false, hidden: false }).start, false);
+  assert.equal(Core.autoScanOnAttach({ isUserList: true, autoScan: true, hasKey: false, hidden: false }).reason, 'unkeyed');
+  const hidden = Core.autoScanOnAttach({ isUserList: true, autoScan: true, hasKey: true, hidden: true });
+  assert.equal(hidden.start, false);
+  assert.equal(hidden.pending, true);
+  assert.equal(Core.autoScanOnAttach({ isUserList: false, autoScan: true, hasKey: true, hidden: false }).start, false);
+  assert.equal(Core.apiRequestAllowed({ hidden: true }), false);
+  assert.equal(Core.apiRequestAllowed({ hidden: false }), true);
+});
+
+test('Hidden tab pauses auto work and visible resumes or starts the pending scan', () => {
+  const hidden = Core.autoScanOnVisibility(true, {
+    isUserList: true,
+    autoScan: true,
+    hasKey: true,
+    scanning: true,
+    pending: false,
+  });
+  assert.equal(hidden.autoPausedByHidden, true);
+  assert.equal(hidden.pending, true);
+  assert.equal(Core.scanWorkPaused({ paused: false, autoPausedByHidden: true, hidden: true }), true);
+  assert.equal(Core.autoScanProgressPrefix({ scanning: true, hidden: true, autoStarted: true }), 'Paused (tab in background)');
+
+  const visibleResume = Core.autoScanOnVisibility(false, {
+    isUserList: true,
+    autoScan: true,
+    hasKey: true,
+    scanning: true,
+    pending: true,
+  });
+  assert.equal(visibleResume.autoPausedByHidden, false);
+  assert.equal(visibleResume.resume, true);
+  assert.equal(Core.scanWorkPaused({ paused: false, autoPausedByHidden: false, hidden: false }), false);
+
+  const visibleStart = Core.autoScanOnVisibility(false, {
+    isUserList: true,
+    autoScan: true,
+    hasKey: true,
+    scanning: false,
+    pending: true,
+    autoStoppedForView: false,
+  });
+  assert.equal(visibleStart.startPending, true);
+  assert.equal(Core.autoScanProgressPrefix({ scanning: true, autoStarted: true, hidden: false }), 'Auto-scanning');
+  assert.equal(Core.autoScanProgressPrefix({ scanning: true, autoStarted: false, hidden: false }), 'Scanning');
+});
+
+test('Stop blocks Auto-scan restart until Scan Visible or a new list', () => {
+  const stopped = Core.autoScanOnStop();
+  assert.equal(stopped.autoStoppedForView, true);
+  assert.equal(Core.autoScanCanStart({
+    isUserList: true, autoScan: true, hasKey: true, hidden: false, autoStoppedForView: true,
+  }), false);
+  assert.equal(Core.autoScanOnAttach({
+    isUserList: true, autoScan: true, hasKey: true, hidden: false, autoStoppedForView: true,
+  }).reason, 'stopped');
+
+  const manual = Core.autoScanOnManualScan();
+  assert.equal(manual.autoStoppedForView, false);
+  assert.equal(Core.autoScanCanStart({
+    isUserList: true, autoScan: true, hasKey: true, hidden: false, autoStoppedForView: manual.autoStoppedForView,
+  }), true);
+
+  const nextList = Core.autoScanOnListChange(['1', '2'], ['3', '4'], false);
+  assert.equal(nextList.retrigger, true);
+  assert.equal(nextList.autoStoppedForView, false);
+});
+
+test("TWIN's own re-sort does not retrigger Auto-scan", () => {
+  const same = Core.autoScanOnListChange(['10', '11', '12'], ['12', '10', '11'], false);
+  assert.equal(same.retrigger, false, 'reordering the same IDs is not a new list');
+  const ownDom = Core.autoScanOnListChange(['10', '11'], ['10', '11', '99'], true);
+  assert.equal(ownDom.retrigger, false, 'applyingDom mutations are ignored');
+  assert.equal(Core.playerIdSetChanged(['10', '11'], ['11', '10']), false);
+  assert.equal(Core.playerIdSetChanged(['10', '11'], ['10', '12']), true);
+});
+
+test('Turning Auto-scan off stops an auto-started scan and starts nothing new', () => {
+  const off = Core.autoScanOnToggle(false, { autoStarted: true, scanning: true, deepRunning: false });
+  assert.equal(off.autoScan, false);
+  assert.equal(off.stopAutoStarted, true);
+  const manual = Core.autoScanOnToggle(false, { autoStarted: false, scanning: true });
+  assert.equal(manual.stopAutoStarted, false);
+  assert.equal(Core.autoScanOnAttach({ isUserList: true, autoScan: false, hasKey: true, hidden: false }).start, false);
 });
 
 for (const t of queuedTests) {

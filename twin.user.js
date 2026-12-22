@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TWIN
 // @namespace    twin
-// @version      1.3.0
-// @description  Torn Detective Agency wanted-reward estimator with Advanced Search range slider, auto-Deep-Check, and saved target list.
+// @version      1.4.0
+// @description  Torn Detective Agency wanted-reward estimator with Advanced Search range slider, auto-Deep-Check, Crimes 1.0 estimates, Auto-scan, and saved target list.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/patriothomeservice/Torn-scripts/main/twin.user.js
 // @downloadURL  https://raw.githubusercontent.com/patriothomeservice/Torn-scripts/main/twin.user.js
@@ -30,7 +30,7 @@
   // CORE: pure model, skill tiebreakers, filtering & sorting (Node-tested)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.3.0';
+    const VERSION = '1.4.0';
     const CAT_KEYS = [
       'vandalism',
       'theft',
@@ -60,6 +60,38 @@
     const RANGE_LOW_MULT = 0.5;
     const RANGE_HIGH_MULT = 1.7;
     const STAT_LIST = 'jailed,criminaloffenses,vandalism,theft,counterfeiting,fraud,illicitservices,cybercrime';
+    const V1_MIN_DAYS = 2;
+    const V1_PRIOR_MID = 2342926;
+    const V1_PRIOR_LOW_MULT = 0.67;
+    const V1_PRIOR_HIGH_MULT = 1.73;
+    const V1_PRIOR_LOW = 1569760;
+    const V1_PRIOR_HIGH = 4053268;
+    const V1_PRIOR_NOTE = "Low confidence: Torn's API has no Crimes 1.0 crime history, so this is the typical warrant of Crimes 1.0 players listed on Most Wanted (8 listings, leave-one-out median error 26%, range 0.67×–1.73×). Not based on this player's crimes.";
+    const V1_CRIME_KEYS = [
+      'total',
+      'sell_illegal_goods',
+      'theft',
+      'auto_theft',
+      'drug_deals',
+      'computer',
+      'fraud',
+      'murder',
+      'other',
+      'organized_crimes',
+    ];
+    const V1_CRIME_LABELS = {
+      total: 'Total',
+      sell_illegal_goods: 'Sell illegal goods',
+      theft: 'Theft',
+      auto_theft: 'Auto theft',
+      drug_deals: 'Drug deals',
+      computer: 'Computer',
+      fraud: 'Fraud',
+      murder: 'Murder',
+      other: 'Other',
+      organized_crimes: 'Organized crimes',
+    };
+    const AUTO_SCAN_DEBOUNCE_MS = 700;
 
     const DEFAULT_SETTINGS = {
       usePdaKey: true,
@@ -69,6 +101,7 @@
       fastSkipRecentJail: false,
       barCollapsed: false,
       autoDeepCheck: true,
+      autoScan: true,
       savedOpen: false,
     };
 
@@ -81,6 +114,7 @@
       s.fastSkipRecentJail = !!s.fastSkipRecentJail;
       s.barCollapsed = !!s.barCollapsed;
       s.autoDeepCheck = s.autoDeepCheck !== false;
+      s.autoScan = s.autoScan !== false;
       s.savedOpen = !!s.savedOpen;
       return s;
     }
@@ -168,20 +202,53 @@
       return { map, timestamps, hasV2 };
     }
 
+    function parseV1CrimesBreakdown(crimes) {
+      if (!crimes || typeof crimes !== 'object') return null;
+      const looksV1 = crimes.version === 'v1' ||
+        (crimes.sell_illegal_goods != null && !crimes.offenses && !crimes.skills);
+      if (!looksV1) return null;
+      const out = {};
+      for (let i = 0; i < V1_CRIME_KEYS.length; i++) {
+        const k = V1_CRIME_KEYS[i];
+        out[k] = crimes[k] != null ? Number(crimes[k]) || 0 : 0;
+      }
+      return out;
+    }
+
     /**
      * Parse /v2/user/{id}/personalstats?cat=crimes response.
+     * Crimes 2.0: { offenses, skills, version }.
+     * Crimes 1.0: lifetime category totals on the crimes object itself.
      */
     function parseCrimesCat(resp) {
       const crimes = resp && resp.personalstats && resp.personalstats.crimes;
       if (!crimes || typeof crimes !== 'object') {
-        return { version: null, skills: null, organizedCrimes: null };
+        return { version: null, skills: null, organizedCrimes: null, v1Crimes: null };
       }
-      const version = crimes.version || null;
+      const v1Crimes = parseV1CrimesBreakdown(crimes);
+      const version = crimes.version || (v1Crimes ? 'v1' : null);
       const skills = crimes.skills && typeof crimes.skills === 'object' ? Object.assign({}, crimes.skills) : null;
-      const organizedCrimes = crimes.offenses && crimes.offenses.organized_crimes != null
-        ? Number(crimes.offenses.organized_crimes)
-        : null;
-      return { version, skills, organizedCrimes };
+      let organizedCrimes = null;
+      if (crimes.offenses && crimes.offenses.organized_crimes != null) {
+        organizedCrimes = Number(crimes.offenses.organized_crimes);
+      } else if (v1Crimes && v1Crimes.organized_crimes != null) {
+        organizedCrimes = Number(v1Crimes.organized_crimes);
+      } else if (crimes.organized_crimes != null) {
+        organizedCrimes = Number(crimes.organized_crimes);
+      }
+      return { version, skills, organizedCrimes, v1Crimes };
+    }
+
+    function isCrimesV1Estimate(est) {
+      return !!(est && (est.version === 'v1' || est.v1Prior || est.tier === 'v1' || est.status === 'v1'));
+    }
+
+    function v1PriorRange() {
+      return {
+        mid: V1_PRIOR_MID,
+        low: V1_PRIOR_LOW,
+        high: V1_PRIOR_HIGH,
+      };
     }
 
     /**
@@ -203,30 +270,78 @@
       const daysSinceJail = jailedTs > 0 ? Math.max(0, (nowSec - jailedTs) / 86400) : null;
       const lastJailDate = jailedTs > 0 ? new Date(jailedTs * 1000).toISOString().slice(0, 10) : null;
 
-      // Crimes 1.0 check
+      // Crimes 1.0: no v2 offense history. Estimate from jail timing + a Most Wanted prior.
       if (version === 'v1' || !hasV2) {
+        const v1Crimes = input && input.v1Crimes && typeof input.v1Crimes === 'object' ? input.v1Crimes : null;
+        const organizedCrimes = input && input.organizedCrimes != null
+          ? Number(input.organizedCrimes)
+          : (v1Crimes && v1Crimes.organized_crimes != null ? Number(v1Crimes.organized_crimes) : null);
+        const notes = [V1_PRIOR_NOTE];
+        let tier = 'high';
+        let tierLabel = 'HIGH VALUE';
+        let mid = V1_PRIOR_MID;
+        let low = V1_PRIOR_LOW;
+        let high = V1_PRIOR_HIGH;
+        let v1Prior = true;
+
+        if (domStatus === 'Jail' || domStatus === 'Federal') {
+          tier = 'reset';
+          tierLabel = 'RESET';
+          mid = 0;
+          low = 0;
+          high = 0;
+          v1Prior = false;
+          notes.length = 0;
+          notes.push('Player is currently in ' + domStatus + '. Warrant resets on jail.');
+        } else if (daysSinceJail !== null && daysSinceJail < V1_MIN_DAYS) {
+          tier = 'low';
+          tierLabel = 'RECENT JAIL';
+          mid = 0;
+          low = 0;
+          high = 0;
+          v1Prior = false;
+          notes.length = 0;
+          notes.push('Jailed less than ' + V1_MIN_DAYS + ' days ago — warrant treated as recent jail.');
+        } else {
+          if (mid < 100000) {
+            tier = 'low';
+            tierLabel = 'NOT WORTH IT';
+          } else if (mid < 500000) {
+            tier = 'maybe';
+            tierLabel = 'MAYBE';
+          } else if (mid < 2000000) {
+            tier = 'worth';
+            tierLabel = 'WORTH IT';
+          } else {
+            tier = 'high';
+            tierLabel = 'HIGH VALUE';
+          }
+        }
+
         return {
-          status: 'v1',
+          status: 'ok',
           version: 'v1',
-          tier: 'v1',
-          tierLabel: 'Crimes 1.0',
-          mid: null,
-          low: null,
-          high: null,
-          flatMid: null,
-          rawCatMid: null,
-          totalOffenses: 0,
+          v1Prior,
+          tier,
+          tierLabel,
+          mid,
+          low,
+          high,
+          flatMid: mid,
+          rawCatMid: mid,
+          totalOffenses: v1Crimes && v1Crimes.total != null ? Number(v1Crimes.total) || 0 : 0,
           byCategory: {},
           daysSinceJail,
           lastJailDate,
           domStatus,
           skills: null,
-          notes: ['Crimes 1.0 player (unmodeled — uses legacy crime categories)'],
+          notes,
           longStreakCaution: false,
-          hasPre: !!pre,
+          hasPre: false,
           hasSkills: false,
           fastSkipped: false,
-          organizedCrimes: input && input.organizedCrimes != null ? Number(input.organizedCrimes) : null,
+          organizedCrimes,
+          v1Crimes,
         };
       }
 
@@ -488,6 +603,11 @@
       if (!existing) return incoming;
       if (existing.hasSkills && !incoming.hasSkills) return existing;
       if (existing.hasPre && existing.hasSkills && !(incoming.hasPre && incoming.hasSkills)) return existing;
+      const existingV1 = existing.raw && (existing.raw.version === 'v1' || existing.raw.hasV2 === false);
+      const incomingV1 = incoming.raw && (incoming.raw.version === 'v1' || incoming.raw.hasV2 === false);
+      if (existingV1 && incomingV1 && existing.raw.v1Crimes && !(incoming.raw && incoming.raw.v1Crimes)) {
+        return existing;
+      }
       return incoming;
     }
 
@@ -570,7 +690,7 @@
         if (o.okayOnly && it.domStatus && it.domStatus !== 'Okay') {
           show = false;
         }
-        if (show && o.hideV1 && est && est.tier === 'v1') {
+        if (show && o.hideV1 && isCrimesV1Estimate(est)) {
           show = false;
         }
         if (show && o.hideNotWorthIt && est && (est.tier === 'low' || est.tier === 'reset')) {
@@ -583,7 +703,7 @@
         if (show && rangeActive) {
           if (!est) {
             // Unscanned (or failed-scan) rows stay visible so they can still be scanned / deep-checked.
-          } else if (est.tier === 'v1' || est.mid == null) {
+          } else if (est.mid == null) {
             show = false; // no warrant estimate to compare against the range
           } else if (est.tier === 'reset') {
             show = false; // currently in Jail / Federal: warrant reset
@@ -602,8 +722,8 @@
         if (sortBy === 'original') return a.origIdx - b.origIdx;
         const ea = a.estimate;
         const eb = b.estimate;
-        const aHas = ea && ea.status === 'ok' && ea.mid != null;
-        const bHas = eb && eb.status === 'ok' && eb.mid != null;
+        const aHas = ea && ea.mid != null && (ea.status === 'ok' || isCrimesV1Estimate(ea));
+        const bHas = eb && eb.mid != null && (eb.status === 'ok' || isCrimesV1Estimate(eb));
         if (aHas && !bHas) return -1;
         if (!aHas && bHas) return 1;
         if (!aHas && !bHas) return a.origIdx - b.origIdx;
@@ -661,7 +781,8 @@
     function shouldAutoDeepCheck(est, opts) {
       const o = opts || {};
       if (!o.enabled) return false;
-      if (!est || est.status !== 'ok' || est.tier === 'v1' || est.tier === 'reset') return false;
+      if (!est || est.status !== 'ok' || est.tier === 'reset') return false;
+      if (isCrimesV1Estimate(est)) return false;
       if (est.mid == null || !Number.isFinite(Number(est.mid))) return false;
       if (est.hasSkills && est.hasPre) return false;
       if (est.fastSkipped) return false;
@@ -689,6 +810,8 @@
         daysSinceJail: num(t.daysSinceJail),
         totalOffenses: num(t.totalOffenses),
         domStatus: typeof t.domStatus === 'string' ? t.domStatus : 'Okay',
+        version: t.version === 'v1' || t.v1Prior ? 'v1' : (typeof t.version === 'string' ? t.version : ''),
+        v1Prior: !!t.v1Prior,
       };
     }
 
@@ -724,6 +847,8 @@
         daysSinceJail: est ? est.daysSinceJail : null,
         totalOffenses: est ? est.totalOffenses : null,
         domStatus: domStatus || (est && est.domStatus) || 'Okay',
+        version: est && est.version ? est.version : '',
+        v1Prior: !!(est && est.v1Prior),
       });
     }
 
@@ -749,9 +874,154 @@
       return addSavedTarget(list, savedTargetFromEstimate(id, cur.name, est, domStatus || cur.domStatus, cur.savedAt));
     }
 
+    // ---- v1.4.0: Auto-scan helpers (pure, Node-tested) ----
+    function normalizePlayerIdSet(ids) {
+      const seen = {};
+      const uniq = [];
+      (Array.isArray(ids) ? ids : []).forEach((id) => {
+        const s = String(id == null ? '' : id);
+        if (!s || seen[s]) return;
+        seen[s] = true;
+        uniq.push(s);
+      });
+      uniq.sort();
+      return uniq.join(',');
+    }
+
+    function playerIdSetChanged(prevIds, nextIds) {
+      return normalizePlayerIdSet(prevIds) !== normalizePlayerIdSet(nextIds);
+    }
+
+    function autoScanCanStart(opts) {
+      const o = opts || {};
+      if (!o.isUserList) return false;
+      if (!o.autoScan) return false;
+      if (!o.hasKey) return false;
+      if (o.hidden) return false;
+      if (o.autoStoppedForView) return false;
+      if (o.scanning) return false;
+      return true;
+    }
+
+    function autoScanShouldPend(opts) {
+      const o = opts || {};
+      return !!(o.isUserList && o.autoScan && o.hasKey && o.hidden && !o.autoStoppedForView);
+    }
+
+    function scanWorkPaused(opts) {
+      const o = opts || {};
+      return !!(o.paused || o.autoPausedByHidden || o.hidden);
+    }
+
+    function apiRequestAllowed(opts) {
+      return !(opts && opts.hidden);
+    }
+
+    function autoScanProgressPrefix(opts) {
+      const o = opts || {};
+      const busy = !!(o.scanning || o.deepRunning);
+      if (o.hidden && (busy || o.pending)) return 'Paused (tab in background)';
+      if (o.paused && busy) return 'Paused';
+      if (o.scanning) return o.autoStarted ? 'Auto-scanning' : 'Scanning';
+      if (o.deepRunning) return 'Deep-checking';
+      return '';
+    }
+
+    function autoScanOnAttach(opts) {
+      const o = Object.assign({ isUserList: true }, opts || {});
+      if (o.hidden && autoScanShouldPend(o)) {
+        return { start: false, pending: true, reason: 'hidden' };
+      }
+      if (autoScanCanStart(o)) return { start: true, pending: false, reason: 'start' };
+      let reason = 'blocked';
+      if (!o.isUserList) reason = 'not-user-list';
+      else if (!o.autoScan) reason = 'disabled';
+      else if (!o.hasKey) reason = 'unkeyed';
+      else if (o.autoStoppedForView) reason = 'stopped';
+      else if (o.scanning) reason = 'busy';
+      return { start: false, pending: false, reason };
+    }
+
+    function autoScanOnVisibility(hidden, state) {
+      const s = state || {};
+      if (hidden) {
+        return {
+          hidden: true,
+          autoPausedByHidden: true,
+          pending: !!(s.pending || s.scanning || autoScanShouldPend(Object.assign({}, s, { hidden: true, isUserList: s.isUserList !== false }))),
+          resume: false,
+          startPending: false,
+        };
+      }
+      const next = Object.assign({}, s, { hidden: false, autoPausedByHidden: false });
+      return {
+        hidden: false,
+        autoPausedByHidden: false,
+        pending: false,
+        resume: !!(s.scanning || s.deepRunning),
+        startPending: !!(s.pending && autoScanCanStart(Object.assign({}, next, { scanning: false }))),
+      };
+    }
+
+    function autoScanOnStop() {
+      return { autoStoppedForView: true, pending: false, start: false };
+    }
+
+    function autoScanOnManualScan() {
+      return { autoStoppedForView: false };
+    }
+
+    function autoScanOnListChange(prevIds, nextIds, applyingDom) {
+      if (applyingDom) {
+        return { retrigger: false, autoStoppedForViewUnchanged: true, viewKey: normalizePlayerIdSet(prevIds) };
+      }
+      const changed = playerIdSetChanged(prevIds, nextIds);
+      return {
+        retrigger: changed,
+        autoStoppedForView: changed ? false : undefined,
+        viewKey: normalizePlayerIdSet(nextIds),
+      };
+    }
+
+    function autoScanOnToggle(enabled, state) {
+      const s = state || {};
+      const on = !!enabled;
+      return {
+        autoScan: on,
+        stopAutoStarted: !on && !!s.autoStarted && !!(s.scanning || s.deepRunning),
+        pending: on ? !!s.pending : false,
+      };
+    }
+
     return {
       VERSION,
       AUTO_DEEP_ANY_MIN,
+      AUTO_SCAN_DEBOUNCE_MS,
+      V1_MIN_DAYS,
+      V1_PRIOR_MID,
+      V1_PRIOR_LOW,
+      V1_PRIOR_HIGH,
+      V1_PRIOR_LOW_MULT,
+      V1_PRIOR_HIGH_MULT,
+      V1_PRIOR_NOTE,
+      V1_CRIME_KEYS,
+      V1_CRIME_LABELS,
+      isCrimesV1Estimate,
+      v1PriorRange,
+      parseV1CrimesBreakdown,
+      normalizePlayerIdSet,
+      playerIdSetChanged,
+      autoScanCanStart,
+      autoScanShouldPend,
+      scanWorkPaused,
+      apiRequestAllowed,
+      autoScanProgressPrefix,
+      autoScanOnAttach,
+      autoScanOnVisibility,
+      autoScanOnStop,
+      autoScanOnManualScan,
+      autoScanOnListChange,
+      autoScanOnToggle,
       scanSkipDecision,
       shouldAutoDeepCheck,
       shouldAutoDeepCheckRow,
@@ -1054,6 +1324,10 @@
           err.code = 'ABORTED';
           throw err;
         }
+        if (typeof document !== 'undefined' && document.hidden) {
+          await sleep(250);
+          continue;
+        }
         const now = Date.now();
         if (now < this.backoffUntil) {
           await sleep(Math.min(250, this.backoffUntil - now));
@@ -1169,21 +1443,21 @@
 
   /**
    * Fetch & compute a player's warrant estimate, reusing cache when fresh & deep enough.
-   * opts: { deep: boolean, domStatus: string, forceRefresh: boolean, fastSkipRecentJail: boolean }
+   * opts: { deep: boolean, v1Crimes: boolean, domStatus: string, forceRefresh: boolean, fastSkipRecentJail: boolean }
    */
   async function fetchPlayerEstimate(playerId, opts) {
     const id = String(playerId);
     const o = Object.assign({
       deep: false,
+      v1Crimes: false,
       domStatus: 'Okay',
       forceRefresh: false,
       fastSkipRecentJail: false,
     }, opts || {});
 
-    const inflightKey = id + ':' + (o.deep ? 'd' : 'f') + ':' + (o.forceRefresh ? '1' : '0');
     if (inflightFetches[id]) {
       const pending = inflightFetches[id];
-      if (pending.deep || !o.deep) {
+      if ((pending.deep || !o.deep) && (pending.v1Crimes || !o.v1Crimes)) {
         const res = await pending.promise;
         const est = Core.estimateFromRaw(
           (getCachedEntry(id) && getCachedEntry(id).raw) || {},
@@ -1196,7 +1470,7 @@
     }
 
     const work = fetchPlayerEstimateUncached(id, o);
-    inflightFetches[id] = { deep: !!o.deep, promise: work };
+    inflightFetches[id] = { deep: !!o.deep, v1Crimes: !!o.v1Crimes, promise: work };
     try {
       return await work;
     } finally {
@@ -1208,7 +1482,10 @@
     const cached = !o.forceRefresh ? getCachedEntry(id) : null;
     const nowSec = liveNowSec();
     if (cached && cached.raw) {
-      const satisfies = !o.deep || (cached.raw.version === 'v1') || (cached.hasPre && cached.hasSkills);
+      const cachedV1 = cached.raw.version === 'v1' || cached.raw.hasV2 === false;
+      const satisfies = cachedV1
+        ? (!o.v1Crimes || !!cached.raw.v1Crimes)
+        : (!o.deep || (cached.hasPre && cached.hasSkills));
       if (satisfies) {
         const est = Core.estimateFromRaw(cached.raw, o.domStatus, nowSec);
         return { estimate: est, fromCache: true };
@@ -1223,6 +1500,7 @@
     let skills = cached && cached.raw ? cached.raw.skills : null;
     let version = cached && cached.raw ? cached.raw.version : null;
     let organizedCrimes = cached && cached.raw ? cached.raw.organizedCrimes : null;
+    let v1Crimes = cached && cached.raw ? cached.raw.v1Crimes : null;
 
     try {
       throwIfAborted();
@@ -1234,13 +1512,24 @@
         jailedTs = p1.timestamps.jailed || 0;
         hasV2 = p1.hasV2;
         writePartialCache(id, {
-          cur, base, pre, jailedTimestamp: jailedTs, nowSec, skills, version, hasV2, organizedCrimes,
+          cur, base, pre, jailedTimestamp: jailedTs, nowSec, skills, version, hasV2, organizedCrimes, v1Crimes,
         }, { hasPre: !!pre, hasSkills: !!skills });
       }
 
-      // Early exit for Crimes 1.0 (1 call!)
+      // Crimes 1.0: Fast Scan stays at 1 call. Profile / explicit Deep Check add cat=crimes.
       if (!hasV2) {
-        const raw = { cur, base: null, pre: null, jailedTimestamp: jailedTs, nowSec, skills: null, version: 'v1', hasV2: false, organizedCrimes: null };
+        if (o.v1Crimes && !v1Crimes) {
+          throwIfAborted();
+          const rV1 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?cat=crimes');
+          const pV1 = Core.parseCrimesCat(rV1);
+          v1Crimes = pV1.v1Crimes;
+          version = pV1.version || 'v1';
+          if (pV1.organizedCrimes != null) organizedCrimes = pV1.organizedCrimes;
+        }
+        const raw = {
+          cur, base: null, pre: null, jailedTimestamp: jailedTs, nowSec, skills: null,
+          version: 'v1', hasV2: false, organizedCrimes: organizedCrimes, v1Crimes: v1Crimes || null,
+        };
         const est = Core.estimateFromRaw(raw, o.domStatus, nowSec);
         setCachedEntry(id, { hasPre: false, hasSkills: false, raw });
         return { estimate: est, fromCache: false };
@@ -1285,6 +1574,7 @@
         version = p4.version || 'v2';
         skills = p4.skills;
         organizedCrimes = p4.organizedCrimes;
+        if (p4.v1Crimes) v1Crimes = p4.v1Crimes;
       }
 
       const raw = {
@@ -1298,6 +1588,7 @@
         hasV2,
         fastSkipped: false,
         organizedCrimes,
+        v1Crimes,
       };
       const est = Core.estimateFromRaw(raw, o.domStatus, nowSec);
       setCachedEntry(id, { hasPre: !!pre, hasSkills: !!skills, raw });
@@ -1305,7 +1596,7 @@
     } catch (err) {
       if (cur) {
         writePartialCache(id, {
-          cur, base, pre, jailedTimestamp: jailedTs, nowSec, skills, version, hasV2, organizedCrimes,
+          cur, base, pre, jailedTimestamp: jailedTs, nowSec, skills, version, hasV2, organizedCrimes, v1Crimes,
         }, { hasPre: !!pre, hasSkills: !!skills });
       }
       throw err;
@@ -1453,6 +1744,8 @@
 .twin-tier-low { background: #374151; color: #d1d5db; border: 1px solid #4b5563; }
 .twin-tier-reset { background: #7f1d1d; color: #fecaca; border: 1px solid #ef4444; }
 .twin-tier-v1 { background: #3f3f46; color: #a1a1aa; border: 1px solid #52525b; }
+.twin-c10 { background: #3f3f46; color: #e4e4e7; border: 1px solid #71717a; border-radius: 3px; padding: 1px 6px; font-size: 10.5px; font-weight: 700; letter-spacing: 0.3px; }
+.twin-check-auto { font-weight: 700; color: #f3f4f6; }
 .twin-tier-unscanned { background: #27272a; color: #9ca3af; border: 1px solid #3f3f46; }
 
 /* UserList inline row pill & expandable drawer */
@@ -1699,11 +1992,18 @@
           <input id="twin-ttl-in" class="twin-input" type="number" min="0.5" max="72" step="0.5" value="${settings.cacheTtlHours}" />
           <span class="twin-sub">Currently cached players: ${cacheCount}</span>
         </div>
+        <div class="twin-field">
+          <label class="twin-check twin-check-auto">
+            <input id="twin-auto-scan-settings" type="checkbox" ${settings.autoScan ? 'checked' : ''} />
+            Auto-scan the visible User List
+          </label>
+          <span class="twin-sub">Starts when the list loads or the result rows change. Turn off to scan only when you click Scan Visible. Saved immediately.</span>
+        </div>
         <table class="twin-tos">
           <caption>API Terms of Service (required when a key is stored)</caption>
           <tr><th>Data Storage</th><td>Local only (browser/Torn PDA storage for cache &amp; saved targets)</td></tr>
           <tr><th>Data Sharing</th><td>Nobody</td></tr>
-          <tr><th>Purpose</th><td>Personal use — estimating Detective Agency warrant rewards</td></tr>
+          <tr><th>Purpose</th><td>Personal use — estimating Detective Agency warrant rewards. May automatically scan the visible User List; you can turn Auto-scan off.</td></tr>
           <tr><th>Key Storage</th><td>Stored locally only; sent only to api.torn.com</td></tr>
           <tr><th>Key Access Level</th><td>Public</td></tr>
         </table>
@@ -1726,10 +2026,18 @@
       backdrop.querySelector('#twin-clear-cache').textContent = 'Cache Cleared';
       if (typeof onSaved === 'function') onSaved({ cacheCleared: true });
     });
+    const autoScanSettings = backdrop.querySelector('#twin-auto-scan-settings');
+    if (autoScanSettings) {
+      autoScanSettings.addEventListener('change', () => {
+        applyAutoScanSetting(!!autoScanSettings.checked);
+        if (typeof onSaved === 'function') onSaved({ cacheCleared: false, autoScanChanged: true });
+      });
+    }
     backdrop.querySelector('#twin-save-settings').addEventListener('click', () => {
       const k = backdrop.querySelector('#twin-key-in').value.trim();
       setApiKey(k);
       const pdaCb = backdrop.querySelector('#twin-pda-key');
+      const autoScanCb = backdrop.querySelector('#twin-auto-scan-settings');
       settings = Core.mergeSettings({
         usePdaKey: pdaCb ? pdaCb.checked : settings.usePdaKey,
         reqPerMin: Number(backdrop.querySelector('#twin-rpm-in').value),
@@ -1738,12 +2046,25 @@
         fastSkipRecentJail: settings.fastSkipRecentJail,
         barCollapsed: settings.barCollapsed,
         autoDeepCheck: settings.autoDeepCheck,
+        autoScan: autoScanCb ? !!autoScanCb.checked : settings.autoScan,
         savedOpen: settings.savedOpen,
       });
       store.set('twin_settings', settings);
       backdrop.remove();
       if (typeof onSaved === 'function') onSaved({ cacheCleared: false });
     });
+  }
+
+  const autoScanSettingListeners = [];
+  function onAutoScanSettingChange(fn) { autoScanSettingListeners.push(fn); }
+  function applyAutoScanSetting(on) {
+    settings.autoScan = !!on;
+    store.set('twin_settings', settings);
+    const barCb = document.getElementById('twin-auto-scan');
+    if (barCb) barCb.checked = settings.autoScan;
+    const setCb = document.getElementById('twin-auto-scan-settings');
+    if (setCb) setCb.checked = settings.autoScan;
+    autoScanSettingListeners.forEach((fn) => { try { fn(settings.autoScan); } catch (e) { /* ignore */ } });
   }
 
   if (typeof GM_registerMenuCommand === 'function') {
@@ -1817,9 +2138,10 @@
         jailedTimestamp: raw && raw.jailedTimestamp ? raw.jailedTimestamp : Math.floor(Date.now() / 1000),
         nowSec: liveNowSec(),
         skills: raw && raw.skills ? raw.skills : null,
-        version: raw && raw.version ? raw.version : 'v2',
+        version: raw && raw.version ? raw.version : (raw && raw.hasV2 === false ? 'v1' : 'v2'),
         hasV2: raw ? raw.hasV2 !== false : true,
         organizedCrimes: raw ? raw.organizedCrimes : null,
+        v1Crimes: raw ? raw.v1Crimes : null,
         domStatus: row.domStatus,
       });
       row.skipped = null;
@@ -1845,6 +2167,23 @@
     if (/traveling|abroad|returning|in (mexico|cayman|canada|hawaii|uk|argentina|switzerland|japan|china|uae|south africa)/i.test(txt)) return 'Abroad';
     if (/fallen/i.test(txt)) return 'Fallen';
     return 'Okay';
+  }
+
+  function c10MarkerHtml() {
+    return '<span class="twin-c10" title="Crimes 1.0 estimate">C1.0 est.</span>';
+  }
+
+  function renderV1CrimePills(v1Crimes) {
+    if (!v1Crimes || typeof v1Crimes !== 'object') return '';
+    const parts = [];
+    for (let i = 0; i < Core.V1_CRIME_KEYS.length; i++) {
+      const k = Core.V1_CRIME_KEYS[i];
+      const v = v1Crimes[k] != null ? Number(v1Crimes[k]) || 0 : 0;
+      parts.push('<span class="twin-cat-pill">' + Core.V1_CRIME_LABELS[k] + ': ' + Core.formatNum(v) + '</span>');
+    }
+    return parts.length
+      ? '<div class="twin-sub" style="margin-top:4px;">Crimes 1.0 lifetime totals:</div><div class="twin-pills">' + parts.join('') + '</div>'
+      : '';
   }
 
   function renderCategoryPills(byCategory, organizedCrimes) {
@@ -1910,6 +2249,12 @@
       deepTried: {},
       deepRunning: false,
       deepDone: 0,
+      autoStarted: false,
+      autoStoppedForView: false,
+      autoPausedByHidden: false,
+      autoScanPending: false,
+      autoScanTimer: null,
+      viewIdKey: '',
     };
 
     function bindRangeSlider(bar) {
@@ -2012,12 +2357,12 @@
       list.forEach((t) => {
         const id = escapeHtml(t.id);
         let val;
-        if (t.tier === 'v1') val = '<span class="twin-row-meta">Crimes 1.0 (unmodeled)</span>';
-        else if (t.tier === 'reset') val = '<span class="twin-row-meta">Warrant reset (in ' + escapeHtml(t.domStatus || 'Jail') + ')</span>';
+        if (t.tier === 'reset') val = '<span class="twin-row-meta">Warrant reset (in ' + escapeHtml(t.domStatus || 'Jail') + ')</span>';
         else if (t.mid == null) val = '<span class="twin-row-meta">No estimate</span>';
         else val = '<span class="twin-row-val">' + Core.formatMoney(t.low) + '–' + Core.formatMoney(t.high) + ' (~' + Core.formatMoney(t.mid) + ')</span>';
+        const c10 = (t.version === 'v1' || t.v1Prior) ? c10MarkerHtml() : '';
         html += '<div class="twin-saved-item" data-id="' + id + '">' +
-          tierBadgeHtml(t.tier, t.tierLabel || 'Saved') +
+          tierBadgeHtml(t.tier, t.tierLabel || 'Saved') + c10 +
           '<a class="twin-saved-name" href="/profiles.php?XID=' + id + '">' + escapeHtml(t.name) + ' [' + id + ']</a>' +
           '<a class="twin-saved-attack" href="/loader.php?sid=attack&amp;user2ID=' + id + '">Attack</a>' +
           val +
@@ -2079,7 +2424,7 @@
       updateProgressBar();
       try {
         while (ulState.deepQueue.length) {
-          while (ulState.paused && !ulState.stopRequested) await sleep(250);
+          while (scanHeld() && !ulState.stopRequested) await sleep(250);
           if (ulState.stopRequested) { ulState.deepQueue.length = 0; ulState.deepQueued = {}; break; }
           const id = ulState.deepQueue.shift();
           delete ulState.deepQueued[id];
@@ -2114,6 +2459,7 @@
         }
       } finally {
         ulState.deepRunning = false;
+        if (!ulState.scanning) ulState.autoStarted = false;
       }
     }
 
@@ -2141,6 +2487,10 @@
         <div class="twin-body">
           <div class="twin-row">
             <button type="button" class="twin-btn twin-btn-primary" id="twin-scan-btn">Scan Visible</button>
+            <label class="twin-check twin-check-auto" title="Automatically scan the visible User List when it loads or the result rows change. Pauses while this tab is in the background.">
+              <input type="checkbox" id="twin-auto-scan" ${settings.autoScan ? 'checked' : ''} />
+              Auto-scan
+            </label>
             <button type="button" class="twin-btn" id="twin-pause-btn" disabled>Pause</button>
             <button type="button" class="twin-btn twin-btn-danger" id="twin-stop-btn" disabled>Stop</button>
             <label class="twin-check" title="2 calls/player (skips reset-day & skills; click any row for Deep Check)">
@@ -2209,6 +2559,8 @@
             ulState.rows.forEach((r) => { r.estimate = null; renderRowBadge(r); });
             applySortAndFilter();
           }
+          const autoCb = bar.querySelector('#twin-auto-scan');
+          if (autoCb) autoCb.checked = !!settings.autoScan;
           updateProgressBar();
         });
       });
@@ -2222,7 +2574,13 @@
         store.set('twin_settings', settings);
       });
 
-      bar.querySelector('#twin-scan-btn').addEventListener('click', () => startBulkScan());
+      bar.querySelector('#twin-scan-btn').addEventListener('click', () => {
+        ulState.autoStoppedForView = false;
+        startBulkScan({ auto: false });
+      });
+      bar.querySelector('#twin-auto-scan').addEventListener('change', (e) => {
+        applyAutoScanSetting(!!e.target.checked);
+      });
       bar.querySelector('#twin-pause-btn').addEventListener('click', () => {
         if (!ulState.scanning && !ulState.deepRunning) return;
         ulState.paused = !ulState.paused;
@@ -2232,6 +2590,12 @@
       bar.querySelector('#twin-stop-btn').addEventListener('click', () => {
         ulState.stopRequested = true;
         ulState.paused = false;
+        ulState.autoStoppedForView = true;
+        ulState.autoScanPending = false;
+        if (ulState.autoScanTimer) {
+          clearTimeout(ulState.autoScanTimer);
+          ulState.autoScanTimer = null;
+        }
         ulState.deepQueue.length = 0;
         ulState.deepQueued = {};
         updateProgressBar();
@@ -2279,7 +2643,15 @@
       const scanned = ulState.rows.filter((r) => r.estimate != null && !(r.estimate.tier === 'reset' && (r.domStatus === 'Jail' || r.domStatus === 'Federal'))).length;
       const rpm = apiQueue.currentRpm();
       const busy = ulState.scanning || ulState.deepRunning;
-      const stateLabel = busy ? (ulState.paused ? 'Paused · ' : (ulState.scanning ? 'Scanning · ' : 'Deep-checking · ')) : '';
+      const prefix = Core.autoScanProgressPrefix({
+        scanning: ulState.scanning,
+        deepRunning: ulState.deepRunning,
+        paused: ulState.paused,
+        hidden: !!document.hidden,
+        pending: ulState.autoScanPending,
+        autoStarted: ulState.autoStarted,
+      });
+      const stateLabel = prefix ? prefix + ' · ' : '';
       const skipped = ulState.skippedNonOkay + ulState.skippedJail;
       const eligible = Math.max(0, total - skipped);
       const skippedTxt = (ulState.skippedNonOkay ? ' · Skipped ' + ulState.skippedNonOkay + ' non-Okay' : '') + (ulState.skippedJail ? ' · Skipped ' + ulState.skippedJail + ' Jail/Fed' : '');
@@ -2324,28 +2696,43 @@
         pillHtml = tierBadgeHtml('unscanned', 'Unscanned') +
           '<span class="twin-row-meta">Click to scan player' + escapeHtml(statusNote) + '</span>' +
           '<span class="twin-elig" title="Hidden Torn eligibility check still decides whether Arrest appears">Eligibility hidden</span>';
-      } else if (est.tier === 'v1') {
-        pillHtml = tierBadgeHtml('v1', 'Crimes 1.0') +
-          '<span class="twin-row-meta">Unmodeled (legacy Crimes 1.0) · Last jail: ' + Core.formatDays(est.daysSinceJail) + '</span>';
-        drawerHtml = '<div class="twin-sub">Crimes 1.0 players use different categories and are not modeled by this estimator.</div>';
       } else if (est.tier === 'reset') {
         pillHtml = tierBadgeHtml('reset', est.domStatus === 'Federal' ? 'Federal' : 'In Jail') +
+          (Core.isCrimesV1Estimate(est) ? c10MarkerHtml() : '') +
           '<span class="twin-row-meta">Warrant reset / unavailable</span>';
-        drawerHtml = '<div class="twin-sub">Player is currently in ' + escapeHtml(est.domStatus) + '. Warrant resets on jail.</div>';
+        drawerHtml = '<div class="twin-sub">Player is currently in ' + escapeHtml(est.domStatus) + '. Warrant resets on jail.</div>' +
+          renderV1CrimePills(est.v1Crimes);
       } else {
         const rangeStr = Core.formatMoney(est.low) + '–' + Core.formatMoney(est.high) + ' (~' + Core.formatMoney(est.mid) + ')';
         const cautionHtml = est.longStreakCaution ? '<span class="twin-caution" title="Long jail-free streak (>90d) — could have hidden crit-fail reset">⚠ &gt;90d streak</span>' : '';
-        const modeTag = est.hasSkills ? '' : '<span class="twin-sub">[fast]</span>';
+        const isV1 = Core.isCrimesV1Estimate(est);
+        const modeTag = isV1 ? c10MarkerHtml() : (est.hasSkills ? '' : '<span class="twin-sub">[fast]</span>');
+        const crimeMeta = isV1
+          ? '· ' + Core.formatDays(est.daysSinceJail) + ' since jail'
+          : '· ' + Core.formatDays(est.daysSinceJail) + ' · ' + Core.formatNum(est.totalOffenses) + ' crimes';
         pillHtml = tierBadgeHtml(est.tier, est.tierLabel) +
           '<span class="twin-row-val">' + rangeStr + '</span>' +
-          '<span class="twin-row-meta">· ' + Core.formatDays(est.daysSinceJail) + ' · ' + Core.formatNum(est.totalOffenses) + ' crimes</span>' +
+          '<span class="twin-row-meta">' + crimeMeta + '</span>' +
           cautionHtml + modeTag +
           '<span class="twin-elig" title="Hidden Torn eligibility check still decides whether Arrest appears">Eligibility hidden</span>';
 
         const notesHtml = est.notes && est.notes.length
           ? '<ul class="twin-note-list">' + est.notes.map((n) => '<li>' + escapeHtml(n) + '</li>').join('') + '</ul>'
           : '';
-        drawerHtml = `
+        const deepLabel = isV1 ? 'Deep Check (Crimes 1.0)' : 'Deep Check (Skills + Reset Day)';
+        const showDeep = isV1 ? !est.v1Crimes : !est.hasSkills;
+        drawerHtml = isV1 ? `
+          <div class="twin-row" style="justify-content:space-between;margin-bottom:4px;">
+            <span><strong>C1.0 estimate:</strong> ${Core.formatMoney(est.mid)} (${Core.formatMoney(est.low)}–${Core.formatMoney(est.high)})</span>
+            <span class="twin-sub">Last jail snapshot: ${escapeHtml(est.lastJailDate || 'Never/Unknown')} (${Core.formatDays(est.daysSinceJail)})</span>
+          </div>
+          ${renderV1CrimePills(est.v1Crimes)}
+          ${notesHtml}
+          <div class="twin-row" style="margin-top:6px;">
+            ${showDeep ? '<button type="button" class="twin-btn twin-btn-sm twin-btn-primary twin-deep-btn"' + ((row.scanning || row.deepening) ? ' disabled' : '') + '>' + deepLabel + '</button>' : ''}
+            <button type="button" class="twin-btn twin-btn-sm twin-rescan-btn"${(row.scanning || row.deepening) ? ' disabled' : ''}>Rescan</button>
+          </div>
+        ` : `
           <div class="twin-row" style="justify-content:space-between;margin-bottom:4px;">
             <span><strong>Category model:</strong> ${Core.formatMoney(est.mid)} (${Core.formatMoney(est.low)}–${Core.formatMoney(est.high)}) · <strong>Flat model:</strong> ${Core.formatMoney(est.flatMid)}</span>
             <span class="twin-sub">Last jail snapshot: ${escapeHtml(est.lastJailDate || 'Never/Unknown')} (${Core.formatDays(est.daysSinceJail)})</span>
@@ -2354,8 +2741,8 @@
           ${est.skills ? '<div class="twin-sub" style="margin-top:4px;">Crimes 2.0 Skills:</div>' + renderSkillsSummary(est.skills) : ''}
           ${notesHtml}
           <div class="twin-row" style="margin-top:6px;">
-            ${!est.hasSkills ? '<button type="button" class="twin-btn twin-btn-sm twin-btn-primary twin-deep-btn"' + ((row.scanning || row.deepening) ? ' disabled' : '') + '>Deep Check (Skills + Reset Day)</button>' : ''}
-            <button type="button" class="twin-btn twin-btn-sm twin-rescan-btn"' + ((row.scanning || row.deepening) ? ' disabled' : '') + '>Rescan</button>
+            ${showDeep ? '<button type="button" class="twin-btn twin-btn-sm twin-btn-primary twin-deep-btn"' + ((row.scanning || row.deepening) ? ' disabled' : '') + '>' + deepLabel + '</button>' : ''}
+            <button type="button" class="twin-btn twin-btn-sm twin-rescan-btn"${(row.scanning || row.deepening) ? ' disabled' : ''}>Rescan</button>
           </div>
         `;
       }
@@ -2388,13 +2775,13 @@
         if (e.target.closest('.twin-deep-btn')) {
           e.stopPropagation();
           if (row.scanning || row.deepening) return;
-          scanSingleRow(row, { deep: true, forceRefresh: false });
+          scanSingleRow(row, { deep: true, v1Crimes: true, forceRefresh: false });
           return;
         }
         if (e.target.closest('.twin-rescan-btn')) {
           e.stopPropagation();
           if (row.scanning || row.deepening) return;
-          scanSingleRow(row, { deep: true, forceRefresh: true });
+          scanSingleRow(row, { deep: true, v1Crimes: true, forceRefresh: true });
           return;
         }
         if (e.target.closest('.twin-row-pill')) {
@@ -2434,6 +2821,7 @@
         }
         const res = await fetchPlayerEstimate(row.id, {
           deep: !!opts.deep,
+          v1Crimes: !!opts.v1Crimes,
           domStatus: row.domStatus,
           forceRefresh: !!opts.forceRefresh,
           fastSkipRecentJail: settings.fastSkipRecentJail,
@@ -2462,16 +2850,33 @@
       }
     }
 
-    async function startBulkScan() {
+    function scanHeld() {
+      return Core.scanWorkPaused({
+        paused: ulState.paused,
+        autoPausedByHidden: ulState.autoPausedByHidden,
+        hidden: typeof document !== 'undefined' && document.hidden,
+      });
+    }
+
+    async function startBulkScan(opts) {
+      const auto = !!(opts && opts.auto);
       if (ulState.scanning) return;
+      if (auto && document.hidden) {
+        ulState.autoScanPending = true;
+        updateProgressBar();
+        return;
+      }
       if (!getApiKey()) {
+        if (auto) return;
         updateProgressBar('Set your Torn API key in ⚙ Settings first.');
         openSettingsModal();
         return;
       }
       ulState.scanning = true;
+      ulState.autoStarted = auto;
       ulState.paused = false;
       ulState.stopRequested = false;
+      ulState.autoScanPending = false;
       scanAbortCheck = () => !!(ulState.stopRequested);
       ulState.skippedNonOkay = 0;
       ulState.skippedJail = 0;
@@ -2490,14 +2895,14 @@
       async function worker() {
         while (cursor < snapshotRows.length) {
           if (ulState.stopRequested) break;
-          while (ulState.paused && !ulState.stopRequested) {
+          while (scanHeld() && !ulState.stopRequested) {
             await sleep(150);
           }
           if (ulState.stopRequested) break;
           const row = snapshotRows[cursor++];
           if (!row) break;
           refreshRowLiveStatus(row);
-          if (row.estimate && (settings.fastScan || row.estimate.hasSkills || row.estimate.tier === 'v1' || row.estimate.tier === 'reset')) {
+          if (row.estimate && (settings.fastScan || row.estimate.hasSkills || Core.isCrimesV1Estimate(row.estimate) || row.estimate.tier === 'reset')) {
             if (row.estimate.tier === 'reset') {
               ulState.skippedJail++;
               renderRowBadge(row);
@@ -2529,7 +2934,8 @@
       ulState.scanning = false;
       ulState.paused = false;
       if (!ulState.stopRequested) queueAutoDeepForVisible();
-      updateProgressBar(ulState.stopRequested ? 'Scan stopped.' : 'Scan complete.');
+      if (!ulState.deepRunning && !ulState.deepQueue.length) ulState.autoStarted = false;
+      updateProgressBar(ulState.stopRequested ? 'Scan stopped.' : (auto ? 'Auto-scan complete.' : 'Scan complete.'));
     }
 
     function applySortAndFilter() {
@@ -2619,6 +3025,49 @@
       applySortAndFilter();
       updateProgressBar();
       renderSavedDrawer();
+      noteListIdsAndMaybeAutoScan();
+    }
+
+    function noteListIdsAndMaybeAutoScan() {
+      const ids = ulState.rows.map((r) => r.id);
+      const firstAttach = !ulState.viewIdKey;
+      const change = Core.autoScanOnListChange(
+        ulState.viewIdKey ? ulState.viewIdKey.split(',') : [],
+        ids,
+        false
+      );
+      if (!firstAttach && !change.retrigger) return;
+      ulState.viewIdKey = change.viewKey;
+      if (change.retrigger) ulState.autoStoppedForView = false;
+      if (!ids.length) return;
+      scheduleAutoScan();
+    }
+
+    function scheduleAutoScan() {
+      if (ulState.autoScanTimer) clearTimeout(ulState.autoScanTimer);
+      ulState.autoScanTimer = setTimeout(() => {
+        ulState.autoScanTimer = null;
+        maybeStartAutoScan();
+      }, Core.AUTO_SCAN_DEBOUNCE_MS);
+    }
+
+    function maybeStartAutoScan() {
+      const hidden = typeof document !== 'undefined' && document.hidden;
+      const decision = Core.autoScanOnAttach({
+        isUserList: true,
+        autoScan: settings.autoScan,
+        hasKey: !!getApiKey(),
+        hidden,
+        autoStoppedForView: ulState.autoStoppedForView,
+        scanning: ulState.scanning,
+      });
+      if (decision.pending) {
+        ulState.autoScanPending = true;
+        updateProgressBar();
+        return;
+      }
+      if (!decision.start) return;
+      startBulkScan({ auto: true });
     }
 
     function currentListIds(listEl) {
@@ -2699,6 +3148,54 @@
 
     window.addEventListener('hashchange', reloadListFromNav);
     window.addEventListener('popstate', reloadListFromNav);
+
+    document.addEventListener('visibilitychange', () => {
+      const vis = Core.autoScanOnVisibility(!!document.hidden, {
+        isUserList: true,
+        autoScan: settings.autoScan,
+        hasKey: !!getApiKey(),
+        autoStoppedForView: ulState.autoStoppedForView,
+        scanning: ulState.scanning,
+        deepRunning: ulState.deepRunning,
+        pending: ulState.autoScanPending,
+      });
+      ulState.autoPausedByHidden = vis.autoPausedByHidden;
+      if (vis.pending) ulState.autoScanPending = true;
+      if (!document.hidden) {
+        ulState.autoScanPending = false;
+        if (vis.startPending) scheduleAutoScan();
+      }
+      updateProgressBar();
+    });
+
+    onAutoScanSettingChange((on) => {
+      const toggle = Core.autoScanOnToggle(on, {
+        autoStarted: ulState.autoStarted,
+        scanning: ulState.scanning,
+        deepRunning: ulState.deepRunning,
+        pending: ulState.autoScanPending,
+      });
+      if (!toggle.autoScan) {
+        ulState.autoScanPending = false;
+        if (ulState.autoScanTimer) {
+          clearTimeout(ulState.autoScanTimer);
+          ulState.autoScanTimer = null;
+        }
+        if (toggle.stopAutoStarted) {
+          ulState.stopRequested = true;
+          ulState.paused = false;
+          ulState.deepQueue.length = 0;
+          ulState.deepQueued = {};
+        }
+      } else if (!ulState.scanning) {
+        scheduleAutoScan();
+      }
+      updateProgressBar();
+    });
+
+    if (typeof document !== 'undefined' && document.hidden) {
+      ulState.autoPausedByHidden = true;
+    }
     void bootTimer;
   }
 
@@ -2788,7 +3285,7 @@
 
       try {
         const [estRes, bounties] = await Promise.all([
-          fetchPlayerEstimate(playerId, { deep: true, domStatus, forceRefresh }),
+          fetchPlayerEstimate(playerId, { deep: true, v1Crimes: true, domStatus, forceRefresh }),
           fetchPlayerBounties(playerId),
         ]);
         const est = estRes.estimate;
@@ -2796,44 +3293,44 @@
         profileDomStatus = domStatus;
         refreshSavedIfPresent(playerId, est, domStatus);
         updateProfileStar();
-        tierSlot.innerHTML = tierBadgeHtml(est.tier, est.tierLabel);
+        tierSlot.innerHTML = tierBadgeHtml(est.tier, est.tierLabel) + (Core.isCrimesV1Estimate(est) ? c10MarkerHtml() : '');
 
         let html = '';
-        if (est.tier === 'v1') {
-          html += '<div class="twin-sub">Crimes 1.0 player — legacy categories are not modeled. Last jail: ' + Core.formatDays(est.daysSinceJail) + ' (' + escapeHtml(est.lastJailDate || 'Unknown') + ').</div>';
-        } else {
-          const rangeText = Core.formatMoney(est.low) + ' – ' + Core.formatMoney(est.high);
-          html += `
+        const rangeText = Core.formatMoney(est.low) + ' – ' + Core.formatMoney(est.high);
+        const isV1 = Core.isCrimesV1Estimate(est);
+        html += `
             <div class="twin-profile-grid">
               <div class="twin-stat-card">
                 <div class="twin-stat-label">Est. Warrant Range</div>
                 <div class="twin-stat-val">${rangeText}</div>
               </div>
               <div class="twin-stat-card">
-                <div class="twin-stat-label">Mid Estimate (Flat)</div>
-                <div class="twin-stat-val">${Core.formatMoney(est.mid)} <span class="twin-sub">(${Core.formatMoney(est.flatMid)})</span></div>
+                <div class="twin-stat-label">${isV1 ? 'C1.0 Mid Estimate' : 'Mid Estimate (Flat)'}</div>
+                <div class="twin-stat-val">${Core.formatMoney(est.mid)}${isV1 ? '' : ' <span class="twin-sub">(' + Core.formatMoney(est.flatMid) + ')</span>'}</div>
               </div>
               <div class="twin-stat-card">
                 <div class="twin-stat-label">Days Since Last Jail</div>
                 <div class="twin-stat-val">${Core.formatDays(est.daysSinceJail)} <span class="twin-sub">${escapeHtml(est.lastJailDate || '')}</span></div>
               </div>
               <div class="twin-stat-card">
-                <div class="twin-stat-label">Offenses Since Jail</div>
+                <div class="twin-stat-label">${isV1 ? 'Lifetime Crimes' : 'Offenses Since Jail'}</div>
                 <div class="twin-stat-val">${Core.formatNum(est.totalOffenses)}</div>
               </div>
             </div>
           `;
+        if (isV1) {
+          html += renderV1CrimePills(est.v1Crimes);
+        } else {
           html += '<div class="twin-sub" style="margin-top:2px;">Offenses by category since last jail:</div>';
           html += renderCategoryPills(est.byCategory, est.organizedCrimes);
-
           if (est.skills) {
             html += '<div class="twin-sub" style="margin-top:2px;">Crimes 2.0 Skill Clues (1–100):</div>';
             html += renderSkillsSummary(est.skills);
           }
+        }
 
-          if (est.notes && est.notes.length) {
-            html += '<ul class="twin-note-list">' + est.notes.map((n) => '<li>' + escapeHtml(n) + '</li>').join('') + '</ul>';
-          }
+        if (est.notes && est.notes.length) {
+          html += '<ul class="twin-note-list">' + est.notes.map((n) => '<li>' + escapeHtml(n) + '</li>').join('') + '</ul>';
         }
 
         if (bounties && bounties.length > 0) {
@@ -2901,16 +3398,18 @@
         const res = await fetchPlayerEstimate(targetId, { deep: true, domStatus: detectAttackDomStatus(), forceRefresh });
         const est = res.estimate;
         let text = '';
-        if (est.tier === 'v1') {
-          text = 'Crimes 1.0 (unmodeled) · ' + Core.formatDays(est.daysSinceJail) + ' since jail';
+        if (est.tier === 'reset') {
+          text = 'Warrant reset · ' + Core.formatDays(est.daysSinceJail) + ' since jail';
         } else {
           text = 'Est. Warrant: <strong>' + Core.formatMoney(est.low) + '–' + Core.formatMoney(est.high) + '</strong> (~' + Core.formatMoney(est.mid) + ') · ' +
-            Core.formatDays(est.daysSinceJail) + ' since jail · ' + Core.formatNum(est.totalOffenses) + ' crimes';
+            Core.formatDays(est.daysSinceJail) + ' since jail' +
+            (Core.isCrimesV1Estimate(est) ? '' : ' · ' + Core.formatNum(est.totalOffenses) + ' crimes');
           if (est.longStreakCaution) {
             text += ' <span class="twin-caution">⚠ &gt;90d streak</span>';
           }
         }
         banner.innerHTML = tierBadgeHtml(est.tier, est.tierLabel) +
+          (Core.isCrimesV1Estimate(est) ? c10MarkerHtml() : '') +
           '<span>' + text + '</span>' +
           '<span class="twin-elig" title="Hidden Torn eligibility check still decides whether Arrest appears">Eligibility hidden</span>' +
           '<button type="button" class="twin-btn twin-btn-sm" id="twin-atk-refresh" title="Refresh">↻</button>' +
