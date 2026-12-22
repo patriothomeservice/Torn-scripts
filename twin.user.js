@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TWIN
 // @namespace    twin
-// @version      1.5.0
+// @version      1.6.0
 // @description  Torn Detective Agency wanted-reward estimator with Advanced Search range slider, auto-Deep-Check, Crimes 1.0 estimates, Auto-scan, Feedback, and Copy Diagnostics.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/patriothomeservice/Torn-scripts/main/twin.user.js
@@ -30,7 +30,7 @@
   // CORE: pure model, skill tiebreakers, filtering & sorting (Node-tested)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.5.0';
+    const VERSION = '1.6.0';
     const CAT_KEYS = [
       'vandalism',
       'theft',
@@ -103,6 +103,11 @@
       autoDeepCheck: true,
       autoScan: true,
       savedOpen: false,
+      hideTraveling: true,
+      okayOnly: false,
+      hideNotWorthIt: false,
+      hideV1: false,
+      minDaysSinceJail: 'any',
     };
 
     function mergeSettings(saved) {
@@ -116,6 +121,11 @@
       s.autoDeepCheck = s.autoDeepCheck !== false;
       s.autoScan = s.autoScan !== false;
       s.savedOpen = !!s.savedOpen;
+      s.hideTraveling = s.hideTraveling !== false;
+      s.okayOnly = !!s.okayOnly;
+      s.hideNotWorthIt = !!s.hideNotWorthIt;
+      s.hideV1 = !!s.hideV1;
+      s.minDaysSinceJail = normalizeMinDaysSinceJail(s.minDaysSinceJail);
       return s;
     }
 
@@ -727,6 +737,8 @@
         hideNotWorthIt: false,
         hideV1: false,
         okayOnly: false,
+        hideTraveling: true,
+        minDaysSinceJail: 'any',
       }, opts || {});
 
       const visible = [];
@@ -737,13 +749,19 @@
         const est = it.estimate || null;
         let show = true;
 
-        if (o.okayOnly && it.domStatus && it.domStatus !== 'Okay') {
+        if (o.hideTraveling && isTravelingOrAbroad(it.domStatus)) {
+          show = false;
+        }
+        if (show && o.okayOnly && it.domStatus && it.domStatus !== 'Okay') {
           show = false;
         }
         if (show && o.hideV1 && isCrimesV1Estimate(est)) {
           show = false;
         }
         if (show && o.hideNotWorthIt && est && (est.tier === 'low' || est.tier === 'reset')) {
+          show = false;
+        }
+        if (show && !passesMinDaysSinceJail(it, o.minDaysSinceJail)) {
           show = false;
         }
         const minW = Number(o.minWarrant) > 0 ? Number(o.minWarrant) : 0;
@@ -807,16 +825,88 @@
     // ---- v1.2.0: pre-filter, auto-Deep-Check, saved targets (pure, Node-tested) ----
     const AUTO_DEEP_ANY_MIN = 100000;
 
+    function isTravelingOrAbroad(status) {
+      const st = String(status || '');
+      return st === 'Traveling' || st === 'Abroad';
+    }
+
+    /**
+     * Classify Torn travel/abroad labels from icon titles, classes, or status text.
+     * Returns 'Traveling', 'Abroad', or null.
+     */
+    function classifyTravelHint(text) {
+      const t = String(text || '');
+      if (!t) return null;
+      if (/traveling|travelling|in flight|returning(?:\s+to\s+torn)?|\bflying\b/i.test(t)) return 'Traveling';
+      if (/\babroad\b|in mexico|in cayman|in canada|in hawaii|in uk\b|in argentina|in switzerland|in japan|in china|in uae|in south africa/i.test(t)) return 'Abroad';
+      return null;
+    }
+
+    function classifyTravelFromIcon(id, cls, title) {
+      const iconId = String(id || '');
+      const iconCls = String(cls || '');
+      if (/icon71/i.test(iconId) || /icon71/i.test(iconCls) || /\btraveling\b|\btravelling\b/i.test(iconCls)) return 'Traveling';
+      if (/\babroad\b/i.test(iconCls)) return 'Abroad';
+      return classifyTravelHint(title);
+    }
+
     /**
      * Decide whether a bulk scan should skip a User List row BEFORE any API call.
-     * Jail / Federal are always skipped (0 calls, warrant reset). When okayOnly is on,
-     * every non-Okay status (Hospital, Abroad/Traveling, Fallen, ...) is skipped too.
+     * Jail / Federal are always skipped (0 calls, warrant reset). When hideTraveling
+     * is on, Traveling / Abroad rows are skipped at 0 calls. When okayOnly is on,
+     * every non-Okay status (Hospital, Traveling, Abroad, Fallen, ...) is skipped too.
      */
-    function scanSkipDecision(domStatus, okayOnly) {
+    function scanSkipDecision(domStatus, okayOnly, hideTraveling) {
       const st = domStatus || 'Okay';
       if (st === 'Jail' || st === 'Federal') return { skip: true, reason: 'jail', markReset: true };
+      const hideTravel = hideTraveling !== false;
+      if (hideTravel && isTravelingOrAbroad(st)) return { skip: true, reason: 'traveling', markReset: false };
       if (okayOnly && st !== 'Okay') return { skip: true, reason: 'non-okay', markReset: false };
       return { skip: false, reason: '', markReset: false };
+    }
+
+    const MIN_DAYS_SINCE_JAIL_OPTIONS = ['any', '2', '7', '14', '30', '60', '90', 'never'];
+
+    function normalizeMinDaysSinceJail(value) {
+      const raw = value == null || value === '' ? 'any' : String(value);
+      if (MIN_DAYS_SINCE_JAIL_OPTIONS.indexOf(raw) >= 0) return raw;
+      const n = Number(raw);
+      if (n === 2 || n === 7 || n === 14 || n === 30 || n === 60 || n === 90) return String(n);
+      return 'any';
+    }
+
+    function isNeverJailedEstimate(est) {
+      if (!est || est.tier === 'reset') return false;
+      return est.daysSinceJail == null && !est.lastJailDate;
+    }
+
+    /**
+     * Time-since-jail filter. Unscanned rows stay visible. Never-jailed players
+     * pass every day minimum. Currently jailed / reset players fail any active
+     * jail-time filter. `never` keeps only scanned never-jailed players.
+     */
+    function passesMinDaysSinceJail(row, minDaysSinceJail) {
+      const filter = normalizeMinDaysSinceJail(minDaysSinceJail);
+      if (filter === 'any') return true;
+      const est = row && row.estimate;
+      if (!est) return true;
+      if (filter === 'never') return isNeverJailedEstimate(est);
+      if (isNeverJailedEstimate(est)) return true;
+      if (est.tier === 'reset' || (row && (row.domStatus === 'Jail' || row.domStatus === 'Federal'))) return false;
+      const days = Number(est.daysSinceJail);
+      if (!Number.isFinite(days)) return true;
+      return days >= Number(filter);
+    }
+
+    function countActiveUserListFilters(opts) {
+      const o = opts || {};
+      let n = 0;
+      if (o.okayOnly) n++;
+      if (o.hideTraveling !== false) n++;
+      if (o.hideNotWorthIt) n++;
+      if (o.hideV1) n++;
+      if (normalizeMinDaysSinceJail(o.minDaysSinceJail) !== 'any') n++;
+      return n;
     }
 
     function normalizeMax(maxWarrant) {
@@ -1044,7 +1134,8 @@
     }
 
     const DIAG_RING_MAX = 10;
-    const FEEDBACK_URL = 'https://github.com/patriothomeservice/Torn-scripts/issues/new?title=%5BTWIN%20v1.5.0%5D%20Feedback';
+    const FEEDBACK_XID = '2133812';
+    const FEEDBACK_URL = 'https://www.torn.com/messages.php#/p=compose&XID=2133812';
 
     function jsonSafeNumber(v, fallback) {
       if (v === Infinity || v === 'Infinity') return fallback;
@@ -1178,6 +1269,8 @@
           okayOnly: !!setIn.okayOnly,
           hideNotWorthIt: !!setIn.hideNotWorthIt,
           hideV1: !!setIn.hideV1,
+          hideTraveling: setIn.hideTraveling !== false,
+          minDaysSinceJail: normalizeMinDaysSinceJail(setIn.minDaysSinceJail),
           sortBy: String(setIn.sortBy || 'original'),
           sliderRange: {
             minWarrant: jsonSafeNumber(minRaw, 0),
@@ -1250,6 +1343,7 @@
       autoScanOnListChange,
       autoScanOnToggle,
       DIAG_RING_MAX,
+      FEEDBACK_XID,
       FEEDBACK_URL,
       sanitizeDiagnosticsText,
       sanitizePageLocation,
@@ -1257,6 +1351,14 @@
       buildDiagnostics,
       formatDiagnosticsJson,
       scanSkipDecision,
+      isTravelingOrAbroad,
+      classifyTravelHint,
+      classifyTravelFromIcon,
+      MIN_DAYS_SINCE_JAIL_OPTIONS,
+      normalizeMinDaysSinceJail,
+      isNeverJailedEstimate,
+      passesMinDaysSinceJail,
+      countActiveUserListFilters,
       shouldAutoDeepCheck,
       shouldAutoDeepCheckRow,
       rowPassesFilters,
@@ -1949,6 +2051,41 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
 }
 .twin-status-text { color: #9ca3af; font-size: 11.5px; }
 .twin-count { margin-left: auto; font-weight: 600; color: #cbd5e1; font-size: 11.5px; }
+.twin-filters-wrap { position: relative; display: inline-flex; align-items: center; }
+.twin-filters-btn.twin-filters-active { border-color: #3b82f6; color: #dbeafe; }
+.twin-filters-panel {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 30;
+  min-width: 260px;
+  width: min(92vw, 340px);
+  background: #1c1f26;
+  border: 1px solid #434956;
+  border-radius: 6px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-shadow: 0 8px 20px rgba(0,0,0,.4);
+}
+.twin-filters-panel[hidden] { display: none; }
+.twin-filters-panel .twin-check { display: flex; width: 100%; }
+.twin-filters-field { display: flex; flex-direction: column; gap: 4px; }
+.twin-filters-field label { color: #d1d5db; font-size: 11.5px; font-weight: 600; }
+.twin-filters-field .twin-select { width: 100%; }
+.twin-filters-help { color: #9ca3af; font-size: 11px; line-height: 1.35; }
+.twin-filters-reset {
+  align-self: flex-start;
+  background: none;
+  border: none;
+  color: #93c5fd;
+  padding: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
+}
 
 /* Dual-handle warrant range slider */
 .twin-range { display: flex; flex-direction: column; gap: 4px; flex: 1 1 260px; min-width: 220px; max-width: 520px; padding: 2px 4px 0 4px; }
@@ -2306,6 +2443,11 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         autoDeepCheck: settings.autoDeepCheck,
         autoScan: autoScanCb ? !!autoScanCb.checked : settings.autoScan,
         savedOpen: settings.savedOpen,
+        hideTraveling: settings.hideTraveling,
+        okayOnly: settings.okayOnly,
+        hideNotWorthIt: settings.hideNotWorthIt,
+        hideV1: settings.hideV1,
+        minDaysSinceJail: settings.minDaysSinceJail,
       });
       store.set('twin_settings', settings);
       backdrop.remove();
@@ -2328,7 +2470,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
   function supportButtonsHtml() {
     return (
       '<span class="twin-support">' +
-        '<a class="twin-btn twin-btn-sm" href="' + Core.FEEDBACK_URL + '" target="_blank" rel="noopener noreferrer" title="Open a GitHub issue for TWIN feedback">Feedback</a>' +
+        '<a class="twin-btn twin-btn-sm twin-feedback" href="' + Core.FEEDBACK_URL + '" target="_blank" rel="noopener noreferrer" title="Copy diagnostics and open Torn mail to OGChigs [2133812]">Feedback</a>' +
         '<button type="button" class="twin-btn twin-btn-sm twin-copy-diag" title="Copy a sanitized diagnostics snapshot">Copy Diag</button>' +
         '<span class="twin-diag-status" hidden></span>' +
       '</span>'
@@ -2402,6 +2544,8 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         okayOnly: ul ? !!ul.okayOnly : false,
         hideNotWorthIt: ul ? !!ul.hideNotWorthIt : false,
         hideV1: ul ? !!ul.hideV1 : false,
+        hideTraveling: ul ? ul.hideTraveling !== false : settings.hideTraveling !== false,
+        minDaysSinceJail: ul ? ul.minDaysSinceJail : settings.minDaysSinceJail,
         sortBy: ul ? ul.sortBy : 'original',
         sliderRange: {
           minWarrant: ul ? ul.minWarrant : 0,
@@ -2424,6 +2568,27 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
     };
   }
 
+  function copyTextExecCommand(text) {
+    const value = String(text == null ? '' : text);
+    let ta = null;
+    try {
+      ta = document.createElement('textarea');
+      ta.value = value;
+      ta.setAttribute('readonly', '');
+      ta.setAttribute('aria-hidden', 'true');
+      ta.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, value.length);
+      return !!document.execCommand('copy');
+    } catch (e) {
+      return false;
+    } finally {
+      if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+    }
+  }
+
   function copyTextWithFallback(text) {
     const value = String(text == null ? '' : text);
     const tryClipboard = (navigator.clipboard && typeof navigator.clipboard.writeText === 'function')
@@ -2432,32 +2597,15 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
 
     return tryClipboard.then((ok) => {
       if (ok) return true;
-      let ta = null;
-      try {
-        ta = document.createElement('textarea');
-        ta.value = value;
-        ta.setAttribute('readonly', '');
-        ta.setAttribute('aria-hidden', 'true');
-        ta.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;';
-        document.body.appendChild(ta);
-        ta.focus();
-        ta.select();
-        ta.setSelectionRange(0, value.length);
-        const copied = document.execCommand('copy');
-        return !!copied;
-      } catch (e) {
-        return false;
-      } finally {
-        if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
-      }
+      return copyTextExecCommand(value);
     });
   }
 
-  function flashCopied(btn) {
+  function flashCopied(btn, copiedLabel) {
     if (!btn) return;
     const original = btn.getAttribute('data-twin-label') || btn.textContent || 'Copy Diag';
     btn.setAttribute('data-twin-label', original);
-    btn.textContent = 'Copied!';
+    btn.textContent = copiedLabel || 'Copied!';
     if (btn._twinCopyTimer) clearTimeout(btn._twinCopyTimer);
     btn._twinCopyTimer = setTimeout(() => {
       btn.textContent = original;
@@ -2484,7 +2632,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
     }
     let json = '';
     try {
-      json = Core.formatDiagnosticsJson(collectDiagnosticsInput(), getApiKey());
+      json = buildHiddenDiagnosticsJson();
     } catch (e) {
       recordDiagEvent('diag', 'BUILD', e && e.message ? e.message : 'Failed to build diagnostics');
       showCopyFailure(statusEl);
@@ -2495,21 +2643,71 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
     else showCopyFailure(statusEl);
   }
 
+  function buildHiddenDiagnosticsJson() {
+    return Core.formatDiagnosticsJson(collectDiagnosticsInput(), getApiKey());
+  }
+
+  /**
+   * Copy diagnostics during the Feedback click, without awaiting, so the
+   * in-game mail tab can open from the native <a> navigation.
+   */
+  function copyDiagnosticsForFeedback(btn, statusEl) {
+    if (statusEl) {
+      statusEl.hidden = true;
+      statusEl.textContent = '';
+    }
+    let json = '';
+    try {
+      json = buildHiddenDiagnosticsJson();
+    } catch (e) {
+      recordDiagEvent('diag', 'BUILD', e && e.message ? e.message : 'Failed to build diagnostics');
+      showCopyFailure(statusEl);
+      return;
+    }
+
+    const syncOk = copyTextExecCommand(json);
+    const clipPromise = (navigator.clipboard && typeof navigator.clipboard.writeText === 'function')
+      ? navigator.clipboard.writeText(json).then(() => true).catch(() => false)
+      : Promise.resolve(false);
+
+    if (syncOk) flashCopied(btn, 'Diag copied!');
+
+    clipPromise.then((clipOk) => {
+      if (clipOk || syncOk) {
+        flashCopied(btn, 'Diag copied!');
+        return;
+      }
+      copyTextWithFallback(json).then((ok) => {
+        if (ok) flashCopied(btn, 'Diag copied!');
+        else showCopyFailure(statusEl);
+      });
+    });
+  }
+
   function bindSupportButtons(root) {
     if (!root) return;
     const wraps = root.classList && root.classList.contains('twin-support')
       ? [root]
       : Array.from(root.querySelectorAll('.twin-support'));
     wraps.forEach((wrap) => {
-      const btn = wrap.querySelector('.twin-copy-diag');
       const statusEl = wrap.querySelector('.twin-diag-status');
-      if (!btn || btn.getAttribute('data-twin-bound') === '1') return;
-      btn.setAttribute('data-twin-bound', '1');
-      btn.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        copyDiagnostics(btn, statusEl);
-      });
+      const copyBtn = wrap.querySelector('.twin-copy-diag');
+      if (copyBtn && copyBtn.getAttribute('data-twin-bound') !== '1') {
+        copyBtn.setAttribute('data-twin-bound', '1');
+        copyBtn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          copyDiagnostics(copyBtn, statusEl);
+        });
+      }
+      const feedbackBtn = wrap.querySelector('.twin-feedback');
+      if (feedbackBtn && feedbackBtn.getAttribute('data-twin-bound') !== '1') {
+        feedbackBtn.setAttribute('data-twin-bound', '1');
+        feedbackBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          copyDiagnosticsForFeedback(feedbackBtn, statusEl);
+        });
+      }
     });
   }
 
@@ -2531,7 +2729,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
     if (!li) return 'Okay';
     const root = twinFreeClone(li);
     const html = root.innerHTML || '';
-    const iconNodes = root.querySelectorAll('[id^="icon"], li[class*="icon"], .icons-wrap li, ul.big.svg li, ul.small.svg li');
+    const iconNodes = root.querySelectorAll('[id^="icon"], li[class*="icon"], .icons-wrap li, ul.big.svg li, ul.small.svg li, [class*="travel"], [class*="abroad"], [title], [aria-label]');
     for (let i = 0; i < iconNodes.length; i++) {
       const el = iconNodes[i];
       if (el.closest && el.closest('[class*="twin-"]')) continue;
@@ -2541,13 +2739,16 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       if (/^icon70\b/i.test(id) || /\bicon70\b/i.test(cls) || /Federal/i.test(title)) return 'Federal';
       if (/^icon16\b/i.test(id) || /\bicon16\b/i.test(cls) || /\bIn jail\b|\bJail\b/i.test(title)) return 'Jail';
       if (/^icon15\b/i.test(id) || /\bicon15\b/i.test(cls) || /\bHospital\b/i.test(title)) return 'Hospital';
-      if (/^icon71\b/i.test(id) || /\bicon71\b/i.test(cls) || /\bTraveling\b|\bAbroad\b/i.test(title)) return 'Abroad';
+      const travel = Core.classifyTravelFromIcon(id, cls, title);
+      if (travel) return travel;
       if (/^icon77\b/i.test(id) || /\bicon77\b/i.test(cls) || /\bFallen\b/i.test(title)) return 'Fallen';
     }
     if (/id="icon70/i.test(html)) return 'Federal';
     if (/id="icon16/i.test(html)) return 'Jail';
     if (/id="icon15/i.test(html)) return 'Hospital';
-    if (/id="icon71/i.test(html)) return 'Abroad';
+    if (/id="icon71/i.test(html)) return 'Traveling';
+    const travelText = Core.classifyTravelHint((root.textContent || '') + ' ' + html);
+    if (travelText) return travelText;
     return 'Okay';
   }
 
@@ -2566,7 +2767,8 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
     if (/federal/i.test(txt)) return 'Federal';
     if (/in jail|\bjail\b/i.test(txt)) return 'Jail';
     if (/hospital/i.test(txt)) return 'Hospital';
-    if (/traveling|abroad/i.test(txt)) return 'Abroad';
+    const travel = Core.classifyTravelHint(txt);
+    if (travel) return travel;
     if (/fallen/i.test(txt)) return 'Fallen';
     return 'Okay';
   }
@@ -2610,7 +2812,8 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
     if (/federal/i.test(txt)) return 'Federal';
     if (/in jail/i.test(txt)) return 'Jail';
     if (/hospital/i.test(txt)) return 'Hospital';
-    if (/traveling|abroad|returning|in (mexico|cayman|canada|hawaii|uk|argentina|switzerland|japan|china|uae|south africa)/i.test(txt)) return 'Abroad';
+    const travel = Core.classifyTravelHint(txt);
+    if (travel) return travel;
     if (/fallen/i.test(txt)) return 'Fallen';
     return 'Okay';
   }
@@ -2683,9 +2886,11 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       sortBy: 'original',
       minWarrant: 0,
       maxWarrant: Infinity,
-      hideNotWorthIt: false,
-      hideV1: false,
-      okayOnly: false,
+      hideNotWorthIt: !!settings.hideNotWorthIt,
+      hideV1: !!settings.hideV1,
+      okayOnly: !!settings.okayOnly,
+      hideTraveling: settings.hideTraveling !== false,
+      minDaysSinceJail: Core.normalizeMinDaysSinceJail(settings.minDaysSinceJail),
       listObserver: null,
       parentObserver: null,
       applyingDom: false,
@@ -2693,6 +2898,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       sortTimer: null,
       lastScanSortAt: 0,
       skippedNonOkay: 0,
+      skippedTraveling: 0,
       skippedJail: 0,
       deepQueue: [],
       deepQueued: {},
@@ -2843,6 +3049,8 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         hideNotWorthIt: ulState.hideNotWorthIt,
         hideV1: ulState.hideV1,
         okayOnly: ulState.okayOnly,
+        hideTraveling: ulState.hideTraveling,
+        minDaysSinceJail: ulState.minDaysSinceJail,
       };
     }
 
@@ -2971,9 +3179,38 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
                 <option value="offenses_desc">Offenses Since Jail (High → Low)</option>
               </select>
             </label>
-            <label class="twin-check"><input type="checkbox" id="twin-hide-low" /> Hide Not Worth It</label>
-            <label class="twin-check"><input type="checkbox" id="twin-hide-v1" /> Hide Crimes 1.0</label>
-            <label class="twin-check"><input type="checkbox" id="twin-okay-only" /> Okay Only</label>
+            <div class="twin-filters-wrap">
+              <button type="button" class="twin-btn twin-btn-sm twin-filters-btn" id="twin-filters-btn" aria-expanded="false" aria-controls="twin-filters-panel">Filters ▾</button>
+              <div class="twin-filters-panel" id="twin-filters-panel" hidden>
+                <label class="twin-check" title="Hide Hospital, Jail, Federal, Traveling, Abroad, and Fallen. Skips those rows with 0 API calls.">
+                  <input type="checkbox" id="twin-okay-only" ${settings.okayOnly ? 'checked' : ''} /> Okay Only
+                </label>
+                <label class="twin-check" title="Hide Traveling and Abroad players and skip them before any API call">
+                  <input type="checkbox" id="twin-hide-traveling" ${settings.hideTraveling !== false ? 'checked' : ''} /> Hide Traveling / Abroad
+                </label>
+                <label class="twin-check">
+                  <input type="checkbox" id="twin-hide-low" ${settings.hideNotWorthIt ? 'checked' : ''} /> Hide Not Worth It
+                </label>
+                <label class="twin-check">
+                  <input type="checkbox" id="twin-hide-v1" ${settings.hideV1 ? 'checked' : ''} /> Hide Crimes 1.0
+                </label>
+                <div class="twin-filters-field">
+                  <label for="twin-min-days-jail">Time since last jail</label>
+                  <select class="twin-select" id="twin-min-days-jail">
+                    <option value="any">Any (no jail-time filter)</option>
+                    <option value="2">2+ days since jail (past recent-jail cutoff)</option>
+                    <option value="7">7+ days since jail</option>
+                    <option value="14">14+ days since jail</option>
+                    <option value="30">30+ days since jail</option>
+                    <option value="60">60+ days since jail</option>
+                    <option value="90">90+ days since jail</option>
+                    <option value="never">Never jailed only</option>
+                  </select>
+                  <div class="twin-filters-help">Filters scanned players by days since their last jail reset (from Torn's jailed snapshot). Never-jailed players pass all day minimums; unscanned rows stay visible until scanned.</div>
+                </div>
+                <button type="button" class="twin-filters-reset" id="twin-reset-filters">Reset Filters</button>
+              </div>
+            </div>
             <span class="twin-count" id="twin-showing">Showing 0 / 0 players</span>
           </div>
           <div class="twin-row">
@@ -3073,18 +3310,103 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         renderSavedDrawer();
         ulState.rows.forEach((r) => updateStarButtons(r.li, r.id));
       });
+      const filtersBtn = bar.querySelector('#twin-filters-btn');
+      const filtersPanel = bar.querySelector('#twin-filters-panel');
+      const minDaysSelect = bar.querySelector('#twin-min-days-jail');
+      if (minDaysSelect) minDaysSelect.value = ulState.minDaysSinceJail;
+
+      function persistFilterSettings() {
+        settings.okayOnly = !!ulState.okayOnly;
+        settings.hideNotWorthIt = !!ulState.hideNotWorthIt;
+        settings.hideV1 = !!ulState.hideV1;
+        settings.hideTraveling = ulState.hideTraveling !== false;
+        settings.minDaysSinceJail = Core.normalizeMinDaysSinceJail(ulState.minDaysSinceJail);
+        store.set('twin_settings', settings);
+        updateFiltersButton();
+      }
+
+      function updateFiltersButton() {
+        if (!filtersBtn) return;
+        const n = Core.countActiveUserListFilters({
+          okayOnly: ulState.okayOnly,
+          hideTraveling: ulState.hideTraveling,
+          hideNotWorthIt: ulState.hideNotWorthIt,
+          hideV1: ulState.hideV1,
+          minDaysSinceJail: ulState.minDaysSinceJail,
+        });
+        filtersBtn.textContent = n > 0 ? 'Filters (' + n + ') ▾' : 'Filters ▾';
+        filtersBtn.classList.toggle('twin-filters-active', n > 0);
+      }
+
+      function setFiltersOpen(open) {
+        if (!filtersPanel || !filtersBtn) return;
+        filtersPanel.hidden = !open;
+        filtersBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      }
+
+      function syncFilterControls() {
+        const okayCb = bar.querySelector('#twin-okay-only');
+        const travelCb = bar.querySelector('#twin-hide-traveling');
+        const lowCb = bar.querySelector('#twin-hide-low');
+        const v1Cb = bar.querySelector('#twin-hide-v1');
+        if (okayCb) okayCb.checked = !!ulState.okayOnly;
+        if (travelCb) travelCb.checked = ulState.hideTraveling !== false;
+        if (lowCb) lowCb.checked = !!ulState.hideNotWorthIt;
+        if (v1Cb) v1Cb.checked = !!ulState.hideV1;
+        if (minDaysSelect) minDaysSelect.value = ulState.minDaysSinceJail;
+        updateFiltersButton();
+      }
+
+      if (filtersBtn && filtersPanel) {
+        filtersBtn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setFiltersOpen(filtersPanel.hidden);
+        });
+        filtersPanel.addEventListener('click', (e) => e.stopPropagation());
+        document.addEventListener('click', () => setFiltersOpen(false));
+      }
+
       bar.querySelector('#twin-hide-low').addEventListener('change', (e) => {
         ulState.hideNotWorthIt = !!e.target.checked;
+        persistFilterSettings();
         applySortAndFilter();
       });
       bar.querySelector('#twin-hide-v1').addEventListener('change', (e) => {
         ulState.hideV1 = !!e.target.checked;
+        persistFilterSettings();
         applySortAndFilter();
       });
       bar.querySelector('#twin-okay-only').addEventListener('change', (e) => {
         ulState.okayOnly = !!e.target.checked;
+        persistFilterSettings();
         applySortAndFilter();
       });
+      bar.querySelector('#twin-hide-traveling').addEventListener('change', (e) => {
+        ulState.hideTraveling = !!e.target.checked;
+        persistFilterSettings();
+        applySortAndFilter();
+      });
+      if (minDaysSelect) {
+        minDaysSelect.addEventListener('change', (e) => {
+          ulState.minDaysSinceJail = Core.normalizeMinDaysSinceJail(e.target.value);
+          persistFilterSettings();
+          applySortAndFilter();
+        });
+      }
+      bar.querySelector('#twin-reset-filters').addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        ulState.okayOnly = false;
+        ulState.hideTraveling = true;
+        ulState.hideNotWorthIt = false;
+        ulState.hideV1 = false;
+        ulState.minDaysSinceJail = 'any';
+        persistFilterSettings();
+        syncFilterControls();
+        applySortAndFilter();
+      });
+      updateFiltersButton();
 
       return bar;
     }
@@ -3106,9 +3428,9 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         autoStarted: ulState.autoStarted,
       });
       const stateLabel = prefix ? prefix + ' · ' : '';
-      const skipped = ulState.skippedNonOkay + ulState.skippedJail;
+      const skipped = ulState.skippedNonOkay + ulState.skippedTraveling + ulState.skippedJail;
       const eligible = Math.max(0, total - skipped);
-      const skippedTxt = (ulState.skippedNonOkay ? ' · Skipped ' + ulState.skippedNonOkay + ' non-Okay' : '') + (ulState.skippedJail ? ' · Skipped ' + ulState.skippedJail + ' Jail/Fed' : '');
+      const skippedTxt = (ulState.skippedNonOkay ? ' · Skipped ' + ulState.skippedNonOkay + ' non-Okay' : '') + (ulState.skippedTraveling ? ' · Skipped ' + ulState.skippedTraveling + ' Traveling' : '') + (ulState.skippedJail ? ' · Skipped ' + ulState.skippedJail + ' Jail/Fed' : '');
       const deepTxt = (ulState.deepDone ? ' · Deep-checked ' + ulState.deepDone : '') + (ulState.deepQueue.length ? ' · Deep queue ' + ulState.deepQueue.length : '');
       prog.textContent = stateLabel + 'Scanned ' + scanned + '/' + (skipped ? eligible : total) + skippedTxt + ' · ' + rpm + '/' + settings.reqPerMin + ' req/min · Cache hits: ' + ulState.cacheHits + deepTxt;
 
@@ -3146,7 +3468,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         pillHtml = tierBadgeHtml('reset', 'Error') + '<span class="twin-row-meta">' + escapeHtml(row.error) + '</span>';
       } else if (!est && row.skipped) {
         pillHtml = tierBadgeHtml('unscanned', 'Skipped') +
-          '<span class="twin-row-skipped">Status: ' + escapeHtml(row.domStatus) + ' — skipped before API calls' + (row.skipped === 'non-okay' ? ' (Okay Only)' : '') + '. Click to scan anyway.</span>';
+          '<span class="twin-row-skipped">Status: ' + escapeHtml(row.domStatus) + ' — skipped before API calls' + (row.skipped === 'traveling' ? ' (Hide Traveling)' : row.skipped === 'non-okay' ? ' (Okay Only)' : '') + '. Click to scan anyway.</span>';
       } else if (!est) {
         const statusNote = row.domStatus && row.domStatus !== 'Okay' ? ' · Status: ' + row.domStatus : '';
         pillHtml = tierBadgeHtml('unscanned', 'Unscanned') +
@@ -3342,6 +3664,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       ulState.autoScanPending = false;
       scanAbortCheck = () => !!(ulState.stopRequested);
       ulState.skippedNonOkay = 0;
+      ulState.skippedTraveling = 0;
       ulState.skippedJail = 0;
       ulState.deepDone = 0;
       updateProgressBar('');
@@ -3372,13 +3695,14 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
             }
             continue;
           }
-          const decision = Core.scanSkipDecision(row.domStatus, ulState.okayOnly);
+          const decision = Core.scanSkipDecision(row.domStatus, ulState.okayOnly, ulState.hideTraveling);
           if (decision.skip) {
             if (decision.markReset) {
               ulState.skippedJail++;
               refreshRowLiveStatus(row);
             } else {
-              ulState.skippedNonOkay++;
+              if (decision.reason === 'traveling') ulState.skippedTraveling++;
+              else ulState.skippedNonOkay++;
               if (!row.estimate) row.skipped = decision.reason;
             }
             renderRowBadge(row);
@@ -3488,6 +3812,8 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         hideNotWorthIt: ulState.hideNotWorthIt,
         hideV1: ulState.hideV1,
         okayOnly: ulState.okayOnly,
+        hideTraveling: ulState.hideTraveling,
+        minDaysSinceJail: ulState.minDaysSinceJail,
       });
 
       beginTwinDomWrite();
