@@ -6,10 +6,9 @@ const require = createRequire(import.meta.url);
 const Core = require('../twin.user.js');
 
 let passed = 0;
+const queuedTests = [];
 function test(name, fn) {
-  fn();
-  passed++;
-  console.log('PASS:', name);
+  queuedTests.push({ name, fn });
 }
 
 // 1. Calibration dataset accuracy check (calib_clean.json)
@@ -301,8 +300,8 @@ test('Slider scale includes $500k, $750k, $1M, $2M and labels read correctly', (
 
 
 // ---------- TWIN v1.2.0 ----------
-test('TWIN version is 1.2.0', () => {
-  assert.equal(Core.VERSION, '1.2.0');
+test('TWIN version is 1.3.0', () => {
+  assert.equal(Core.VERSION, '1.3.0');
 });
 
 // 11. Pre-filter: skip non-Okay rows before API calls when Okay Only is on
@@ -417,5 +416,162 @@ test('Saved Targets: add, dedupe, update, remove, sort, persistence round-trip',
   assert.equal(dirty.find((t) => t.id === '8').name, 'X Y');
   assert.deepEqual(Core.normalizeSavedTargets(null), []);
 });
+
+// ---------- TWIN v1.3.0 ----------
+test('Rate-limit code 5 retry stays in the same task and respects abort', async () => {
+  let queueBusy = false;
+  let nestedEnqueue = false;
+  async function fakeEnqueue(fn) {
+    if (queueBusy) {
+      nestedEnqueue = true;
+      throw new Error('deadlock: retried onto the same queue');
+    }
+    queueBusy = true;
+    try { return await fn(); } finally { queueBusy = false; }
+  }
+
+  let calls = 0;
+  const data = await fakeEnqueue(() => Core.retryTornRequest({
+    sleep: async () => {},
+    request: async () => {
+      calls++;
+      if (calls < 3) return { error: { code: 5, error: 'Too many requests' } };
+      return { ok: true };
+    },
+  }));
+  assert.equal(nestedEnqueue, false);
+  assert.equal(calls, 3);
+  assert.equal(data.ok, true);
+
+  let aborted = false;
+  await assert.rejects(
+    () => Core.retryTornRequest({
+      sleep: async () => { aborted = true; },
+      shouldAbort: () => aborted,
+      request: async () => ({ error: { code: 5, error: 'Too many requests' } }),
+    }),
+    (err) => err && err.code === 'ABORTED'
+  );
+});
+
+test('Cached player later detected as Jailed flips to RESET', () => {
+  const nowSec = 1798000000;
+  const raw = {
+    cur: { vandalism: 1300, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1300 },
+    base: { vandalism: 1000, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1000 },
+    pre: { vandalism: 1000, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1000 },
+    jailedTimestamp: nowSec - 10 * 86400,
+    nowSec,
+    skills: { arson: 40 },
+    version: 'v2',
+    hasV2: true,
+  };
+  const okay = Core.estimateFromRaw(raw, 'Okay', nowSec);
+  assert.equal(okay.tier, 'worth');
+  const jailed = Core.estimateFromRaw(raw, 'Jail', nowSec);
+  assert.equal(jailed.tier, 'reset');
+  assert.equal(jailed.tierLabel, 'RESET');
+});
+
+test('Stop/abort halts mid-scan and while Auto-Deep-Check runs', async () => {
+  let stop = false;
+  const seen = [];
+  const scan = Core.runAbortableLoop(['a', 'b', 'c', 'd'], async (id) => {
+    seen.push(id);
+    if (id === 'b') stop = true;
+    return id;
+  }, { stopRequested: () => stop, paused: () => false, sleep: async () => {} });
+  const scanRes = await scan;
+  assert.deepEqual(seen, ['a', 'b']);
+  assert.equal(scanRes.stopped, true);
+
+  stop = false;
+  const deepSeen = [];
+  const deep = Core.runAbortableLoop(['x', 'y', 'z'], async (id) => {
+    deepSeen.push(id);
+    if (id === 'x') stop = true;
+    return id;
+  }, { stopRequested: () => stop, paused: () => false, sleep: async () => {} });
+  const deepRes = await deep;
+  assert.deepEqual(deepSeen, ['x']);
+  assert.equal(deepRes.stopped, true);
+
+  assert.deepEqual(Core.scanButtonsEnabled({ scanning: false, deepRunning: true }), { pause: true, stop: true, scan: true });
+  assert.deepEqual(Core.scanButtonsEnabled({ scanning: true, deepRunning: false }), { pause: true, stop: true, scan: false });
+});
+
+test('Stale daysSinceJail recomputes against current now', () => {
+  const jailedTs = 1798000000 - 5 * 86400;
+  const cachedNow = 1798000000;
+  const laterNow = cachedNow + 2 * 86400;
+  const raw = {
+    cur: { cybercrime: 200, criminaloffenses: 200 },
+    base: { cybercrime: 100, criminaloffenses: 100 },
+    pre: { cybercrime: 100, criminaloffenses: 100 },
+    jailedTimestamp: jailedTs,
+    nowSec: cachedNow,
+    version: 'v2',
+    hasV2: true,
+  };
+  const stale = Core.estimateWarrant(Object.assign({}, raw, { domStatus: 'Okay' }));
+  const fresh = Core.estimateFromRaw(raw, 'Okay', laterNow);
+  assert.ok(Math.abs(stale.daysSinceJail - 5) < 0.01);
+  assert.ok(Math.abs(fresh.daysSinceJail - 7) < 0.01);
+  assert.equal(Core.daysSinceJailNow(jailedTs, laterNow), fresh.daysSinceJail);
+});
+
+test('Fast Scan does not overwrite a Deep Check cache entry', () => {
+  const deep = { ts: 2, hasPre: true, hasSkills: true, raw: { skills: { arson: 40 } } };
+  const fast = { ts: 3, hasPre: false, hasSkills: false, raw: { skills: null } };
+  const kept = Core.mergeCacheEntry(deep, fast);
+  assert.equal(kept.hasSkills, true);
+  assert.equal(kept.raw.skills.arson, 40);
+  const upgraded = Core.mergeCacheEntry(fast, deep);
+  assert.equal(upgraded.hasSkills, true);
+});
+
+test('Moving the slider only filters rows and does not auto-deep hidden hits', () => {
+  const hit = {
+    id: '1', origIdx: 0, domStatus: 'Okay',
+    estimate: { status: 'ok', tier: 'worth', mid: 600000, hasSkills: false, hasPre: false },
+  };
+  const hiddenByOkay = {
+    id: '2', origIdx: 1, domStatus: 'Hospital',
+    estimate: { status: 'ok', tier: 'worth', mid: 800000, hasSkills: false, hasPre: false },
+  };
+  const band = { minWarrant: 500000, maxWarrant: 1000000, okayOnly: true, hideNotWorthIt: false, hideV1: false };
+  assert.equal(Core.shouldAutoDeepCheck(hit.estimate, { enabled: true, minWarrant: 500000, maxWarrant: 1000000 }), true);
+  assert.equal(Core.shouldAutoDeepCheckRow(hit, { enabled: true, minWarrant: 0, maxWarrant: Infinity, filterOpts: { minWarrant: 0, maxWarrant: Infinity } }), true);
+  assert.equal(Core.shouldAutoDeepCheckRow(hit, { enabled: true, minWarrant: 750000, maxWarrant: 2000000, filterOpts: { minWarrant: 750000, maxWarrant: 2000000 } }), false);
+  assert.equal(Core.rowPassesFilters(hiddenByOkay, band), false);
+  assert.equal(Core.shouldAutoDeepCheckRow(hiddenByOkay, { enabled: true, minWarrant: 500000, maxWarrant: 1000000, filterOpts: band }), false);
+  const filtered = Core.filterAndSortRows([hit, hiddenByOkay], band);
+  assert.deepEqual(filtered.visible.map((r) => r.id), ['1']);
+});
+
+test('Cross-tab rolling-minute limiter math and minimal-move DOM sort', () => {
+  const now = 1_000_000;
+  const stamps = [now - 59000, now - 30000, now - 1000];
+  const under = Core.rollingWindowState(stamps, now, 5, 60000);
+  assert.equal(under.allowed, true);
+  assert.equal(under.count, 3);
+  const full = Core.rollingWindowState(stamps, now, 3, 60000);
+  assert.equal(full.allowed, false);
+  assert.equal(full.waitMs, 1000);
+  const aged = Core.rollingWindowState([now - 60001, now - 10], now, 2, 60000);
+  assert.equal(aged.count, 1);
+  assert.equal(aged.allowed, true);
+
+  const moves = Core.minimalMovePlan(['a', 'b', 'c', 'd'], ['a', 'c', 'b', 'd']);
+  assert.deepEqual(moves.map((m) => m.id), ['c']);
+  assert.deepEqual(Core.minimalMovePlan(['a', 'b', 'c'], ['a', 'b', 'c']), []);
+  assert.deepEqual(Core.minimalMovePlan(['d', 'c', 'b', 'a'], ['a', 'b', 'c', 'd']).map((m) => m.id), ['a', 'b', 'c']);
+});
+
+for (const t of queuedTests) {
+  await t.fn();
+  passed++;
+  console.log('PASS:', t.name);
+}
 
 console.log(`\nAll ${passed} test suites passed!`);

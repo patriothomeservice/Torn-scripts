@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TWIN
 // @namespace    twin
-// @version      1.2.0
+// @version      1.3.0
 // @description  Torn Detective Agency wanted-reward estimator with Advanced Search range slider, auto-Deep-Check, and saved target list.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/patriothomeservice/Torn-scripts/main/twin.user.js
@@ -30,7 +30,7 @@
   // CORE: pure model, skill tiebreakers, filtering & sorting (Node-tested)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.2.0';
+    const VERSION = '1.3.0';
     const CAT_KEYS = [
       'vandalism',
       'theft',
@@ -226,6 +226,7 @@
           hasPre: !!pre,
           hasSkills: false,
           fastSkipped: false,
+          organizedCrimes: input && input.organizedCrimes != null ? Number(input.organizedCrimes) : null,
         };
       }
 
@@ -253,6 +254,7 @@
           hasPre: false,
           hasSkills: !!skills,
           fastSkipped: true,
+          organizedCrimes: input && input.organizedCrimes != null ? Number(input.organizedCrimes) : null,
         };
       }
 
@@ -371,7 +373,176 @@
         hasPre: !!pre,
         hasSkills: !!skills,
         fastSkipped: false,
+        organizedCrimes: input && input.organizedCrimes != null ? Number(input.organizedCrimes) : null,
       };
+    }
+
+    /** Recompute an estimate from cached raw stats using live now + live DOM status. */
+    function estimateFromRaw(raw, domStatus, nowSec) {
+      const src = raw && typeof raw === 'object' ? raw : {};
+      return estimateWarrant(Object.assign({}, src, {
+        domStatus: domStatus || src.domStatus || 'Okay',
+        nowSec: nowSec != null ? Number(nowSec) : Math.floor(Date.now() / 1000),
+      }));
+    }
+
+    function daysSinceJailNow(jailedTimestamp, nowSec) {
+      const jailedTs = Number(jailedTimestamp) || 0;
+      if (jailedTs <= 0) return null;
+      const now = nowSec != null ? Number(nowSec) : Math.floor(Date.now() / 1000);
+      return Math.max(0, (now - jailedTs) / 86400);
+    }
+
+    const FATAL_API_CODES = [1, 2, 5, 8, 9, 10, 13, 14, 16, 17, 18];
+
+    function isFatalApiCode(code) {
+      return FATAL_API_CODES.indexOf(Number(code)) !== -1;
+    }
+
+    function fatalApiMessage(code) {
+      const c = Number(code);
+      if (c === 5) return 'Rate limited (code 5) — scan stopped.';
+      if (c === 1 || c === 2 || c === 10 || c === 13 || c === 18) return 'Invalid API key — check ⚙ Settings.';
+      if (c === 8 || c === 9) return 'Torn API IP block (code ' + c + ') — scan stopped.';
+      if (c === 14 || c === 16) return 'Torn API daily limit (code ' + c + ') — scan stopped.';
+      if (c === 17) return 'Backend error (code 17) — scan stopped.';
+      return 'Torn API error ' + c + ' — scan stopped.';
+    }
+
+    /**
+     * Retry a Torn request on code 5 inside the same task (never re-enqueue).
+     * request() resolves to parsed JSON. shouldAbort() is checked before every try and backoff.
+     */
+    async function retryTornRequest(opts) {
+      const o = opts || {};
+      const request = o.request;
+      const sleepFn = typeof o.sleep === 'function' ? o.sleep : (ms) => new Promise((r) => setTimeout(r, ms));
+      const shouldAbort = typeof o.shouldAbort === 'function' ? o.shouldAbort : () => false;
+      const maxCode5 = o.maxCode5Retries != null ? Number(o.maxCode5Retries) : 2;
+      const maxNetwork = o.maxNetworkRetries != null ? Number(o.maxNetworkRetries) : 1;
+      let code5Tries = 0;
+      let netTries = 0;
+      while (true) {
+        if (shouldAbort()) {
+          const err = new Error('Scan stopped');
+          err.code = 'ABORTED';
+          throw err;
+        }
+        let data;
+        try {
+          data = await request();
+        } catch (e) {
+          if (shouldAbort()) {
+            const err = new Error('Scan stopped');
+            err.code = 'ABORTED';
+            throw err;
+          }
+          if (netTries < maxNetwork) {
+            netTries++;
+            await sleepFn(o.networkBackoffMs != null ? o.networkBackoffMs : 750);
+            continue;
+          }
+          throw e;
+        }
+        if (data && data.error && Number(data.error.code) === 5) {
+          if (shouldAbort()) {
+            const err = new Error('Scan stopped');
+            err.code = 'ABORTED';
+            throw err;
+          }
+          if (code5Tries < maxCode5) {
+            const backoffMs = Math.min(60000, 15000 * Math.pow(2, code5Tries));
+            code5Tries++;
+            await sleepFn(backoffMs);
+            continue;
+          }
+          const err = new Error('Rate limited (code 5) — paused');
+          err.code = 5;
+          throw err;
+        }
+        return data;
+      }
+    }
+
+    /** Rolling 60s window: prune, then either allow or wait until the oldest stamp ages out. */
+    function rollingWindowState(timestamps, now, cap, windowMs) {
+      const win = windowMs != null ? Number(windowMs) : 60000;
+      const limit = Math.max(1, Number(cap) || 1);
+      const tNow = Number(now) || 0;
+      const cutoff = tNow - win;
+      const live = (Array.isArray(timestamps) ? timestamps : [])
+        .map((t) => Number(t))
+        .filter((t) => Number.isFinite(t) && t > cutoff)
+        .sort((a, b) => a - b);
+      if (live.length < limit) return { allowed: true, waitMs: 0, live, count: live.length };
+      const waitMs = Math.max(0, live[0] + win - tNow);
+      return { allowed: waitMs <= 0, waitMs, live, count: live.length };
+    }
+
+    /**
+     * Never let a Fast Scan cache write replace a Deep Check (hasSkills) entry.
+     * Incoming wins when it is at least as deep, or when there is no existing entry.
+     */
+    function mergeCacheEntry(existing, incoming) {
+      if (!incoming) return existing || null;
+      if (!existing) return incoming;
+      if (existing.hasSkills && !incoming.hasSkills) return existing;
+      if (existing.hasPre && existing.hasSkills && !(incoming.hasPre && incoming.hasSkills)) return existing;
+      return incoming;
+    }
+
+    /**
+     * Minimal DOM moves: walk the desired id order and record ids that are not already
+     * in place. Runtime inserts only those nodes.
+     */
+    function minimalMovePlan(currentIds, desiredIds) {
+      const current = Array.isArray(currentIds) ? currentIds.slice() : [];
+      const desired = Array.isArray(desiredIds) ? desiredIds.slice() : [];
+      const moves = [];
+      for (let i = 0; i < desired.length; i++) {
+        if (current[i] === desired[i]) continue;
+        moves.push({ id: desired[i], toIndex: i });
+        const from = current.indexOf(desired[i]);
+        if (from >= 0) current.splice(from, 1);
+        current.splice(i, 0, desired[i]);
+      }
+      return moves;
+    }
+
+    function rowPassesFilters(row, opts) {
+      const { visible } = filterAndSortRows([row], opts || {});
+      return visible.length === 1;
+    }
+
+    /** Auto-Deep-Check is a scan/button action, never a slider side effect. Hidden rows are skipped. */
+    function shouldAutoDeepCheckRow(row, opts) {
+      const o = opts || {};
+      if (!row || row.scanning || row.deepening || row.error || !row.estimate) return false;
+      if (o.hidden) return false;
+      if (o.filterOpts && !rowPassesFilters(row, o.filterOpts)) return false;
+      return shouldAutoDeepCheck(row.estimate, o);
+    }
+
+    function scanButtonsEnabled(state) {
+      const s = state || {};
+      const busy = !!(s.scanning || s.deepRunning);
+      return { pause: busy, stop: busy, scan: !s.scanning };
+    }
+
+    async function runAbortableLoop(items, worker, control) {
+      const list = Array.isArray(items) ? items : [];
+      const c = control || {};
+      const sleepFn = typeof c.sleep === 'function' ? c.sleep : (ms) => new Promise((r) => setTimeout(r, ms));
+      const done = [];
+      for (let i = 0; i < list.length; i++) {
+        if (c.stopRequested && c.stopRequested()) break;
+        while (c.paused && c.paused() && !(c.stopRequested && c.stopRequested())) {
+          await sleepFn(20);
+        }
+        if (c.stopRequested && c.stopRequested()) break;
+        done.push(await worker(list[i], i));
+      }
+      return { done, stopped: !!(c.stopRequested && c.stopRequested()) };
     }
 
     /**
@@ -583,6 +754,19 @@
       AUTO_DEEP_ANY_MIN,
       scanSkipDecision,
       shouldAutoDeepCheck,
+      shouldAutoDeepCheckRow,
+      rowPassesFilters,
+      estimateFromRaw,
+      daysSinceJailNow,
+      FATAL_API_CODES,
+      isFatalApiCode,
+      fatalApiMessage,
+      retryTornRequest,
+      rollingWindowState,
+      mergeCacheEntry,
+      minimalMovePlan,
+      scanButtonsEnabled,
+      runAbortableLoop,
       normalizeSavedTargets,
       sortSavedTargets,
       savedTargetFromEstimate,
@@ -630,6 +814,15 @@
   const pdaGet = typeof PDA_httpGet === 'function' ? PDA_httpGet : null;
   const PDA_KEY = '###PDA-APIKEY###';
   const pdaKeyAvailable = /^[A-Za-z0-9]{16}$/.test(PDA_KEY);
+  const REQUEST_TIMEOUT_MS = 15000;
+  const CACHE_SAVE_DEBOUNCE_MS = 1000;
+  const RATE_WINDOW_MS = 60000;
+  const MAX_CONCURRENT = 3;
+  const RPM_STORE_KEY = 'twin:rpm';
+  let storageWriteFailed = false;
+  let cacheSaveTimer = null;
+  let scanAbortCheck = () => false;
+  let headerAuthRejected = false;
 
   const store = {
     get(k, fallback) {
@@ -648,7 +841,11 @@
       try {
         if (hasGM) GM_setValue(k, v);
         else window.localStorage.setItem(LS_PREFIX + k, JSON.stringify(v));
-      } catch (e) { /* ignore quota errors */ }
+        return true;
+      } catch (e) {
+        storageWriteFailed = true;
+        return false;
+      }
     },
     del(k) {
       try {
@@ -697,8 +894,8 @@
     return raw && typeof raw === 'object' ? raw : {};
   }
 
-  function saveCache() {
-    // Prune oldest if > 500 entries
+  function saveCacheNow() {
+    cacheSaveTimer = null;
     const keys = Object.keys(cacheMap);
     if (keys.length > 500) {
       keys.sort((a, b) => ((cacheMap[a] && cacheMap[a].ts) || 0) - ((cacheMap[b] && cacheMap[b].ts) || 0));
@@ -709,8 +906,24 @@
     store.set('twin_cache', cacheMap);
   }
 
+  function saveCache() {
+    if (cacheSaveTimer) return;
+    cacheSaveTimer = setTimeout(saveCacheNow, CACHE_SAVE_DEBOUNCE_MS);
+  }
+
+  function flushCache() {
+    if (cacheSaveTimer) {
+      clearTimeout(cacheSaveTimer);
+      saveCacheNow();
+    }
+  }
+
   function clearCache() {
     cacheMap = {};
+    if (cacheSaveTimer) {
+      clearTimeout(cacheSaveTimer);
+      cacheSaveTimer = null;
+    }
     store.del('twin_cache');
   }
 
@@ -726,7 +939,9 @@
   }
 
   function setCachedEntry(playerId, entry) {
-    cacheMap[String(playerId)] = Object.assign({ ts: Date.now() }, entry);
+    const id = String(playerId);
+    const incoming = Object.assign({ ts: Date.now() }, entry);
+    cacheMap[id] = Core.mergeCacheEntry(cacheMap[id], incoming);
     saveCache();
   }
 
@@ -743,8 +958,17 @@
     else store.set('twin_api_key', cleaned);
   }
 
-  function httpGetJson(url, timeoutMs) {
-    const timeout = timeoutMs || 15000;
+  function withTimeout(promise, timeoutMs, label) {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(label || 'Request timed out')), timeoutMs);
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  }
+
+  function httpGetJson(url, timeoutMs, headers) {
+    const timeout = timeoutMs || REQUEST_TIMEOUT_MS;
+    const hdrs = Object.assign({ Accept: 'application/json' }, headers || {});
     if (gmXhr) {
       return new Promise((resolve, reject) => {
         gmXhr({
@@ -752,7 +976,7 @@
           url,
           timeout,
           anonymous: true,
-          headers: { Accept: 'application/json' },
+          headers: hdrs,
           onload(res) {
             try {
               resolve({ status: res.status, data: JSON.parse(res.responseText || '{}') });
@@ -766,38 +990,98 @@
       });
     }
     if (pdaGet) {
-      return Promise.resolve(pdaGet(url, { Accept: 'application/json' })).then((res) => {
+      let req;
+      try {
+        req = Promise.resolve(pdaGet(url, hdrs));
+      } catch (e) {
+        req = Promise.reject(e);
+      }
+      return withTimeout(req, timeout, 'Request timed out').then((res) => {
         const text = String((res && (res.responseText != null ? res.responseText : res.body)) || '{}');
         return { status: Number(res && res.status) || 200, data: JSON.parse(text) };
       });
     }
-    return window.fetch(url, { headers: { Accept: 'application/json' } })
-      .then((r) => r.json().then((data) => ({ status: r.status, data })));
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = setTimeout(() => { if (ctrl) ctrl.abort(); }, timeout);
+    return window.fetch(url, { headers: hdrs, signal: ctrl ? ctrl.signal : undefined })
+      .then((r) => r.json().then((data) => ({ status: r.status, data })))
+      .catch((e) => {
+        if (e && (e.name === 'AbortError' || /abort/i.test(String(e.message || '')))) {
+          throw new Error('Request timed out');
+        }
+        throw e;
+      })
+      .finally(() => clearTimeout(timer));
   }
 
-  // Serialized rate-limited API queue with automatic backoff on Torn error code 5
+  function readSharedRpm() {
+    try {
+      const raw = window.localStorage.getItem(RPM_STORE_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function writeSharedRpm(stamps) {
+    try {
+      window.localStorage.setItem(RPM_STORE_KEY, JSON.stringify(stamps));
+    } catch (e) {
+      storageWriteFailed = true;
+    }
+  }
+
+  // Rolling-minute limiter shared across tabs, with a small concurrent pool.
   const apiQueue = {
-    lastCallAt: 0,
     backoffUntil: 0,
-    recentCalls: [],
-    tail: Promise.resolve(),
+    inflight: 0,
+    waiters: [],
 
     currentRpm() {
-      const cutoff = Date.now() - 60000;
-      while (this.recentCalls.length && this.recentCalls[0] < cutoff) {
-        this.recentCalls.shift();
+      return Core.rollingWindowState(readSharedRpm(), Date.now(), settings.reqPerMin, RATE_WINDOW_MS).count;
+    },
+
+    notify() {
+      const next = this.waiters.shift();
+      if (next) next();
+    },
+
+    async acquireSlot() {
+      while (true) {
+        if (scanAbortCheck()) {
+          const err = new Error('Scan stopped');
+          err.code = 'ABORTED';
+          throw err;
+        }
+        const now = Date.now();
+        if (now < this.backoffUntil) {
+          await sleep(Math.min(250, this.backoffUntil - now));
+          continue;
+        }
+        if (this.inflight >= MAX_CONCURRENT) {
+          await new Promise((resolve) => this.waiters.push(resolve));
+          continue;
+        }
+        const cap = Math.min(90, Math.max(10, Number(settings.reqPerMin) || 45));
+        const state = Core.rollingWindowState(readSharedRpm(), now, cap, RATE_WINDOW_MS);
+        if (!state.allowed) {
+          await sleep(Math.min(250, Math.max(25, state.waitMs)));
+          continue;
+        }
+        this.inflight++;
+        const stamps = state.live.concat([Date.now()]);
+        writeSharedRpm(stamps);
+        return;
       }
-      return this.recentCalls.length;
     },
 
-    enqueue(fn) {
-      const p = this.tail.then(() => fn());
-      this.tail = p.catch(() => {});
-      return p;
+    releaseSlot() {
+      this.inflight = Math.max(0, this.inflight - 1);
+      this.notify();
     },
 
-    async fetchTorn(pathWithQuery, attempt) {
-      const tries = attempt || 0;
+    async fetchTorn(pathWithQuery) {
       const key = getApiKey();
       if (!key) {
         const err = new Error('No Torn API key configured');
@@ -805,47 +1089,82 @@
         throw err;
       }
 
-      return this.enqueue(async () => {
-        const minSpacing = Math.ceil(60000 / settings.reqPerMin);
-        const now = Date.now();
-        const waitUntil = Math.max(this.lastCallAt + minSpacing, this.backoffUntil);
-        if (waitUntil > now) {
-          await sleep(waitUntil - now);
-        }
-
-        const sep = pathWithQuery.indexOf('?') >= 0 ? '&' : '?';
-        const url = 'https://api.torn.com' + pathWithQuery + sep + 'key=' + encodeURIComponent(key) + '&comment=TWIN';
-        this.lastCallAt = Date.now();
-        this.recentCalls.push(this.lastCallAt);
-
-        const res = await httpGetJson(url, 15000);
-        const data = res.data || {};
-        if (data.error) {
-          const code = Number(data.error.code);
-          const msg = String(data.error.error || 'Torn API error');
-          if (code === 5) {
-            // Too many requests — exponential backoff
-            const backoffMs = Math.min(60000, 15000 * Math.pow(2, tries));
-            this.backoffUntil = Date.now() + backoffMs;
-            if (tries < 2) {
-              await sleep(backoffMs);
-              return this.fetchTorn(pathWithQuery, tries + 1);
+      const data = await Core.retryTornRequest({
+        shouldAbort: () => scanAbortCheck(),
+        sleep,
+        request: async () => {
+          await this.acquireSlot();
+          try {
+            const sep = pathWithQuery.indexOf('?') >= 0 ? '&' : '?';
+            const comment = 'comment=TWIN';
+            let url = 'https://api.torn.com' + pathWithQuery + sep + comment;
+            let headers = { Accept: 'application/json' };
+            if (!headerAuthRejected) {
+              headers.Authorization = 'ApiKey ' + key;
+            } else {
+              url += '&key=' + encodeURIComponent(key);
             }
-            const err = new Error('Rate limited (code 5) — paused');
-            err.code = 5;
-            throw err;
+            let res;
+            try {
+              res = await httpGetJson(url, REQUEST_TIMEOUT_MS, headers);
+            } catch (e) {
+              const msg = String(e && e.message || e);
+              const headerLikelyRejected = /header|unauthorized|forbidden|not (allowed|supported)|PDA/i.test(msg);
+              if (!headerAuthRejected && headerLikelyRejected) {
+                headerAuthRejected = true;
+                url = 'https://api.torn.com' + pathWithQuery + sep + comment + '&key=' + encodeURIComponent(key);
+                res = await httpGetJson(url, REQUEST_TIMEOUT_MS, { Accept: 'application/json' });
+              } else {
+                throw e;
+              }
+            }
+            if (!headerAuthRejected && res && (res.status === 401 || res.status === 403) && !(res.data && res.data.error)) {
+              headerAuthRejected = true;
+              const fallbackUrl = 'https://api.torn.com' + pathWithQuery + sep + comment + '&key=' + encodeURIComponent(key);
+              res = await httpGetJson(fallbackUrl, REQUEST_TIMEOUT_MS, { Accept: 'application/json' });
+            }
+            return (res && res.data) || {};
+          } finally {
+            this.releaseSlot();
           }
-          const err = new Error('Torn API error ' + code + ': ' + msg);
-          err.code = code;
-          throw err;
-        }
-        return data;
+        },
       });
+      if (data.error) {
+        const code = Number(data.error.code);
+        const msg = String(data.error.error || 'Torn API error');
+        if (code === 5) this.backoffUntil = Date.now() + 15000;
+        const err = new Error(Core.isFatalApiCode(code) ? Core.fatalApiMessage(code) : ('Torn API error ' + code + ': ' + msg));
+        err.code = code;
+        throw err;
+      }
+      return data;
     },
   };
 
   function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
+  }
+
+  const inflightFetches = {};
+
+  function liveNowSec() {
+    return Math.floor(Date.now() / 1000);
+  }
+
+  function throwIfAborted() {
+    if (scanAbortCheck()) {
+      const err = new Error('Scan stopped');
+      err.code = 'ABORTED';
+      throw err;
+    }
+  }
+
+  function writePartialCache(id, raw, flags) {
+    setCachedEntry(id, {
+      hasPre: !!(flags && flags.hasPre),
+      hasSkills: !!(flags && flags.hasSkills),
+      raw,
+    });
   }
 
   /**
@@ -861,16 +1180,41 @@
       fastSkipRecentJail: false,
     }, opts || {});
 
+    const inflightKey = id + ':' + (o.deep ? 'd' : 'f') + ':' + (o.forceRefresh ? '1' : '0');
+    if (inflightFetches[id]) {
+      const pending = inflightFetches[id];
+      if (pending.deep || !o.deep) {
+        const res = await pending.promise;
+        const est = Core.estimateFromRaw(
+          (getCachedEntry(id) && getCachedEntry(id).raw) || {},
+          o.domStatus,
+          liveNowSec()
+        );
+        return { estimate: res.estimate && res.estimate.tier === est.tier ? est : (res.estimate || est), fromCache: res.fromCache };
+      }
+      try { await pending.promise; } catch (e) { /* continue to deep fetch */ }
+    }
+
+    const work = fetchPlayerEstimateUncached(id, o);
+    inflightFetches[id] = { deep: !!o.deep, promise: work };
+    try {
+      return await work;
+    } finally {
+      if (inflightFetches[id] && inflightFetches[id].promise === work) delete inflightFetches[id];
+    }
+  }
+
+  async function fetchPlayerEstimateUncached(id, o) {
     const cached = !o.forceRefresh ? getCachedEntry(id) : null;
+    const nowSec = liveNowSec();
     if (cached && cached.raw) {
       const satisfies = !o.deep || (cached.raw.version === 'v1') || (cached.hasPre && cached.hasSkills);
       if (satisfies) {
-        const est = Core.estimateWarrant(Object.assign({}, cached.raw, { domStatus: o.domStatus }));
+        const est = Core.estimateFromRaw(cached.raw, o.domStatus, nowSec);
         return { estimate: est, fromCache: true };
       }
     }
 
-    const nowSec = Math.floor(Date.now() / 1000);
     let cur = cached && cached.raw ? cached.raw.cur : null;
     let jailedTs = cached && cached.raw ? cached.raw.jailedTimestamp : 0;
     let hasV2 = cached && cached.raw ? cached.raw.hasV2 : true;
@@ -880,71 +1224,92 @@
     let version = cached && cached.raw ? cached.raw.version : null;
     let organizedCrimes = cached && cached.raw ? cached.raw.organizedCrimes : null;
 
-    // Call 1: latest personalstats
-    if (!cur) {
-      const r1 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST);
-      const p1 = Core.parsePersonalStatsArray(r1);
-      cur = p1.map;
-      jailedTs = p1.timestamps.jailed || 0;
-      hasV2 = p1.hasV2;
-    }
+    try {
+      throwIfAborted();
+      // Call 1: latest personalstats
+      if (!cur) {
+        const r1 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST);
+        const p1 = Core.parsePersonalStatsArray(r1);
+        cur = p1.map;
+        jailedTs = p1.timestamps.jailed || 0;
+        hasV2 = p1.hasV2;
+        writePartialCache(id, {
+          cur, base, pre, jailedTimestamp: jailedTs, nowSec, skills, version, hasV2, organizedCrimes,
+        }, { hasPre: !!pre, hasSkills: !!skills });
+      }
 
-    // Early exit for Crimes 1.0 (1 call!)
-    if (!hasV2) {
-      const raw = { cur, base: null, pre: null, jailedTimestamp: jailedTs, nowSec, skills: null, version: 'v1', hasV2: false, organizedCrimes: null };
-      const est = Core.estimateWarrant(Object.assign({}, raw, { domStatus: o.domStatus }));
-      setCachedEntry(id, { hasPre: false, hasSkills: false, raw });
+      // Early exit for Crimes 1.0 (1 call!)
+      if (!hasV2) {
+        const raw = { cur, base: null, pre: null, jailedTimestamp: jailedTs, nowSec, skills: null, version: 'v1', hasV2: false, organizedCrimes: null };
+        const est = Core.estimateFromRaw(raw, o.domStatus, nowSec);
+        setCachedEntry(id, { hasPre: false, hasSkills: false, raw });
+        return { estimate: est, fromCache: false };
+      }
+
+      // Optional fast-skip if jailed within last 24h (1 call!)
+      const daysSince = jailedTs > 0 ? Math.max(0, (nowSec - jailedTs) / 86400) : null;
+      if (!o.deep && o.fastSkipRecentJail && daysSince !== null && daysSince < 1) {
+        const raw = { cur, base: null, pre: null, jailedTimestamp: jailedTs, nowSec, skills: null, version: 'v2', hasV2: true, fastSkipped: true, organizedCrimes };
+        const est = Core.estimateFromRaw(raw, o.domStatus, nowSec);
+        setCachedEntry(id, { hasPre: false, hasSkills: false, raw });
+        return { estimate: est, fromCache: false };
+      }
+
+      throwIfAborted();
+      // Call 2: baseline at last jail snapshot (J + 3600)
+      if (!base && jailedTs > 0) {
+        const r2 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST + '&timestamp=' + (jailedTs + 3600));
+        base = Core.parsePersonalStatsArray(r2).map;
+        writePartialCache(id, {
+          cur, base, pre, jailedTimestamp: jailedTs, nowSec, skills, version: version || 'v2', hasV2, organizedCrimes,
+        }, { hasPre: !!pre, hasSkills: !!skills });
+      } else if (!base) {
+        base = {};
+      }
+
+      throwIfAborted();
+      // Call 3 (deep mode): reset-day baseline (J - 86400 + 3600)
+      if (o.deep && !pre && jailedTs > 86400) {
+        const r3 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST + '&timestamp=' + (jailedTs - 86400 + 3600));
+        pre = Core.parsePersonalStatsArray(r3).map;
+        writePartialCache(id, {
+          cur, base, pre, jailedTimestamp: jailedTs, nowSec, skills, version: version || 'v2', hasV2, organizedCrimes,
+        }, { hasPre: !!pre, hasSkills: !!skills });
+      }
+
+      throwIfAborted();
+      // Call 4 (deep mode): Crimes 2.0 skills + version
+      if (o.deep && !skills && version !== 'v1') {
+        const r4 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?cat=crimes');
+        const p4 = Core.parseCrimesCat(r4);
+        version = p4.version || 'v2';
+        skills = p4.skills;
+        organizedCrimes = p4.organizedCrimes;
+      }
+
+      const raw = {
+        cur,
+        base,
+        pre,
+        jailedTimestamp: jailedTs,
+        nowSec,
+        skills,
+        version: version || 'v2',
+        hasV2,
+        fastSkipped: false,
+        organizedCrimes,
+      };
+      const est = Core.estimateFromRaw(raw, o.domStatus, nowSec);
+      setCachedEntry(id, { hasPre: !!pre, hasSkills: !!skills, raw });
       return { estimate: est, fromCache: false };
+    } catch (err) {
+      if (cur) {
+        writePartialCache(id, {
+          cur, base, pre, jailedTimestamp: jailedTs, nowSec, skills, version, hasV2, organizedCrimes,
+        }, { hasPre: !!pre, hasSkills: !!skills });
+      }
+      throw err;
     }
-
-    // Optional fast-skip if jailed within last 24h (1 call!)
-    const daysSince = jailedTs > 0 ? Math.max(0, (nowSec - jailedTs) / 86400) : null;
-    if (!o.deep && o.fastSkipRecentJail && daysSince !== null && daysSince < 1) {
-      const raw = { cur, base: null, pre: null, jailedTimestamp: jailedTs, nowSec, skills: null, version: 'v2', hasV2: true, fastSkipped: true, organizedCrimes };
-      const est = Core.estimateWarrant(Object.assign({}, raw, { domStatus: o.domStatus }));
-      setCachedEntry(id, { hasPre: false, hasSkills: false, raw });
-      return { estimate: est, fromCache: false };
-    }
-
-    // Call 2: baseline at last jail snapshot (J + 3600)
-    if (!base && jailedTs > 0) {
-      const r2 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST + '&timestamp=' + (jailedTs + 3600));
-      base = Core.parsePersonalStatsArray(r2).map;
-    } else if (!base) {
-      // Never jailed (jailedTs === 0): baseline is 0 for all categories
-      base = {};
-    }
-
-    // Call 3 (deep mode): reset-day baseline (J - 86400 + 3600)
-    if (o.deep && !pre && jailedTs > 86400) {
-      const r3 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST + '&timestamp=' + (jailedTs - 86400 + 3600));
-      pre = Core.parsePersonalStatsArray(r3).map;
-    }
-
-    // Call 4 (deep mode): Crimes 2.0 skills + version
-    if (o.deep && !skills && version !== 'v1') {
-      const r4 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?cat=crimes');
-      const p4 = Core.parseCrimesCat(r4);
-      version = p4.version || 'v2';
-      skills = p4.skills;
-      organizedCrimes = p4.organizedCrimes;
-    }
-
-    const raw = {
-      cur,
-      base,
-      pre,
-      jailedTimestamp: jailedTs,
-      nowSec,
-      skills,
-      version: version || 'v2',
-      hasV2,
-      fastSkipped: false,
-      organizedCrimes,
-    };
-    const est = Core.estimateWarrant(Object.assign({}, raw, { domStatus: o.domStatus }));
-    setCachedEntry(id, { hasPre: !!pre, hasSkills: !!skills, raw });
-    return { estimate: est, fromCache: false };
   }
 
   async function fetchPlayerBounties(playerId) {
@@ -1221,6 +1586,11 @@
 .twin-field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
 .twin-field label { font-weight: 600; font-size: 12px; color: #d1d5db; }
 .twin-modal-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 12px; }
+.twin-tos { width: 100%; border-collapse: collapse; margin: 8px 0 4px; font-size: 11px; }
+.twin-tos caption { text-align: left; font-weight: 700; color: #f3f4f6; margin-bottom: 6px; }
+.twin-tos th, .twin-tos td { border: 1px solid #353941; padding: 5px 7px; vertical-align: top; text-align: left; }
+.twin-tos th { width: 34%; color: #d1d5db; background: #262930; }
+.twin-tos td { color: #e4e6eb; }
 `;
     document.head.appendChild(style);
   }
@@ -1230,7 +1600,16 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function flushRuntime() {
+    flushCache();
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', flushRuntime);
+    window.addEventListener('beforeunload', flushRuntime);
   }
 
   function tierBadgeHtml(tier, label) {
@@ -1320,6 +1699,14 @@
           <input id="twin-ttl-in" class="twin-input" type="number" min="0.5" max="72" step="0.5" value="${settings.cacheTtlHours}" />
           <span class="twin-sub">Currently cached players: ${cacheCount}</span>
         </div>
+        <table class="twin-tos">
+          <caption>API Terms of Service (required when a key is stored)</caption>
+          <tr><th>Data Storage</th><td>Local only (browser/Torn PDA storage for cache &amp; saved targets)</td></tr>
+          <tr><th>Data Sharing</th><td>Nobody</td></tr>
+          <tr><th>Purpose</th><td>Personal use — estimating Detective Agency warrant rewards</td></tr>
+          <tr><th>Key Storage</th><td>Stored locally only; sent only to api.torn.com</td></tr>
+          <tr><th>Key Access Level</th><td>Public</td></tr>
+        </table>
         <div class="twin-modal-actions">
           <button type="button" class="twin-btn twin-btn-danger" id="twin-clear-cache">Clear Cache</button>
           <button type="button" class="twin-btn" id="twin-cancel-settings">Cancel</button>
@@ -1367,12 +1754,20 @@
   // =====================================================================
   // DOM STATUS DETECTION HELPERS
   // =====================================================================
+  function twinFreeClone(li) {
+    const clone = li.cloneNode(true);
+    clone.querySelectorAll('[class*="twin-"]').forEach((el) => el.remove());
+    return clone;
+  }
+
   function detectRowDomStatus(li) {
     if (!li) return 'Okay';
-    const html = li.innerHTML || '';
-    const iconNodes = li.querySelectorAll('[id^="icon"], li[class*="icon"], .icons-wrap li, ul.big.svg li, ul.small.svg li');
+    const root = twinFreeClone(li);
+    const html = root.innerHTML || '';
+    const iconNodes = root.querySelectorAll('[id^="icon"], li[class*="icon"], .icons-wrap li, ul.big.svg li, ul.small.svg li');
     for (let i = 0; i < iconNodes.length; i++) {
       const el = iconNodes[i];
+      if (el.closest && el.closest('[class*="twin-"]')) continue;
       const id = el.id || '';
       const cls = String(el.className || '');
       const title = (el.getAttribute('title') || '') + ' ' + (el.getAttribute('aria-label') || '');
@@ -1387,6 +1782,58 @@
     if (/id="icon15/i.test(html)) return 'Hospital';
     if (/id="icon71/i.test(html)) return 'Abroad';
     return 'Okay';
+  }
+
+  function detectAttackDomStatus() {
+    const nodes = document.querySelectorAll('.user-info-list-wrap, [class*="defender"], [class*="player"], .content-wrapper, #mainContainer');
+    for (let i = 0; i < nodes.length; i++) {
+      const txt = (nodes[i].textContent || '') + ' ' + (nodes[i].innerHTML || '');
+      if (/federal/i.test(txt) && /jail|federal/i.test(txt)) {
+        if (/federal jail|in federal/i.test(txt)) return 'Federal';
+      }
+      if (/\bin jail\b|\bjail\b/i.test(nodes[i].textContent || '')) return 'Jail';
+      if (/\bhospital\b/i.test(nodes[i].textContent || '')) return 'Hospital';
+    }
+    const statusEl = document.querySelector('[class*="status"], .profile-status .main-desc');
+    const txt = statusEl ? (statusEl.textContent || '') : '';
+    if (/federal/i.test(txt)) return 'Federal';
+    if (/in jail|\bjail\b/i.test(txt)) return 'Jail';
+    if (/hospital/i.test(txt)) return 'Hospital';
+    if (/traveling|abroad/i.test(txt)) return 'Abroad';
+    if (/fallen/i.test(txt)) return 'Fallen';
+    return 'Okay';
+  }
+
+  function refreshRowLiveStatus(row) {
+    if (!row || !row.li) return row;
+    row.domStatus = detectRowDomStatus(row.li);
+    const cached = getCachedEntry(row.id);
+    const raw = cached && cached.raw ? cached.raw : null;
+    if (row.domStatus === 'Jail' || row.domStatus === 'Federal') {
+      row.estimate = Core.estimateWarrant({
+        cur: raw && raw.cur ? raw.cur : { criminaloffenses: 0 },
+        base: raw && raw.base ? raw.base : { criminaloffenses: 0 },
+        pre: raw && raw.pre ? raw.pre : null,
+        jailedTimestamp: raw && raw.jailedTimestamp ? raw.jailedTimestamp : Math.floor(Date.now() / 1000),
+        nowSec: liveNowSec(),
+        skills: raw && raw.skills ? raw.skills : null,
+        version: raw && raw.version ? raw.version : 'v2',
+        hasV2: raw ? raw.hasV2 !== false : true,
+        organizedCrimes: raw ? raw.organizedCrimes : null,
+        domStatus: row.domStatus,
+      });
+      row.skipped = null;
+    } else if (raw) {
+      row.estimate = Core.estimateFromRaw(raw, row.domStatus, liveNowSec());
+    } else if (row.estimate && row.estimate.lastJailDate) {
+      const jailedTs = Math.floor(new Date(row.estimate.lastJailDate + 'T00:00:00Z').getTime() / 1000);
+      row.estimate = Object.assign({}, row.estimate, {
+        daysSinceJail: Core.daysSinceJailNow(jailedTs, liveNowSec()),
+        longStreakCaution: Core.daysSinceJailNow(jailedTs, liveNowSec()) > 90,
+        domStatus: row.domStatus,
+      });
+    }
+    return row;
   }
 
   function detectProfileDomStatus() {
@@ -1472,10 +1919,10 @@
       const label = bar.querySelector('#twin-range-label');
       const resetBtn = bar.querySelector('#twin-range-reset');
 
-      function sync(changed) {
+      let sliderRaf = 0;
+      function paintSlider(changed) {
         let a = Math.round(Number(minIn.value));
         let b = Math.round(Number(maxIn.value));
-        // Keep thumbs from crossing: the thumb being dragged stops at the other one.
         if (a > b) {
           if (changed === 'min') a = b; else b = a;
         }
@@ -1487,7 +1934,6 @@
         const hiPct = (hi / RANGE_LAST) * 100;
         fill.style.left = loPct + '%';
         fill.style.width = Math.max(0, hiPct - loPct) + '%';
-        // Put the thumb that still has room to move on top when they meet.
         const minOnTop = lo >= RANGE_LAST - 1 || (lo === hi && lo > RANGE_LAST / 2);
         minIn.style.zIndex = minOnTop ? '4' : '3';
         maxIn.style.zIndex = minOnTop ? '3' : '4';
@@ -1497,20 +1943,25 @@
         minIn.setAttribute('aria-valuetext', Core.formatScaleValue(ulState.minWarrant));
         maxIn.setAttribute('aria-valuetext', Core.formatScaleValue(ulState.maxWarrant));
         resetBtn.hidden = !(lo > 0 || hi < RANGE_LAST);
-        applySortAndFilter();
-        if (changed !== 'init') queueAutoDeepForVisible();
+      }
+      function sync(changed) {
+        paintSlider(changed);
+        if (sliderRaf) return;
+        sliderRaf = requestAnimationFrame(() => {
+          sliderRaf = 0;
+          applySortAndFilter();
+        });
       }
 
       minIn.addEventListener('input', () => sync('min'));
       maxIn.addEventListener('input', () => sync('max'));
-      minIn.addEventListener('change', () => sync('min'));
-      maxIn.addEventListener('change', () => sync('max'));
       resetBtn.addEventListener('click', () => {
         minIn.value = '0';
         maxIn.value = String(RANGE_LAST);
-        sync('reset');
+        paintSlider('reset');
+        applySortAndFilter();
       });
-      sync('init');
+      paintSlider('init');
     }
 
 
@@ -1588,13 +2039,25 @@
     }
 
     // ---------- v1.2.0: Auto-Deep-Check hits ----------
+    function currentFilterOpts() {
+      return {
+        sortBy: ulState.sortBy,
+        minWarrant: ulState.minWarrant,
+        maxWarrant: ulState.maxWarrant,
+        hideNotWorthIt: ulState.hideNotWorthIt,
+        hideV1: ulState.hideV1,
+        okayOnly: ulState.okayOnly,
+      };
+    }
+
     function autoDeepEligible(row) {
       if (!row || row.scanning || row.deepening || row.error || !row.estimate) return false;
       if (ulState.deepTried[row.id]) return false;
-      return Core.shouldAutoDeepCheck(row.estimate, {
+      return Core.shouldAutoDeepCheckRow(row, {
         enabled: settings.autoDeepCheck && settings.fastScan,
         minWarrant: ulState.minWarrant,
         maxWarrant: ulState.maxWarrant,
+        filterOpts: currentFilterOpts(),
       });
     }
 
@@ -1606,14 +2069,14 @@
     }
 
     function queueAutoDeepForVisible() {
-      // A previous Stop only applies to that scan; a new trigger (slider / toggle) may deep-check again.
-      if (!ulState.scanning) ulState.stopRequested = false;
       ulState.rows.forEach((r) => queueAutoDeep(r));
     }
 
     async function pumpDeepQueue() {
       if (ulState.deepRunning) return;
       ulState.deepRunning = true;
+      scanAbortCheck = () => !!ulState.stopRequested;
+      updateProgressBar();
       try {
         while (ulState.deepQueue.length) {
           while (ulState.paused && !ulState.stopRequested) await sleep(250);
@@ -1627,15 +2090,20 @@
           row.deepening = true;
           renderRowBadge(row);
           try {
+            refreshRowLiveStatus(row);
+            if (ulState.stopRequested) break;
             const res = await fetchPlayerEstimate(row.id, { deep: true, domStatus: row.domStatus, forceRefresh: false, fastSkipRecentJail: false });
             row.estimate = res.estimate;
             ulState.deepDone++;
             refreshSavedIfPresent(row.id, row.estimate, row.domStatus);
           } catch (err) {
-            if (err && (err.code === 2 || err.code === 1 || err.code === 10 || err.code === 13 || err.code === 18 || err.code === 5)) {
+            if (err && err.code === 'ABORTED') {
               ulState.stopRequested = true;
               ulState.deepQueue.length = 0;
-              updateProgressBar(err.code === 5 ? 'Rate limited (code 5) — stopped.' : 'Invalid API key — check ⚙ Settings.');
+            } else if (err && Core.isFatalApiCode(err.code)) {
+              ulState.stopRequested = true;
+              ulState.deepQueue.length = 0;
+              updateProgressBar(Core.fatalApiMessage(err.code));
             }
           } finally {
             row.deepening = false;
@@ -1756,7 +2224,7 @@
 
       bar.querySelector('#twin-scan-btn').addEventListener('click', () => startBulkScan());
       bar.querySelector('#twin-pause-btn').addEventListener('click', () => {
-        if (!ulState.scanning) return;
+        if (!ulState.scanning && !ulState.deepRunning) return;
         ulState.paused = !ulState.paused;
         bar.querySelector('#twin-pause-btn').textContent = ulState.paused ? 'Resume' : 'Pause';
         updateProgressBar();
@@ -1777,7 +2245,6 @@
       bar.querySelector('#twin-auto-deep').addEventListener('change', (e) => {
         settings.autoDeepCheck = !!e.target.checked;
         store.set('twin_settings', settings);
-        if (settings.autoDeepCheck) queueAutoDeepForVisible();
       });
       bar.querySelector('#twin-saved-btn').addEventListener('click', () => {
         settings.savedOpen = !settings.savedOpen;
@@ -1811,20 +2278,24 @@
       const total = ulState.rows.length;
       const scanned = ulState.rows.filter((r) => r.estimate != null && !(r.estimate.tier === 'reset' && (r.domStatus === 'Jail' || r.domStatus === 'Federal'))).length;
       const rpm = apiQueue.currentRpm();
-      const stateLabel = ulState.scanning ? (ulState.paused ? 'Paused · ' : 'Scanning · ') : '';
+      const busy = ulState.scanning || ulState.deepRunning;
+      const stateLabel = busy ? (ulState.paused ? 'Paused · ' : (ulState.scanning ? 'Scanning · ' : 'Deep-checking · ')) : '';
       const skipped = ulState.skippedNonOkay + ulState.skippedJail;
       const eligible = Math.max(0, total - skipped);
       const skippedTxt = (ulState.skippedNonOkay ? ' · Skipped ' + ulState.skippedNonOkay + ' non-Okay' : '') + (ulState.skippedJail ? ' · Skipped ' + ulState.skippedJail + ' Jail/Fed' : '');
       const deepTxt = (ulState.deepDone ? ' · Deep-checked ' + ulState.deepDone : '') + (ulState.deepQueue.length ? ' · Deep queue ' + ulState.deepQueue.length : '');
       prog.textContent = stateLabel + 'Scanned ' + scanned + '/' + (skipped ? eligible : total) + skippedTxt + ' · ' + rpm + '/' + settings.reqPerMin + ' req/min · Cache hits: ' + ulState.cacheHits + deepTxt;
 
-      bar.querySelector('#twin-scan-btn').disabled = ulState.scanning || total === 0;
-      bar.querySelector('#twin-pause-btn').disabled = !ulState.scanning;
+      const buttons = Core.scanButtonsEnabled(ulState);
+      bar.querySelector('#twin-scan-btn').disabled = !buttons.scan || total === 0;
+      bar.querySelector('#twin-pause-btn').disabled = !buttons.pause;
       bar.querySelector('#twin-pause-btn').textContent = ulState.paused ? 'Resume' : 'Pause';
-      bar.querySelector('#twin-stop-btn').disabled = !ulState.scanning;
+      bar.querySelector('#twin-stop-btn').disabled = !buttons.stop;
 
       if (msg !== undefined) {
         bar.querySelector('#twin-api-msg').textContent = msg;
+      } else if (storageWriteFailed) {
+        bar.querySelector('#twin-api-msg').textContent = 'Storage write failed (quota). Cache or settings may not persist.';
       }
     }
 
@@ -1879,12 +2350,12 @@
             <span><strong>Category model:</strong> ${Core.formatMoney(est.mid)} (${Core.formatMoney(est.low)}–${Core.formatMoney(est.high)}) · <strong>Flat model:</strong> ${Core.formatMoney(est.flatMid)}</span>
             <span class="twin-sub">Last jail snapshot: ${escapeHtml(est.lastJailDate || 'Never/Unknown')} (${Core.formatDays(est.daysSinceJail)})</span>
           </div>
-          ${renderCategoryPills(est.byCategory, null)}
+          ${renderCategoryPills(est.byCategory, est.organizedCrimes)}
           ${est.skills ? '<div class="twin-sub" style="margin-top:4px;">Crimes 2.0 Skills:</div>' + renderSkillsSummary(est.skills) : ''}
           ${notesHtml}
           <div class="twin-row" style="margin-top:6px;">
-            ${!est.hasSkills ? '<button type="button" class="twin-btn twin-btn-sm twin-btn-primary twin-deep-btn">Deep Check (Skills + Reset Day)</button>' : ''}
-            <button type="button" class="twin-btn twin-btn-sm twin-rescan-btn">Rescan</button>
+            ${!est.hasSkills ? '<button type="button" class="twin-btn twin-btn-sm twin-btn-primary twin-deep-btn"' + ((row.scanning || row.deepening) ? ' disabled' : '') + '>Deep Check (Skills + Reset Day)</button>' : ''}
+            <button type="button" class="twin-btn twin-btn-sm twin-rescan-btn"' + ((row.scanning || row.deepening) ? ' disabled' : '') + '>Rescan</button>
           </div>
         `;
       }
@@ -1895,40 +2366,47 @@
         '<div class="twin-row-pill">' + pillHtml + deepTag + starHtml + '</div>' +
         (drawerHtml ? '<div class="twin-row-drawer' + (wasOpen ? ' twin-open' : '') + '">' + drawerHtml + '</div>' : '');
 
-      const pillEl = wrap.querySelector('.twin-row-pill');
-      const drawerEl = wrap.querySelector('.twin-row-drawer');
-      if (pillEl) {
-        pillEl.addEventListener('click', (e) => {
+    }
+
+    function bindListDelegation(listEl) {
+      if (!listEl || listEl.dataset.twinDelegated === '1') return;
+      listEl.dataset.twinDelegated = '1';
+      listEl.addEventListener('click', (e) => {
+        const li = e.target && e.target.closest ? e.target.closest('li') : null;
+        if (!li) return;
+        const link = li.querySelector('a[href*="profiles.php?XID="]');
+        const m = link && link.href ? link.href.match(/XID=(\d+)/i) : null;
+        const row = m ? ulState.rowById[m[1]] : null;
+        if (!row) return;
+        const starBtn = e.target.closest('[data-twin-star]');
+        if (starBtn) {
           e.stopPropagation();
+          e.preventDefault();
+          toggleSaveRow(row);
+          return;
+        }
+        if (e.target.closest('.twin-deep-btn')) {
+          e.stopPropagation();
+          if (row.scanning || row.deepening) return;
+          scanSingleRow(row, { deep: true, forceRefresh: false });
+          return;
+        }
+        if (e.target.closest('.twin-rescan-btn')) {
+          e.stopPropagation();
+          if (row.scanning || row.deepening) return;
+          scanSingleRow(row, { deep: true, forceRefresh: true });
+          return;
+        }
+        if (e.target.closest('.twin-row-pill')) {
+          e.stopPropagation();
+          const drawerEl = li.querySelector('.twin-row-drawer');
           if (!row.estimate && !row.scanning) {
             scanSingleRow(row, { deep: !settings.fastScan, forceRefresh: false });
           } else if (drawerEl) {
             drawerEl.classList.toggle('twin-open');
           }
-        });
-      }
-      const deepBtn = wrap.querySelector('.twin-deep-btn');
-      if (deepBtn) {
-        deepBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          scanSingleRow(row, { deep: true, forceRefresh: false });
-        });
-      }
-      const starBtn = wrap.querySelector('[data-twin-star]');
-      if (starBtn) {
-        starBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          e.preventDefault();
-          toggleSaveRow(row);
-        });
-      }
-      const rescanBtn = wrap.querySelector('.twin-rescan-btn');
-      if (rescanBtn) {
-        rescanBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          scanSingleRow(row, { deep: true, forceRefresh: true });
-        });
-      }
+        }
+      });
     }
 
     async function scanSingleRow(row, opts) {
@@ -1937,10 +2415,23 @@
         openSettingsModal();
         return;
       }
+      if (row.scanning || row.deepening) return;
+      refreshRowLiveStatus(row);
+      if (row.domStatus === 'Jail' || row.domStatus === 'Federal') {
+        renderRowBadge(row);
+        applySortAndFilter();
+        return;
+      }
       row.scanning = true;
+      row.deepening = !!opts.deep;
       row.error = null;
       renderRowBadge(row);
       try {
+        if (ulState.stopRequested) {
+          const err = new Error('Scan stopped');
+          err.code = 'ABORTED';
+          throw err;
+        }
         const res = await fetchPlayerEstimate(row.id, {
           deep: !!opts.deep,
           domStatus: row.domStatus,
@@ -1952,20 +2443,22 @@
         if (res.fromCache) ulState.cacheHits++;
         refreshSavedIfPresent(row.id, row.estimate, row.domStatus);
       } catch (err) {
-        row.error = err && err.message ? err.message : 'Scan failed';
-        if (err && (err.code === 2 || err.code === 1 || err.code === 10 || err.code === 13 || err.code === 18)) {
+        if (err && err.code === 'ABORTED') {
+          row.error = null;
+        } else {
+          row.error = err && err.message ? err.message : 'Scan failed';
+        }
+        if (err && Core.isFatalApiCode(err.code)) {
           ulState.stopRequested = true;
-          updateProgressBar('Invalid API key — check ⚙ Settings.');
-        } else if (err && err.code === 5) {
-          ulState.stopRequested = true;
-          updateProgressBar('Rate limited (code 5) — stopped scan.');
+          updateProgressBar(Core.fatalApiMessage(err.code));
         }
       } finally {
         row.scanning = false;
+        row.deepening = false;
         renderRowBadge(row);
         applySortAndFilter();
         updateProgressBar();
-        if (!opts.deep) queueAutoDeep(row);
+        if (!opts.deep && ulState.scanning && !ulState.stopRequested) queueAutoDeep(row);
       }
     }
 
@@ -1979,56 +2472,62 @@
       ulState.scanning = true;
       ulState.paused = false;
       ulState.stopRequested = false;
+      scanAbortCheck = () => !!(ulState.stopRequested);
       ulState.skippedNonOkay = 0;
       ulState.skippedJail = 0;
       ulState.deepDone = 0;
       updateProgressBar('');
 
+      ulState.rows.forEach((row) => {
+        refreshRowLiveStatus(row);
+        renderRowBadge(row);
+      });
+      applySortAndFilter();
+
       const snapshotRows = ulState.rows.slice();
-      for (let i = 0; i < snapshotRows.length; i++) {
-        if (ulState.stopRequested) break;
-        while (ulState.paused && !ulState.stopRequested) {
-          await sleep(250);
-        }
-        if (ulState.stopRequested) break;
-
-        const row = snapshotRows[i];
-        // Skip rows already scanned at the requested depth
-        if (row.estimate && (settings.fastScan || row.estimate.hasSkills || row.estimate.tier === 'v1')) {
-          continue;
-        }
-        // Pre-filter from DOM status icons BEFORE any API call (0 calls spent).
-        row.domStatus = detectRowDomStatus(row.li);
-        const decision = Core.scanSkipDecision(row.domStatus, ulState.okayOnly);
-        if (decision.skip) {
-          if (decision.markReset) {
-            ulState.skippedJail++;
-            if (!row.estimate || row.estimate.tier !== 'reset') {
-              row.estimate = Core.estimateWarrant({
-                cur: { criminaloffenses: 0 },
-                base: { criminaloffenses: 0 },
-                jailedTimestamp: Math.floor(Date.now() / 1000),
-                domStatus: row.domStatus,
-                hasV2: true,
-              });
-            }
-          } else {
-            ulState.skippedNonOkay++;
-            if (!row.estimate) row.skipped = decision.reason;
+      const workers = [];
+      let cursor = 0;
+      async function worker() {
+        while (cursor < snapshotRows.length) {
+          if (ulState.stopRequested) break;
+          while (ulState.paused && !ulState.stopRequested) {
+            await sleep(150);
           }
-          renderRowBadge(row);
-          applySortAndFilter();
-          updateProgressBar();
-          continue;
+          if (ulState.stopRequested) break;
+          const row = snapshotRows[cursor++];
+          if (!row) break;
+          refreshRowLiveStatus(row);
+          if (row.estimate && (settings.fastScan || row.estimate.hasSkills || row.estimate.tier === 'v1' || row.estimate.tier === 'reset')) {
+            if (row.estimate.tier === 'reset') {
+              ulState.skippedJail++;
+              renderRowBadge(row);
+            }
+            continue;
+          }
+          const decision = Core.scanSkipDecision(row.domStatus, ulState.okayOnly);
+          if (decision.skip) {
+            if (decision.markReset) {
+              ulState.skippedJail++;
+              refreshRowLiveStatus(row);
+            } else {
+              ulState.skippedNonOkay++;
+              if (!row.estimate) row.skipped = decision.reason;
+            }
+            renderRowBadge(row);
+            applySortAndFilter();
+            updateProgressBar();
+            continue;
+          }
+          row.skipped = null;
+          await scanSingleRow(row, { deep: !settings.fastScan, forceRefresh: false });
         }
-        row.skipped = null;
-
-        await scanSingleRow(row, { deep: !settings.fastScan, forceRefresh: false });
       }
+      const n = Math.min(MAX_CONCURRENT, Math.max(1, snapshotRows.length));
+      for (let i = 0; i < n; i++) workers.push(worker());
+      await Promise.all(workers);
 
       ulState.scanning = false;
       ulState.paused = false;
-      // Catch hits that came from cache or were scanned before the slider moved.
       if (!ulState.stopRequested) queueAutoDeepForVisible();
       updateProgressBar(ulState.stopRequested ? 'Scan stopped.' : 'Scan complete.');
     }
@@ -2048,13 +2547,26 @@
 
       ulState.applyingDom = true;
       try {
-        for (let i = 0; i < visible.length; i++) {
-          visible[i].li.classList.remove('twin-hidden-row');
-          listEl.appendChild(visible[i].li);
-        }
-        for (let i = 0; i < hidden.length; i++) {
-          hidden[i].li.classList.add('twin-hidden-row');
-          listEl.appendChild(hidden[i].li);
+        const desired = visible.concat(hidden);
+        desired.forEach((row, idx) => {
+          row.li.classList.toggle('twin-hidden-row', idx >= visible.length);
+        });
+        const currentIds = Array.from(listEl.children)
+          .filter((el) => el.tagName === 'LI')
+          .map((el) => {
+            const a = el.querySelector && el.querySelector('a[href*="profiles.php?XID="]');
+            const m = a && a.href ? a.href.match(/XID=(\d+)/i) : null;
+            return m ? m[1] : '';
+          });
+        const desiredIds = desired.map((r) => r.id);
+        const moves = Core.minimalMovePlan(currentIds.filter(Boolean), desiredIds);
+        if (!moves.length && currentIds.filter(Boolean).join() === desiredIds.join()) {
+          // already in order
+        } else {
+          for (let i = 0; i < desired.length; i++) {
+            const node = desired[i].li;
+            if (listEl.children[i] !== node) listEl.insertBefore(node, listEl.children[i] || null);
+          }
         }
       } finally {
         ulState.applyingDom = false;
@@ -2077,20 +2589,24 @@
         const m = link && link.href ? link.href.match(/XID=(\d+)/i) : null;
         if (!m) continue;
         const id = m[1];
-        const origIdx = li.dataset.twinOrigIdx != null ? Number(li.dataset.twinOrigIdx) : i;
-        li.dataset.twinOrigIdx = String(origIdx);
-        const domStatus = detectRowDomStatus(li);
-
         const prev = ulState.rowById[id];
-        let estimate = prev && prev.li === li ? prev.estimate : null;
-        if (!estimate) {
-          const cached = getCachedEntry(id);
-          if (cached && cached.raw) {
-            estimate = Core.estimateWarrant(Object.assign({}, cached.raw, { domStatus }));
-          }
-        }
+        const origIdx = prev && prev.origIdx != null
+          ? prev.origIdx
+          : (li.dataset.twinOrigIdx != null ? Number(li.dataset.twinOrigIdx) : i);
+        if (li.dataset.twinOrigIdx == null) li.dataset.twinOrigIdx = String(origIdx);
 
-        const row = { id, li, origIdx, domStatus, estimate, scanning: false, error: null, skipped: !estimate && prev && prev.li === li ? (prev.skipped || null) : null };
+        const row = {
+          id,
+          li,
+          origIdx,
+          domStatus: 'Okay',
+          estimate: prev && prev.li === li ? prev.estimate : null,
+          scanning: false,
+          deepening: false,
+          error: null,
+          skipped: prev && prev.li === li ? (prev.skipped || null) : null,
+        };
+        refreshRowLiveStatus(row);
         newRows.push(row);
         newById[id] = row;
       }
@@ -2105,58 +2621,85 @@
       renderSavedDrawer();
     }
 
+    function currentListIds(listEl) {
+      return Array.from(listEl.children)
+        .map((el) => {
+          const a = el.querySelector && el.querySelector('a[href*="profiles.php?XID="]');
+          const m = a && a.href ? a.href.match(/XID=(\d+)/i) : null;
+          return m ? m[1] : '';
+        })
+        .filter(Boolean);
+    }
+
     function attachToList() {
       const listEl = findListContainer();
       if (!listEl) return false;
       ensureControlBar(listEl);
+      bindListDelegation(listEl);
       collectRows(listEl);
+      ulState.attachedList = listEl;
 
       if (ulState.listObserver) ulState.listObserver.disconnect();
       let debounceTimer = null;
-      ulState.listObserver = new MutationObserver(() => {
+      const host = listEl.parentNode || document.body;
+      ulState.listObserver = new MutationObserver((mutations) => {
         if (ulState.applyingDom) return;
+        const live = findListContainer();
+        if (live && live !== ulState.attachedList) {
+          clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(() => attachToList(), 120);
+          return;
+        }
+        if (!live) return;
+        const relevant = mutations.some((m) => m.target === live || (live.contains && live.contains(m.target)) || m.target === host);
+        if (!relevant) return;
         clearTimeout(debounceTimer);
         debounceTimer = setTimeout(() => {
-          const currentIds = Array.from(listEl.children)
-            .map((el) => {
-              const a = el.querySelector && el.querySelector('a[href*="profiles.php?XID="]');
-              const m = a && a.href ? a.href.match(/XID=(\d+)/i) : null;
-              return m ? m[1] : '';
-            })
-            .filter(Boolean);
+          const currentIds = currentListIds(live);
           const prevIds = ulState.rows.map((r) => r.id);
           const changed = currentIds.length !== prevIds.length || currentIds.some((id) => !ulState.rowById[id]);
           if (changed) {
-            if (ulState.scanning) ulState.stopRequested = true;
-            // Clear stale origIdx so new page starts at 0..N-1
-            Array.from(listEl.children).forEach((el) => { if (el.dataset) delete el.dataset.twinOrigIdx; });
-            collectRows(listEl);
+            if (ulState.scanning || ulState.deepRunning) ulState.stopRequested = true;
+            Array.from(live.children).forEach((el) => { if (el.dataset) delete el.dataset.twinOrigIdx; });
+            ulState.rowById = {};
+            collectRows(live);
+          } else {
+            ulState.rows.forEach((row) => {
+              refreshRowLiveStatus(row);
+              renderRowBadge(row);
+            });
+            applySortAndFilter();
           }
         }, 250);
       });
-      ulState.listObserver.observe(listEl, { childList: true });
+      ulState.listObserver.observe(host, { childList: true, subtree: true });
       return true;
     }
 
-    // Wait for Torn's async UserList to render
-    let tries = 0;
-    const bootTimer = setInterval(() => {
-      tries++;
-      if (attachToList() || tries > 60) {
-        clearInterval(bootTimer);
-      }
-    }, 300);
-
-    window.addEventListener('hashchange', () => {
-      if (ulState.scanning) ulState.stopRequested = true;
+    function reloadListFromNav() {
+      if (ulState.scanning || ulState.deepRunning) ulState.stopRequested = true;
       setTimeout(() => {
         const listEl = findListContainer();
-        if (listEl) {
-          Array.from(listEl.children).forEach((el) => { if (el.dataset) delete el.dataset.twinOrigIdx; });
-          collectRows(listEl);
+        if (!listEl) {
+          attachToList();
+          return;
         }
+        Array.from(listEl.children).forEach((el) => { if (el.dataset) delete el.dataset.twinOrigIdx; });
+        ulState.rowById = {};
+        if (listEl !== ulState.attachedList) attachToList();
+        else collectRows(listEl);
       }, 600);
-    });
+    }
+
+    // Keep watching: Torn can render the list after 18s, or replace it later.
+    const bootTimer = setInterval(() => {
+      const listEl = findListContainer();
+      if (listEl && listEl !== ulState.attachedList) attachToList();
+    }, 500);
+
+    window.addEventListener('hashchange', reloadListFromNav);
+    window.addEventListener('popstate', reloadListFromNav);
+    void bootTimer;
   }
 
   // =====================================================================
@@ -2355,7 +2898,7 @@
       }
 
       try {
-        const res = await fetchPlayerEstimate(targetId, { deep: true, domStatus: 'Okay', forceRefresh });
+        const res = await fetchPlayerEstimate(targetId, { deep: true, domStatus: detectAttackDomStatus(), forceRefresh });
         const est = res.estimate;
         let text = '';
         if (est.tier === 'v1') {

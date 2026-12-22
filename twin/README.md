@@ -10,7 +10,7 @@ TWIN only displays information. It never clicks, attacks, or submits anything on
 
 ## Install
 
-- **Tampermonkey / Violentmonkey (desktop):** open the [raw script](https://raw.githubusercontent.com/patriothomeservice/Torn-scripts/main/twin.user.js) and accept the install. Updates arrive automatically from this repository. Then open Advanced Search, any player profile, or an attack page. Click **⚙ Settings** and paste your own **Public or Limited** Torn API key.
+- **Tampermonkey / Violentmonkey (desktop):** open the [raw script](https://raw.githubusercontent.com/patriothomeservice/Torn-scripts/main/twin.user.js) and accept the install. Updates arrive automatically from this repository. Then open Advanced Search, any player profile, or an attack page. Click **⚙ Settings** and paste your own **Public** Torn API key.
 - **Torn PDA (phone):** go to **Settings → Advanced Browser Settings → Manage Scripts → +**, paste `twin.user.js` (or the raw script text) and save. Leave the key field in TWIN's Settings blank. If Torn PDA fills in its API key placeholder, TWIN uses that key. Otherwise, paste a key in Settings.
 
 Your key is stored only in your browser or Torn PDA (userscript storage, or localStorage as a fallback). It is sent only to `api.torn.com`. The script has no external dependencies and loads nothing from a CDN.
@@ -46,10 +46,24 @@ The model was calibrated on 39 real warrants from saved 10★ Most Wanted report
 
 ## API usage and limits
 
-- Fast Scan: 2 calls per player. Crimes 1.0 players and Jail/Federal rows use 1 or 0 calls. Auto-Deep-Check adds 2 calls, only for hits.
+- Fast Scan: 2 calls per player. Crimes 1.0 players and Jail/Federal rows use 1 or 0 calls. Auto-Deep-Check adds 2 calls, only for hits that are still visible under the current filters.
 - Full Scan, Deep Check, profiles, and the attack page: up to 4 calls per player. Profiles add 1 call for bounties.
-- Requests go through one queue, spaced for the configured rate (45 requests/min by default, adjustable from 10 to 90). If Torn returns error code 5 (too many requests), TWIN backs off and retries. An invalid key stops the scan.
-- Results are cached locally for 6 hours by default. **Clear Cache** is in Settings.
+- Requests use a rolling 60-second window shared across tabs, with 2–3 calls in flight, capped by the configured rate (45 requests/min by default, adjustable from 10 to 90). If Torn returns error code 5, TWIN retries inside the same task with bounded backoff. Fatal API codes stop the scan.
+- The API key is sent in the `Authorization: ApiKey` header. A query-string fallback is used only if the transport rejects the header. The key is never logged.
+- Results are cached locally for 6 hours by default. Cache writes are batched. **Clear Cache** is in Settings.
+- Moving the warrant slider only filters and sorts rows already on the page. It never starts Auto-Deep-Check or clears Stop.
+
+## Torn API Terms of Service
+
+| Topic | TWIN |
+| --- | --- |
+| Data Storage | Local only (browser/Torn PDA storage for cache & saved targets) |
+| Data Sharing | Nobody |
+| Purpose | Personal use — estimating Detective Agency warrant rewards |
+| Key Storage | Stored locally only; sent only to `api.torn.com` |
+| Key Access Level | Public |
+
+The same table is shown in TWIN Settings, where the API key is entered.
 
 ## Caveats
 
@@ -60,8 +74,17 @@ The model was calibrated on 39 real warrants from saved 10★ Most Wanted report
 - Calibration used high-value listed targets ($1.5M–$10.7M). Accuracy for small warrants is unknown.
 - Status detection on the User List relies on Torn's status icons. Check it on live Torn, including touch-dragging the slider in Torn PDA.
 
+## 1.3.0 changes
+
+- Code 5 retries stay on the same request task, with timeouts on every transport.
+- Cached rows re-check live Jail/Federal status before reuse, and days-since-jail uses the current clock.
+- Stop and Pause stay available during Auto-Deep-Check and abort in-flight calls.
+- The User List re-attaches if Torn replaces the list, including after `popstate`.
+- Status detection ignores TWIN's own badges. Fast Scan cannot overwrite a Deep Check cache entry.
+- Slider drags are animation-frame batched and never trigger API calls.
+
 ## Files
 
 - `../twin.user.js`: the userscript (source of truth; the update URL points here).
 - `twin/README.md`: this documentation.
-- `twin/test-model.mjs`: Node tests for the model, filters, range slider, pre-filter, Auto-Deep-Check, and Saved Targets (`node twin/test-model.mjs` from the repository root). Calibration checks that need local research files skip cleanly when those files are absent.
+- `twin/test-model.mjs`: Node tests for the model, filters, range slider, pre-filter, Auto-Deep-Check, Saved Targets, and v1.3.0 scan/cache/rate-limit rules (`node twin/test-model.mjs` from the repository root). Calibration checks that need local research files skip cleanly when those files are absent.
