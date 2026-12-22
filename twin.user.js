@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TWIN
 // @namespace    twin
-// @version      1.4.0
-// @description  Torn Detective Agency wanted-reward estimator with Advanced Search range slider, auto-Deep-Check, Crimes 1.0 estimates, Auto-scan, and saved target list.
+// @version      1.5.0
+// @description  Torn Detective Agency wanted-reward estimator with Advanced Search range slider, auto-Deep-Check, Crimes 1.0 estimates, Auto-scan, Feedback, and Copy Diagnostics.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/patriothomeservice/Torn-scripts/main/twin.user.js
 // @downloadURL  https://raw.githubusercontent.com/patriothomeservice/Torn-scripts/main/twin.user.js
@@ -30,7 +30,7 @@
   // CORE: pure model, skill tiebreakers, filtering & sorting (Node-tested)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.4.0';
+    const VERSION = '1.5.0';
     const CAT_KEYS = [
       'vandalism',
       'theft',
@@ -629,6 +629,56 @@
       return moves;
     }
 
+    function playerIdsFromNodes(nodes) {
+      const list = Array.isArray(nodes) ? nodes : [];
+      const ids = [];
+      for (let i = 0; i < list.length; i++) {
+        if (list[i] && list[i].id) ids.push(String(list[i].id));
+      }
+      return ids;
+    }
+
+    /**
+     * Reorder only player nodes to desiredIds. Non-player children (clear lis,
+     * spacers, ads) stay in place. A second call with the same order makes 0 moves.
+     */
+    function reorderPlayerNodes(nodes, desiredIds) {
+      const list = (Array.isArray(nodes) ? nodes : []).map((n) => Object.assign({}, n));
+      const desired = (Array.isArray(desiredIds) ? desiredIds : []).map((id) => String(id));
+      let moves = 0;
+
+      function playerSlots() {
+        const slots = [];
+        for (let i = 0; i < list.length; i++) {
+          if (list[i] && list[i].id) slots.push(i);
+        }
+        return slots;
+      }
+
+      for (let slot = 0; slot < desired.length; slot++) {
+        const slots = playerSlots();
+        const want = desired[slot];
+        if (slots[slot] != null && String(list[slots[slot]].id) === want) continue;
+        const from = list.findIndex((n) => n && String(n.id) === want);
+        if (from < 0) continue;
+        const node = list.splice(from, 1)[0];
+        const slotsAfter = playerSlots();
+        let insertAt;
+        if (slot < slotsAfter.length) insertAt = slotsAfter[slot];
+        else if (slotsAfter.length) insertAt = slotsAfter[slotsAfter.length - 1] + 1;
+        else insertAt = list.length;
+        list.splice(insertAt, 0, node);
+        moves++;
+      }
+      return { nodes: list, moves };
+    }
+
+    function compareRowIds(a, b) {
+      const orig = (Number(a && a.origIdx) || 0) - (Number(b && b.origIdx) || 0);
+      if (orig) return orig;
+      return (Number(a && a.id) || 0) - (Number(b && b.id) || 0);
+    }
+
     function rowPassesFilters(row, opts) {
       const { visible } = filterAndSortRows([row], opts || {});
       return visible.length === 1;
@@ -719,37 +769,37 @@
 
       const sortBy = o.sortBy || 'original';
       const cmp = (a, b) => {
-        if (sortBy === 'original') return a.origIdx - b.origIdx;
+        if (sortBy === 'original') return compareRowIds(a, b);
         const ea = a.estimate;
         const eb = b.estimate;
         const aHas = ea && ea.mid != null && (ea.status === 'ok' || isCrimesV1Estimate(ea));
         const bHas = eb && eb.mid != null && (eb.status === 'ok' || isCrimesV1Estimate(eb));
         if (aHas && !bHas) return -1;
         if (!aHas && bHas) return 1;
-        if (!aHas && !bHas) return a.origIdx - b.origIdx;
+        if (!aHas && !bHas) return compareRowIds(a, b);
 
         if (sortBy === 'warrant_desc') {
           const diff = (eb.mid || 0) - (ea.mid || 0);
-          return diff !== 0 ? diff : a.origIdx - b.origIdx;
+          return diff !== 0 ? diff : compareRowIds(a, b);
         }
         if (sortBy === 'warrant_asc') {
           const diff = (ea.mid || 0) - (eb.mid || 0);
-          return diff !== 0 ? diff : a.origIdx - b.origIdx;
+          return diff !== 0 ? diff : compareRowIds(a, b);
         }
         if (sortBy === 'days_desc') {
           const da = ea.daysSinceJail != null ? ea.daysSinceJail : -1;
           const db = eb.daysSinceJail != null ? eb.daysSinceJail : -1;
-          return db !== da ? db - da : a.origIdx - b.origIdx;
+          return db !== da ? db - da : compareRowIds(a, b);
         }
         if (sortBy === 'offenses_desc') {
           const diff = (eb.totalOffenses || 0) - (ea.totalOffenses || 0);
-          return diff !== 0 ? diff : a.origIdx - b.origIdx;
+          return diff !== 0 ? diff : compareRowIds(a, b);
         }
-        return a.origIdx - b.origIdx;
+        return compareRowIds(a, b);
       };
 
       visible.sort(cmp);
-      hidden.sort((a, b) => a.origIdx - b.origIdx);
+      hidden.sort(compareRowIds);
 
       return { visible, hidden };
     }
@@ -993,6 +1043,183 @@
       };
     }
 
+    const DIAG_RING_MAX = 10;
+    const FEEDBACK_URL = 'https://github.com/patriothomeservice/Torn-scripts/issues/new?title=%5BTWIN%20v1.5.0%5D%20Feedback';
+
+    function jsonSafeNumber(v, fallback) {
+      if (v === Infinity || v === 'Infinity') return fallback;
+      if (v == null || v === '') return fallback;
+      const n = Number(v);
+      if (!Number.isFinite(n)) return fallback;
+      return n;
+    }
+
+    /**
+     * Redact API secrets from a string, or recursively from arrays/objects.
+     * Never returns the raw key, key= query values, or ApiKey header tokens.
+     */
+    function sanitizeDiagnosticsText(value, apiKey) {
+      if (value == null) return value;
+      if (Array.isArray(value)) {
+        return value.map((item) => sanitizeDiagnosticsText(item, apiKey));
+      }
+      if (typeof value === 'object') {
+        const out = {};
+        const keys = Object.keys(value);
+        for (let i = 0; i < keys.length; i++) {
+          out[keys[i]] = sanitizeDiagnosticsText(value[keys[i]], apiKey);
+        }
+        return out;
+      }
+      if (typeof value !== 'string') return value;
+
+      let s = value;
+      const secret = String(apiKey || '').trim();
+      if (secret) s = s.split(secret).join('[redacted]');
+      s = s.replace(/([?&])key=[^&#\s]*/gi, '$1key=[redacted]');
+      s = s.replace(/(^|[^A-Za-z0-9_])key=[^&#\s]*/gi, '$1key=[redacted]');
+      s = s.replace(/(Authorization\s*:\s*ApiKey\s+)[^\s]+/gi, '$1[redacted]');
+      s = s.replace(/\bApiKey\s+[A-Za-z0-9._~+/=-]{8,}/g, 'ApiKey [redacted]');
+      return s;
+    }
+
+    /** pathname + query with any key= parameter removed entirely. */
+    function sanitizePageLocation(pathname, search) {
+      let path = String(pathname || '');
+      let query = search == null ? '' : String(search);
+      if (!query && path.indexOf('?') >= 0) {
+        const idx = path.indexOf('?');
+        query = path.slice(idx);
+        path = path.slice(0, idx);
+      }
+      if (query.charAt(0) === '?') query = query.slice(1);
+      const kept = [];
+      if (query) {
+        const parts = query.split('&');
+        for (let i = 0; i < parts.length; i++) {
+          const part = parts[i];
+          if (!part) continue;
+          let name = part.split('=')[0] || '';
+          try { name = decodeURIComponent(name); } catch (e) { /* keep raw name */ }
+          if (String(name).toLowerCase() === 'key') continue;
+          kept.push(part);
+        }
+      }
+      return path + (kept.length ? '?' + kept.join('&') : '');
+    }
+
+    function createDiagRing(limit) {
+      const max = Math.max(1, Number(limit) || DIAG_RING_MAX);
+      const buf = [];
+      return {
+        max,
+        push(entry, apiKey) {
+          const src = entry && typeof entry === 'object' ? entry : { message: String(entry || '') };
+          const clean = {
+            time: src.time ? String(src.time) : new Date().toISOString(),
+            source: sanitizeDiagnosticsText(String(src.source || 'twin'), apiKey),
+            code: src.code == null || src.code === '' ? '' : sanitizeDiagnosticsText(String(src.code), apiKey),
+            message: sanitizeDiagnosticsText(String(src.message || ''), apiKey),
+          };
+          buf.push(clean);
+          while (buf.length > max) buf.shift();
+          return clean;
+        },
+        list() {
+          return buf.slice();
+        },
+        size() {
+          return buf.length;
+        },
+      };
+    }
+
+    function buildDiagnostics(input) {
+      const i = input && typeof input === 'object' ? input : {};
+      const envIn = i.env && typeof i.env === 'object' ? i.env : {};
+      const setIn = i.settings && typeof i.settings === 'object' ? i.settings : {};
+      const rangeIn = setIn.sliderRange && typeof setIn.sliderRange === 'object' ? setIn.sliderRange : {};
+      const domIn = i.dom && typeof i.dom === 'object' ? i.dom : {};
+      const scanIn = i.scan && typeof i.scan === 'object' ? i.scan : {};
+      const statusCounts = {};
+      if (domIn.statusCounts && typeof domIn.statusCounts === 'object') {
+        const sk = Object.keys(domIn.statusCounts);
+        for (let n = 0; n < sk.length; n++) {
+          statusCounts[sk[n]] = Number(domIn.statusCounts[sk[n]]) || 0;
+        }
+      }
+      const sample = Array.isArray(domIn.sampleRowClasses)
+        ? domIn.sampleRowClasses.map((x) => String(x))
+        : [];
+      const recent = Array.isArray(i.recentErrors) ? i.recentErrors.slice(-DIAG_RING_MAX) : [];
+      const cacheHours = setIn.cacheHours != null ? setIn.cacheHours : setIn.cacheTtlHours;
+      const maxRaw = rangeIn.maxWarrant != null ? rangeIn.maxWarrant : setIn.maxWarrant;
+      const minRaw = rangeIn.minWarrant != null ? rangeIn.minWarrant : setIn.minWarrant;
+
+      return {
+        script: 'TWIN',
+        version: VERSION,
+        timestamp: i.timestamp || new Date().toISOString(),
+        env: {
+          page: sanitizePageLocation(envIn.page || '', ''),
+          viewport: String(envIn.viewport || ''),
+          userAgent: String(envIn.userAgent || ''),
+          isPDA: !!envIn.isPDA,
+          storageBackend: envIn.storageBackend === 'GM' ? 'GM' : 'localStorage',
+          hasApiKey: !!envIn.hasApiKey,
+        },
+        settings: {
+          fastScan: !!setIn.fastScan,
+          autoScan: setIn.autoScan !== false,
+          autoDeepCheck: setIn.autoDeepCheck !== false,
+          reqPerMin: jsonSafeNumber(setIn.reqPerMin, DEFAULT_SETTINGS.reqPerMin),
+          cacheHours: jsonSafeNumber(cacheHours, DEFAULT_SETTINGS.cacheTtlHours),
+          fastSkipRecentJail: !!setIn.fastSkipRecentJail,
+          okayOnly: !!setIn.okayOnly,
+          hideNotWorthIt: !!setIn.hideNotWorthIt,
+          hideV1: !!setIn.hideV1,
+          sortBy: String(setIn.sortBy || 'original'),
+          sliderRange: {
+            minWarrant: jsonSafeNumber(minRaw, 0),
+            maxWarrant: (maxRaw === Infinity || maxRaw === 'Infinity' || maxRaw == null || maxRaw === '')
+              ? null
+              : jsonSafeNumber(maxRaw, null),
+          },
+        },
+        dom: {
+          listFound: !!domIn.listFound,
+          rowCount: Number(domIn.rowCount) || 0,
+          visibleCount: Number(domIn.visibleCount) || 0,
+          hiddenCount: Number(domIn.hiddenCount) || 0,
+          statusCounts,
+          sampleRowClasses: sample,
+        },
+        scan: {
+          scanning: !!scanIn.scanning,
+          paused: !!scanIn.paused,
+          autoStoppedForView: !!scanIn.autoStoppedForView,
+          autoPausedByHidden: !!scanIn.autoPausedByHidden,
+          deepRunning: !!scanIn.deepRunning,
+          cacheSize: Number(scanIn.cacheSize) || 0,
+          cacheHits: Number(scanIn.cacheHits) || 0,
+          savedCount: Number(scanIn.savedCount) || 0,
+          rateWindowUsed: Number(scanIn.rateWindowUsed) || 0,
+        },
+        recentErrors: recent.map((ev) => ({
+          time: ev && ev.time ? String(ev.time) : '',
+          source: ev && ev.source ? String(ev.source) : '',
+          code: ev && ev.code != null ? String(ev.code) : '',
+          message: ev && ev.message ? String(ev.message) : '',
+        })),
+      };
+    }
+
+    function formatDiagnosticsJson(input, apiKey) {
+      const built = buildDiagnostics(input);
+      const clean = sanitizeDiagnosticsText(built, apiKey);
+      return JSON.stringify(clean, null, 2);
+    }
+
     return {
       VERSION,
       AUTO_DEEP_ANY_MIN,
@@ -1022,6 +1249,13 @@
       autoScanOnManualScan,
       autoScanOnListChange,
       autoScanOnToggle,
+      DIAG_RING_MAX,
+      FEEDBACK_URL,
+      sanitizeDiagnosticsText,
+      sanitizePageLocation,
+      createDiagRing,
+      buildDiagnostics,
+      formatDiagnosticsJson,
       scanSkipDecision,
       shouldAutoDeepCheck,
       shouldAutoDeepCheckRow,
@@ -1035,6 +1269,9 @@
       rollingWindowState,
       mergeCacheEntry,
       minimalMovePlan,
+      playerIdsFromNodes,
+      reorderPlayerNodes,
+      compareRowIds,
       scanButtonsEnabled,
       runAbortableLoop,
       normalizeSavedTargets,
@@ -1228,6 +1465,18 @@
     else store.set('twin_api_key', cleaned);
   }
 
+  const diagRing = Core.createDiagRing();
+  let liveUserListState = null;
+
+  function recordDiagEvent(source, code, message) {
+    diagRing.push({
+      time: new Date().toISOString(),
+      source: source || 'twin',
+      code: code == null ? '' : code,
+      message: message == null ? '' : String(message),
+    }, getApiKey());
+  }
+
   function withTimeout(promise, timeoutMs, label) {
     let timer;
     const timeout = new Promise((_, reject) => {
@@ -1409,6 +1658,7 @@
         if (code === 5) this.backoffUntil = Date.now() + 15000;
         const err = new Error(Core.isFatalApiCode(code) ? Core.fatalApiMessage(code) : ('Torn API error ' + code + ': ' + msg));
         err.code = code;
+        recordDiagEvent('api', code, err.message);
         throw err;
       }
       return data;
@@ -1676,6 +1926,10 @@
 .twin-btn-danger { background: #991b1b; border-color: #b91c1c; color: #fff; }
 .twin-btn-danger:hover { background: #7f1d1d; }
 .twin-btn-sm { padding: 2px 7px; font-size: 11px; }
+a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
+.twin-support { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.twin-diag-status { color: #fca5a5; font-size: 11px; line-height: 1.2; }
+.twin-diag-status[hidden] { display: none; }
 .twin-select, .twin-input {
   background: #141619;
   color: #e4e6eb;
@@ -2007,6 +2261,9 @@
           <tr><th>Key Storage</th><td>Stored locally only; sent only to api.torn.com</td></tr>
           <tr><th>Key Access Level</th><td>Public</td></tr>
         </table>
+        <div class="twin-row" style="margin: 4px 0 8px;">
+          ${supportButtonsHtml()}
+        </div>
         <div class="twin-modal-actions">
           <button type="button" class="twin-btn twin-btn-danger" id="twin-clear-cache">Clear Cache</button>
           <button type="button" class="twin-btn" id="twin-cancel-settings">Cancel</button>
@@ -2016,6 +2273,7 @@
     `;
 
     document.body.appendChild(backdrop);
+    bindSupportButtons(backdrop);
 
     backdrop.addEventListener('click', (e) => {
       if (e.target === backdrop) backdrop.remove();
@@ -2065,6 +2323,194 @@
     const setCb = document.getElementById('twin-auto-scan-settings');
     if (setCb) setCb.checked = settings.autoScan;
     autoScanSettingListeners.forEach((fn) => { try { fn(settings.autoScan); } catch (e) { /* ignore */ } });
+  }
+
+  function supportButtonsHtml() {
+    return (
+      '<span class="twin-support">' +
+        '<a class="twin-btn twin-btn-sm" href="' + Core.FEEDBACK_URL + '" target="_blank" rel="noopener noreferrer" title="Open a GitHub issue for TWIN feedback">Feedback</a>' +
+        '<button type="button" class="twin-btn twin-btn-sm twin-copy-diag" title="Copy a sanitized diagnostics snapshot">Copy Diag</button>' +
+        '<span class="twin-diag-status" hidden></span>' +
+      '</span>'
+    );
+  }
+
+  function collectDomSnapshot() {
+    const listEl = document.querySelector('ul.user-info-list-wrap');
+    const rows = liveUserListState && Array.isArray(liveUserListState.rows) ? liveUserListState.rows : [];
+    const statusCounts = {};
+    let visibleCount = 0;
+    let hiddenCount = 0;
+    let rowCount = 0;
+    if (rows.length) {
+      rowCount = rows.length;
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        const st = row.domStatus || 'Okay';
+        statusCounts[st] = (statusCounts[st] || 0) + 1;
+        if (row.li && row.li.classList && row.li.classList.contains('twin-hidden-row')) hiddenCount++;
+        else visibleCount++;
+      }
+    } else if (listEl) {
+      const lis = Array.from(listEl.children).filter((el) => el.tagName === 'LI');
+      rowCount = lis.length;
+      for (let i = 0; i < lis.length; i++) {
+        const li = lis[i];
+        const hidden = li.classList.contains('twin-hidden-row');
+        if (hidden) hiddenCount++;
+        else visibleCount++;
+        const st = detectRowDomStatus(li);
+        statusCounts[st] = (statusCounts[st] || 0) + 1;
+      }
+    }
+    const first = listEl ? listEl.querySelector('li') : null;
+    const sampleRowClasses = [];
+    if (first) {
+      sampleRowClasses.push(String(first.tagName || 'LI').toLowerCase());
+      String(first.className || '').trim().split(/\s+/).filter(Boolean).forEach((c) => sampleRowClasses.push(c));
+    }
+    return {
+      listFound: !!listEl,
+      rowCount,
+      visibleCount,
+      hiddenCount,
+      statusCounts,
+      sampleRowClasses,
+    };
+  }
+
+  function collectDiagnosticsInput() {
+    const ul = liveUserListState;
+    const maxWarrant = ul ? ul.maxWarrant : Infinity;
+    return {
+      timestamp: new Date().toISOString(),
+      env: {
+        page: Core.sanitizePageLocation(window.location.pathname, window.location.search),
+        viewport: String(window.innerWidth || 0) + 'x' + String(window.innerHeight || 0),
+        userAgent: String(navigator.userAgent || ''),
+        isPDA: !!(pdaGet || pdaKeyAvailable),
+        storageBackend: hasGM ? 'GM' : 'localStorage',
+        hasApiKey: !!getApiKey(),
+      },
+      settings: {
+        fastScan: settings.fastScan,
+        autoScan: settings.autoScan,
+        autoDeepCheck: settings.autoDeepCheck,
+        reqPerMin: settings.reqPerMin,
+        cacheHours: settings.cacheTtlHours,
+        fastSkipRecentJail: settings.fastSkipRecentJail,
+        okayOnly: ul ? !!ul.okayOnly : false,
+        hideNotWorthIt: ul ? !!ul.hideNotWorthIt : false,
+        hideV1: ul ? !!ul.hideV1 : false,
+        sortBy: ul ? ul.sortBy : 'original',
+        sliderRange: {
+          minWarrant: ul ? ul.minWarrant : 0,
+          maxWarrant: maxWarrant,
+        },
+      },
+      dom: collectDomSnapshot(),
+      scan: {
+        scanning: !!(ul && ul.scanning),
+        paused: !!(ul && ul.paused),
+        autoStoppedForView: !!(ul && ul.autoStoppedForView),
+        autoPausedByHidden: !!(ul && ul.autoPausedByHidden),
+        deepRunning: !!(ul && ul.deepRunning),
+        cacheSize: Object.keys(cacheMap).length,
+        cacheHits: ul ? ul.cacheHits : 0,
+        savedCount: savedTargets.length,
+        rateWindowUsed: apiQueue.currentRpm(),
+      },
+      recentErrors: diagRing.list(),
+    };
+  }
+
+  function copyTextWithFallback(text) {
+    const value = String(text == null ? '' : text);
+    const tryClipboard = (navigator.clipboard && typeof navigator.clipboard.writeText === 'function')
+      ? navigator.clipboard.writeText(value).then(() => true).catch(() => false)
+      : Promise.resolve(false);
+
+    return tryClipboard.then((ok) => {
+      if (ok) return true;
+      let ta = null;
+      try {
+        ta = document.createElement('textarea');
+        ta.value = value;
+        ta.setAttribute('readonly', '');
+        ta.setAttribute('aria-hidden', 'true');
+        ta.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        ta.setSelectionRange(0, value.length);
+        const copied = document.execCommand('copy');
+        return !!copied;
+      } catch (e) {
+        return false;
+      } finally {
+        if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+      }
+    });
+  }
+
+  function flashCopied(btn) {
+    if (!btn) return;
+    const original = btn.getAttribute('data-twin-label') || btn.textContent || 'Copy Diag';
+    btn.setAttribute('data-twin-label', original);
+    btn.textContent = 'Copied!';
+    if (btn._twinCopyTimer) clearTimeout(btn._twinCopyTimer);
+    btn._twinCopyTimer = setTimeout(() => {
+      btn.textContent = original;
+      btn._twinCopyTimer = null;
+    }, 2000);
+  }
+
+  function showCopyFailure(statusEl) {
+    if (!statusEl) return;
+    statusEl.hidden = false;
+    statusEl.textContent = 'Copy failed';
+    if (statusEl._twinStatusTimer) clearTimeout(statusEl._twinStatusTimer);
+    statusEl._twinStatusTimer = setTimeout(() => {
+      statusEl.hidden = true;
+      statusEl.textContent = '';
+      statusEl._twinStatusTimer = null;
+    }, 2500);
+  }
+
+  async function copyDiagnostics(btn, statusEl) {
+    if (statusEl) {
+      statusEl.hidden = true;
+      statusEl.textContent = '';
+    }
+    let json = '';
+    try {
+      json = Core.formatDiagnosticsJson(collectDiagnosticsInput(), getApiKey());
+    } catch (e) {
+      recordDiagEvent('diag', 'BUILD', e && e.message ? e.message : 'Failed to build diagnostics');
+      showCopyFailure(statusEl);
+      return;
+    }
+    const ok = await copyTextWithFallback(json);
+    if (ok) flashCopied(btn);
+    else showCopyFailure(statusEl);
+  }
+
+  function bindSupportButtons(root) {
+    if (!root) return;
+    const wraps = root.classList && root.classList.contains('twin-support')
+      ? [root]
+      : Array.from(root.querySelectorAll('.twin-support'));
+    wraps.forEach((wrap) => {
+      const btn = wrap.querySelector('.twin-copy-diag');
+      const statusEl = wrap.querySelector('.twin-diag-status');
+      if (!btn || btn.getAttribute('data-twin-bound') === '1') return;
+      btn.setAttribute('data-twin-bound', '1');
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        copyDiagnostics(btn, statusEl);
+      });
+    });
   }
 
   if (typeof GM_registerMenuCommand === 'function') {
@@ -2241,7 +2687,11 @@
       hideV1: false,
       okayOnly: false,
       listObserver: null,
+      parentObserver: null,
       applyingDom: false,
+      twinDomWriteDepth: 0,
+      sortTimer: null,
+      lastScanSortAt: 0,
       skippedNonOkay: 0,
       skippedJail: 0,
       deepQueue: [],
@@ -2256,6 +2706,7 @@
       autoScanTimer: null,
       viewIdKey: '',
     };
+    liveUserListState = ulState;
 
     function bindRangeSlider(bar) {
       const minIn = bar.querySelector('#twin-range-min');
@@ -2453,13 +2904,14 @@
           } finally {
             row.deepening = false;
             renderRowBadge(row);
-            applySortAndFilter();
+            requestSortAndFilter();
             updateProgressBar();
           }
         }
       } finally {
         ulState.deepRunning = false;
         if (!ulState.scanning) ulState.autoStarted = false;
+        flushSortAndFilter();
       }
     }
 
@@ -2480,6 +2932,7 @@
             <span class="twin-sub" id="twin-progress">Ready</span>
           </div>
           <div class="twin-row" style="gap:6px;">
+            ${supportButtonsHtml()}
             <button type="button" class="twin-btn twin-btn-sm" id="twin-settings-btn" title="Settings">⚙ Settings</button>
             <button type="button" class="twin-btn twin-btn-sm" id="twin-collapse-btn" title="Collapse/Expand">${settings.barCollapsed ? '▸' : '▾'}</button>
           </div>
@@ -2544,6 +2997,7 @@
 
       const anchor = listEl.parentNode;
       if (anchor) anchor.insertBefore(bar, listEl);
+      bindSupportButtons(bar);
 
       // Bind toolbar events
       bar.querySelector('#twin-collapse-btn').addEventListener('click', () => {
@@ -2672,6 +3126,8 @@
     }
 
     function renderRowBadge(row) {
+      beginTwinDomWrite();
+      try {
       let wrap = row.li.querySelector('.twin-row-wrap');
       if (!wrap) {
         wrap = document.createElement('div');
@@ -2749,10 +3205,15 @@
 
       const starHtml = est && !row.scanning ? starButtonHtml(row.id) : '';
       const deepTag = row.deepening ? '<span class="twin-row-deepening">Deep-checking…</span>' : '';
-      wrap.innerHTML =
+      const html =
         '<div class="twin-row-pill">' + pillHtml + deepTag + starHtml + '</div>' +
         (drawerHtml ? '<div class="twin-row-drawer' + (wasOpen ? ' twin-open' : '') + '">' + drawerHtml + '</div>' : '');
-
+      if (wrap.getAttribute('data-twin-html') === html) return;
+      wrap.setAttribute('data-twin-html', html);
+      wrap.innerHTML = html;
+      } finally {
+        endTwinDomWrite();
+      }
     }
 
     function bindListDelegation(listEl) {
@@ -2806,7 +3267,7 @@
       refreshRowLiveStatus(row);
       if (row.domStatus === 'Jail' || row.domStatus === 'Federal') {
         renderRowBadge(row);
-        applySortAndFilter();
+        requestSortAndFilter();
         return;
       }
       row.scanning = true;
@@ -2835,6 +3296,7 @@
           row.error = null;
         } else {
           row.error = err && err.message ? err.message : 'Scan failed';
+          recordDiagEvent('scan', err && err.code, row.error);
         }
         if (err && Core.isFatalApiCode(err.code)) {
           ulState.stopRequested = true;
@@ -2844,7 +3306,7 @@
         row.scanning = false;
         row.deepening = false;
         renderRowBadge(row);
-        applySortAndFilter();
+        requestSortAndFilter();
         updateProgressBar();
         if (!opts.deep && ulState.scanning && !ulState.stopRequested) queueAutoDeep(row);
       }
@@ -2876,6 +3338,7 @@
       ulState.autoStarted = auto;
       ulState.paused = false;
       ulState.stopRequested = false;
+      ulState.lastScanSortAt = Date.now();
       ulState.autoScanPending = false;
       scanAbortCheck = () => !!(ulState.stopRequested);
       ulState.skippedNonOkay = 0;
@@ -2919,7 +3382,7 @@
               if (!row.estimate) row.skipped = decision.reason;
             }
             renderRowBadge(row);
-            applySortAndFilter();
+            requestSortAndFilter();
             updateProgressBar();
             continue;
           }
@@ -2935,7 +3398,83 @@
       ulState.paused = false;
       if (!ulState.stopRequested) queueAutoDeepForVisible();
       if (!ulState.deepRunning && !ulState.deepQueue.length) ulState.autoStarted = false;
+      flushSortAndFilter();
       updateProgressBar(ulState.stopRequested ? 'Scan stopped.' : (auto ? 'Auto-scan complete.' : 'Scan complete.'));
+    }
+
+    const SCAN_RESORT_MS = 1100;
+
+    function beginTwinDomWrite() {
+      ulState.twinDomWriteDepth++;
+      if (ulState.twinDomWriteDepth > 1) return;
+      ulState.applyingDom = true;
+      if (ulState.listObserver) ulState.listObserver.disconnect();
+      if (ulState.parentObserver) ulState.parentObserver.disconnect();
+    }
+
+    function endTwinDomWrite() {
+      ulState.twinDomWriteDepth = Math.max(0, ulState.twinDomWriteDepth - 1);
+      if (ulState.twinDomWriteDepth > 0) return;
+      const listEl = ulState.attachedList || findListContainer();
+      const host = (listEl && listEl.parentNode) || document.body;
+      if (ulState.listObserver) {
+        ulState.listObserver.takeRecords();
+        if (listEl) ulState.listObserver.observe(listEl, { childList: true, subtree: true });
+        ulState.listObserver.takeRecords();
+      }
+      if (ulState.parentObserver) {
+        ulState.parentObserver.takeRecords();
+        ulState.parentObserver.observe(host, { childList: true });
+        ulState.parentObserver.takeRecords();
+      }
+      ulState.applyingDom = false;
+    }
+
+    function playerListItems(listEl) {
+      return Array.from(listEl.children).filter((el) => (
+        el.tagName === 'LI' && el.querySelector && el.querySelector('a[href*="profiles.php?XID="]')
+      ));
+    }
+
+    function applyPlayerDomOrder(listEl, desiredRows) {
+      let moves = 0;
+      for (let slot = 0; slot < desiredRows.length; slot++) {
+        const players = playerListItems(listEl);
+        const node = desiredRows[slot] && desiredRows[slot].li;
+        if (!node) continue;
+        if (players[slot] === node) continue;
+        const anchor = players[slot] || null;
+        if (anchor) listEl.insertBefore(node, anchor);
+        else {
+          const last = players[players.length - 1];
+          if (last && last.nextSibling) listEl.insertBefore(node, last.nextSibling);
+          else listEl.appendChild(node);
+        }
+        moves++;
+      }
+      return moves;
+    }
+
+    function requestSortAndFilter(opts) {
+      const immediate = !!(opts && opts.immediate) || !(ulState.scanning || ulState.deepRunning);
+      if (immediate) {
+        flushSortAndFilter();
+        return;
+      }
+      if (ulState.sortTimer) return;
+      const wait = Math.max(0, SCAN_RESORT_MS - (Date.now() - (ulState.lastScanSortAt || 0)));
+      ulState.sortTimer = setTimeout(() => {
+        ulState.sortTimer = null;
+        applySortAndFilter();
+      }, wait);
+    }
+
+    function flushSortAndFilter() {
+      if (ulState.sortTimer) {
+        clearTimeout(ulState.sortTimer);
+        ulState.sortTimer = null;
+      }
+      applySortAndFilter();
     }
 
     function applySortAndFilter() {
@@ -2951,31 +3490,16 @@
         okayOnly: ulState.okayOnly,
       });
 
-      ulState.applyingDom = true;
+      beginTwinDomWrite();
       try {
         const desired = visible.concat(hidden);
         desired.forEach((row, idx) => {
           row.li.classList.toggle('twin-hidden-row', idx >= visible.length);
         });
-        const currentIds = Array.from(listEl.children)
-          .filter((el) => el.tagName === 'LI')
-          .map((el) => {
-            const a = el.querySelector && el.querySelector('a[href*="profiles.php?XID="]');
-            const m = a && a.href ? a.href.match(/XID=(\d+)/i) : null;
-            return m ? m[1] : '';
-          });
-        const desiredIds = desired.map((r) => r.id);
-        const moves = Core.minimalMovePlan(currentIds.filter(Boolean), desiredIds);
-        if (!moves.length && currentIds.filter(Boolean).join() === desiredIds.join()) {
-          // already in order
-        } else {
-          for (let i = 0; i < desired.length; i++) {
-            const node = desired[i].li;
-            if (listEl.children[i] !== node) listEl.insertBefore(node, listEl.children[i] || null);
-          }
-        }
+        applyPlayerDomOrder(listEl, desired);
+        ulState.lastScanSortAt = Date.now();
       } finally {
-        ulState.applyingDom = false;
+        endTwinDomWrite();
       }
 
       const showingEl = document.getElementById('twin-showing');
@@ -2996,10 +3520,13 @@
         if (!m) continue;
         const id = m[1];
         const prev = ulState.rowById[id];
-        const origIdx = prev && prev.origIdx != null
-          ? prev.origIdx
-          : (li.dataset.twinOrigIdx != null ? Number(li.dataset.twinOrigIdx) : i);
-        if (li.dataset.twinOrigIdx == null) li.dataset.twinOrigIdx = String(origIdx);
+        let origIdx;
+        if (prev && prev.origIdx != null) origIdx = prev.origIdx;
+        else if (li.dataset.twinOrigIdx != null && li.dataset.twinOrigIdx !== '') origIdx = Number(li.dataset.twinOrigIdx);
+        else origIdx = i;
+        if (li.dataset.twinOrigIdx == null || li.dataset.twinOrigIdx === '') {
+          li.dataset.twinOrigIdx = String(origIdx);
+        }
 
         const row = {
           id,
@@ -3019,8 +3546,13 @@
 
       ulState.rows = newRows;
       ulState.rowById = newById;
-      for (let i = 0; i < newRows.length; i++) {
-        renderRowBadge(newRows[i]);
+      beginTwinDomWrite();
+      try {
+        for (let i = 0; i < newRows.length; i++) {
+          renderRowBadge(newRows[i]);
+        }
+      } finally {
+        endTwinDomWrite();
       }
       applySortAndFilter();
       updateProgressBar();
@@ -3071,13 +3603,32 @@
     }
 
     function currentListIds(listEl) {
-      return Array.from(listEl.children)
+      return playerListItems(listEl)
         .map((el) => {
           const a = el.querySelector && el.querySelector('a[href*="profiles.php?XID="]');
           const m = a && a.href ? a.href.match(/XID=(\d+)/i) : null;
           return m ? m[1] : '';
         })
         .filter(Boolean);
+    }
+
+    function isTwinOnlyMutation(mutation) {
+      const target = mutation && mutation.target;
+      if (target && target.closest && target.closest('[class*="twin-"]')) return true;
+      if (target && target.classList && (
+        target.classList.contains('twin-row-wrap') ||
+        target.classList.contains('twin-row-pill') ||
+        target.classList.contains('twin-row-drawer')
+      )) return true;
+      const nodes = [];
+      if (mutation.addedNodes) Array.prototype.push.apply(nodes, mutation.addedNodes);
+      if (mutation.removedNodes) Array.prototype.push.apply(nodes, mutation.removedNodes);
+      if (!nodes.length) return false;
+      return nodes.every((n) => {
+        if (!n || n.nodeType !== 1) return true;
+        const cls = String(n.className || '');
+        return cls.indexOf('twin-') >= 0;
+      });
     }
 
     function attachToList() {
@@ -3089,21 +3640,20 @@
       ulState.attachedList = listEl;
 
       if (ulState.listObserver) ulState.listObserver.disconnect();
+      if (ulState.parentObserver) ulState.parentObserver.disconnect();
       let debounceTimer = null;
       const host = listEl.parentNode || document.body;
-      ulState.listObserver = new MutationObserver((mutations) => {
-        if (ulState.applyingDom) return;
-        const live = findListContainer();
-        if (live && live !== ulState.attachedList) {
-          clearTimeout(debounceTimer);
-          debounceTimer = setTimeout(() => attachToList(), 120);
-          return;
-        }
-        if (!live) return;
-        const relevant = mutations.some((m) => m.target === live || (live.contains && live.contains(m.target)) || m.target === host);
-        if (!relevant) return;
+
+      function scheduleListRefresh() {
         clearTimeout(debounceTimer);
         debounceTimer = setTimeout(() => {
+          if (ulState.applyingDom) return;
+          const live = findListContainer();
+          if (!live) return;
+          if (live !== ulState.attachedList) {
+            attachToList();
+            return;
+          }
           const currentIds = currentListIds(live);
           const prevIds = ulState.rows.map((r) => r.id);
           const changed = currentIds.length !== prevIds.length || currentIds.some((id) => !ulState.rowById[id]);
@@ -3117,11 +3667,34 @@
               refreshRowLiveStatus(row);
               renderRowBadge(row);
             });
-            applySortAndFilter();
+            requestSortAndFilter();
           }
         }, 250);
+      }
+
+      ulState.listObserver = new MutationObserver((mutations) => {
+        if (ulState.applyingDom) return;
+        const live = findListContainer();
+        if (!live) return;
+        const relevant = mutations.some((m) => !isTwinOnlyMutation(m) && (m.target === live || (live.contains && live.contains(m.target))));
+        if (!relevant) return;
+        scheduleListRefresh();
       });
-      ulState.listObserver.observe(host, { childList: true, subtree: true });
+      ulState.parentObserver = new MutationObserver((mutations) => {
+        if (ulState.applyingDom) return;
+        const live = findListContainer();
+        if (live && live !== ulState.attachedList) {
+          clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(() => attachToList(), 120);
+          return;
+        }
+        if (!live) return;
+        const relevant = mutations.some((m) => !isTwinOnlyMutation(m) && (m.target === host || m.target === live));
+        if (!relevant) return;
+        scheduleListRefresh();
+      });
+      ulState.listObserver.observe(listEl, { childList: true, subtree: true });
+      ulState.parentObserver.observe(host, { childList: true });
       return true;
     }
 
@@ -3245,6 +3818,7 @@
           </div>
           <div class="twin-row" style="gap:6px;">
             <span class="twin-elig" title="Hidden Torn eligibility check still decides whether Arrest appears">Eligibility hidden</span>
+            ${supportButtonsHtml()}
             <button type="button" class="twin-star" id="twin-prof-star" data-twin-star="${playerId}" title="Save to Saved Targets" hidden>☆</button>
             <button type="button" class="twin-btn twin-btn-sm" id="twin-prof-refresh">Refresh</button>
             <button type="button" class="twin-btn twin-btn-sm" id="twin-prof-settings">⚙</button>
@@ -3255,6 +3829,7 @@
         </div>
       `;
       host.insertBefore(card, host.firstChild);
+      bindSupportButtons(card);
 
       card.querySelector('#twin-prof-refresh').addEventListener('click', () => loadProfileData(true));
       card.querySelector('#twin-prof-star').addEventListener('click', () => {
@@ -3347,8 +3922,10 @@
 
         body.innerHTML = html;
       } catch (err) {
+        const msg = err && err.message ? err.message : 'Failed to load estimate';
+        recordDiagEvent('profile', err && err.code, msg);
         tierSlot.innerHTML = tierBadgeHtml('reset', 'Error');
-        body.innerHTML = '<div class="twin-sub" style="color:#fca5a5;">' + escapeHtml(err && err.message ? err.message : 'Failed to load estimate') + '</div>';
+        body.innerHTML = '<div class="twin-sub" style="color:#fca5a5;">' + escapeHtml(msg) + '</div>';
       }
     }
 
@@ -3389,7 +3966,9 @@
       if (!getApiKey()) {
         banner.innerHTML = tierBadgeHtml('unscanned', 'TWIN') +
           '<span class="twin-sub">Set Torn API key in ⚙ Settings</span>' +
+          supportButtonsHtml() +
           '<button type="button" class="twin-btn twin-btn-sm" id="twin-atk-settings" style="margin-left:auto;">⚙</button>';
+        bindSupportButtons(banner);
         banner.querySelector('#twin-atk-settings').addEventListener('click', () => openSettingsModal(() => loadAttackData(false)));
         return;
       }
@@ -3412,15 +3991,21 @@
           (Core.isCrimesV1Estimate(est) ? c10MarkerHtml() : '') +
           '<span>' + text + '</span>' +
           '<span class="twin-elig" title="Hidden Torn eligibility check still decides whether Arrest appears">Eligibility hidden</span>' +
+          supportButtonsHtml() +
           '<button type="button" class="twin-btn twin-btn-sm" id="twin-atk-refresh" title="Refresh">↻</button>' +
           '<button type="button" class="twin-btn twin-btn-sm" id="twin-atk-settings" title="Settings">⚙</button>';
 
+        bindSupportButtons(banner);
         banner.querySelector('#twin-atk-refresh').addEventListener('click', () => loadAttackData(true));
         banner.querySelector('#twin-atk-settings').addEventListener('click', () => openSettingsModal(() => loadAttackData(false)));
       } catch (err) {
+        const msg = err && err.message ? err.message : 'Error';
+        recordDiagEvent('attack', err && err.code, msg);
         banner.innerHTML = tierBadgeHtml('reset', 'TWIN Error') +
-          '<span class="twin-sub">' + escapeHtml(err && err.message ? err.message : 'Error') + '</span>' +
+          '<span class="twin-sub">' + escapeHtml(msg) + '</span>' +
+          supportButtonsHtml() +
           '<button type="button" class="twin-btn twin-btn-sm" id="twin-atk-settings" style="margin-left:auto;">⚙</button>';
+        bindSupportButtons(banner);
         banner.querySelector('#twin-atk-settings').addEventListener('click', () => openSettingsModal(() => loadAttackData(false)));
       }
     }
