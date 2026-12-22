@@ -301,8 +301,8 @@ test('Slider scale includes $500k, $750k, $1M, $2M and labels read correctly', (
 
 
 // ---------- TWIN v1.2.0 ----------
-test('TWIN version is 1.5.0', () => {
-  assert.equal(Core.VERSION, '1.5.0');
+test('TWIN version is 1.5.1', () => {
+  assert.equal(Core.VERSION, '1.5.1');
 });
 test('mergeSettings defaults autoScan on and keeps an explicit off', () => {
   assert.equal(Core.mergeSettings(null).autoScan, true);
@@ -872,10 +872,23 @@ test('Turning Auto-scan off stops an auto-started scan and starts nothing new', 
   assert.equal(Core.autoScanOnAttach({ isUserList: true, autoScan: false, hasKey: true, hidden: false }).start, false);
 });
 
-// ---------- TWIN v1.5.0: Feedback & Copy Diagnostics ----------
+// ---------- TWIN v1.5.1: Feedback mail & Copy Diagnostics ----------
+test('Feedback opens Torn mail compose to OGChigs [2133812]', () => {
+  assert.equal(Core.VERSION, '1.5.1');
+  assert.equal(Core.FEEDBACK_XID, '2133812');
+  assert.equal(Core.FEEDBACK_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
+
+  const src = fs.readFileSync(new URL('../twin.user.js', import.meta.url), 'utf8');
+  assert.match(src, /@version\s+1\.5\.1/);
+  assert.match(src, /class="twin-btn twin-btn-sm twin-feedback"/);
+  assert.match(src, /href="' \+ Core\.FEEDBACK_URL \+ '" target="_blank" rel="noopener noreferrer"/);
+  assert.match(src, /Diag copied!/);
+  assert.equal(src.includes('github.com/patriothomeservice/Torn-scripts/issues/new'), false);
+});
+
 test('Diagnostics JSON includes the required structure and fields', () => {
-  assert.equal(Core.VERSION, '1.5.0');
-  assert.equal(Core.FEEDBACK_URL, 'https://github.com/patriothomeservice/Torn-scripts/issues/new?title=%5BTWIN%20v1.5.0%5D%20Feedback');
+  assert.equal(Core.VERSION, '1.5.1');
+  assert.equal(Core.FEEDBACK_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
 
   const json = Core.formatDiagnosticsJson({
     timestamp: '2026-12-22T18:00:00.000Z',
@@ -924,7 +937,7 @@ test('Diagnostics JSON includes the required structure and fields', () => {
 
   const obj = JSON.parse(json);
   assert.equal(obj.script, 'TWIN');
-  assert.equal(obj.version, '1.5.0');
+  assert.equal(obj.version, '1.5.1');
   assert.equal(obj.timestamp, '2026-12-22T18:00:00.000Z');
   assert.equal(obj.env.page, '/page.php?sid=UserList&sid=UserList');
   assert.equal(obj.env.viewport, '390x844');

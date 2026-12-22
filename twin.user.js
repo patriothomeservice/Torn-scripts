@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TWIN
 // @namespace    twin
-// @version      1.5.0
+// @version      1.5.1
 // @description  Torn Detective Agency wanted-reward estimator with Advanced Search range slider, auto-Deep-Check, Crimes 1.0 estimates, Auto-scan, Feedback, and Copy Diagnostics.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/patriothomeservice/Torn-scripts/main/twin.user.js
@@ -30,7 +30,7 @@
   // CORE: pure model, skill tiebreakers, filtering & sorting (Node-tested)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.5.0';
+    const VERSION = '1.5.1';
     const CAT_KEYS = [
       'vandalism',
       'theft',
@@ -1044,7 +1044,8 @@
     }
 
     const DIAG_RING_MAX = 10;
-    const FEEDBACK_URL = 'https://github.com/patriothomeservice/Torn-scripts/issues/new?title=%5BTWIN%20v1.5.0%5D%20Feedback';
+    const FEEDBACK_XID = '2133812';
+    const FEEDBACK_URL = 'https://www.torn.com/messages.php#/p=compose&XID=2133812';
 
     function jsonSafeNumber(v, fallback) {
       if (v === Infinity || v === 'Infinity') return fallback;
@@ -1250,6 +1251,7 @@
       autoScanOnListChange,
       autoScanOnToggle,
       DIAG_RING_MAX,
+      FEEDBACK_XID,
       FEEDBACK_URL,
       sanitizeDiagnosticsText,
       sanitizePageLocation,
@@ -2328,7 +2330,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
   function supportButtonsHtml() {
     return (
       '<span class="twin-support">' +
-        '<a class="twin-btn twin-btn-sm" href="' + Core.FEEDBACK_URL + '" target="_blank" rel="noopener noreferrer" title="Open a GitHub issue for TWIN feedback">Feedback</a>' +
+        '<a class="twin-btn twin-btn-sm twin-feedback" href="' + Core.FEEDBACK_URL + '" target="_blank" rel="noopener noreferrer" title="Copy diagnostics and open Torn mail to OGChigs [2133812]">Feedback</a>' +
         '<button type="button" class="twin-btn twin-btn-sm twin-copy-diag" title="Copy a sanitized diagnostics snapshot">Copy Diag</button>' +
         '<span class="twin-diag-status" hidden></span>' +
       '</span>'
@@ -2424,6 +2426,27 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
     };
   }
 
+  function copyTextExecCommand(text) {
+    const value = String(text == null ? '' : text);
+    let ta = null;
+    try {
+      ta = document.createElement('textarea');
+      ta.value = value;
+      ta.setAttribute('readonly', '');
+      ta.setAttribute('aria-hidden', 'true');
+      ta.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, value.length);
+      return !!document.execCommand('copy');
+    } catch (e) {
+      return false;
+    } finally {
+      if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+    }
+  }
+
   function copyTextWithFallback(text) {
     const value = String(text == null ? '' : text);
     const tryClipboard = (navigator.clipboard && typeof navigator.clipboard.writeText === 'function')
@@ -2432,32 +2455,15 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
 
     return tryClipboard.then((ok) => {
       if (ok) return true;
-      let ta = null;
-      try {
-        ta = document.createElement('textarea');
-        ta.value = value;
-        ta.setAttribute('readonly', '');
-        ta.setAttribute('aria-hidden', 'true');
-        ta.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;';
-        document.body.appendChild(ta);
-        ta.focus();
-        ta.select();
-        ta.setSelectionRange(0, value.length);
-        const copied = document.execCommand('copy');
-        return !!copied;
-      } catch (e) {
-        return false;
-      } finally {
-        if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
-      }
+      return copyTextExecCommand(value);
     });
   }
 
-  function flashCopied(btn) {
+  function flashCopied(btn, copiedLabel) {
     if (!btn) return;
     const original = btn.getAttribute('data-twin-label') || btn.textContent || 'Copy Diag';
     btn.setAttribute('data-twin-label', original);
-    btn.textContent = 'Copied!';
+    btn.textContent = copiedLabel || 'Copied!';
     if (btn._twinCopyTimer) clearTimeout(btn._twinCopyTimer);
     btn._twinCopyTimer = setTimeout(() => {
       btn.textContent = original;
@@ -2484,7 +2490,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
     }
     let json = '';
     try {
-      json = Core.formatDiagnosticsJson(collectDiagnosticsInput(), getApiKey());
+      json = buildHiddenDiagnosticsJson();
     } catch (e) {
       recordDiagEvent('diag', 'BUILD', e && e.message ? e.message : 'Failed to build diagnostics');
       showCopyFailure(statusEl);
@@ -2495,21 +2501,71 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
     else showCopyFailure(statusEl);
   }
 
+  function buildHiddenDiagnosticsJson() {
+    return Core.formatDiagnosticsJson(collectDiagnosticsInput(), getApiKey());
+  }
+
+  /**
+   * Copy diagnostics during the Feedback click, without awaiting, so the
+   * in-game mail tab can open from the native <a> navigation.
+   */
+  function copyDiagnosticsForFeedback(btn, statusEl) {
+    if (statusEl) {
+      statusEl.hidden = true;
+      statusEl.textContent = '';
+    }
+    let json = '';
+    try {
+      json = buildHiddenDiagnosticsJson();
+    } catch (e) {
+      recordDiagEvent('diag', 'BUILD', e && e.message ? e.message : 'Failed to build diagnostics');
+      showCopyFailure(statusEl);
+      return;
+    }
+
+    const syncOk = copyTextExecCommand(json);
+    const clipPromise = (navigator.clipboard && typeof navigator.clipboard.writeText === 'function')
+      ? navigator.clipboard.writeText(json).then(() => true).catch(() => false)
+      : Promise.resolve(false);
+
+    if (syncOk) flashCopied(btn, 'Diag copied!');
+
+    clipPromise.then((clipOk) => {
+      if (clipOk || syncOk) {
+        flashCopied(btn, 'Diag copied!');
+        return;
+      }
+      copyTextWithFallback(json).then((ok) => {
+        if (ok) flashCopied(btn, 'Diag copied!');
+        else showCopyFailure(statusEl);
+      });
+    });
+  }
+
   function bindSupportButtons(root) {
     if (!root) return;
     const wraps = root.classList && root.classList.contains('twin-support')
       ? [root]
       : Array.from(root.querySelectorAll('.twin-support'));
     wraps.forEach((wrap) => {
-      const btn = wrap.querySelector('.twin-copy-diag');
       const statusEl = wrap.querySelector('.twin-diag-status');
-      if (!btn || btn.getAttribute('data-twin-bound') === '1') return;
-      btn.setAttribute('data-twin-bound', '1');
-      btn.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        copyDiagnostics(btn, statusEl);
-      });
+      const copyBtn = wrap.querySelector('.twin-copy-diag');
+      if (copyBtn && copyBtn.getAttribute('data-twin-bound') !== '1') {
+        copyBtn.setAttribute('data-twin-bound', '1');
+        copyBtn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          copyDiagnostics(copyBtn, statusEl);
+        });
+      }
+      const feedbackBtn = wrap.querySelector('.twin-feedback');
+      if (feedbackBtn && feedbackBtn.getAttribute('data-twin-bound') !== '1') {
+        feedbackBtn.setAttribute('data-twin-bound', '1');
+        feedbackBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          copyDiagnosticsForFeedback(feedbackBtn, statusEl);
+        });
+      }
     });
   }
 

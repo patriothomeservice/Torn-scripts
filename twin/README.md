@@ -32,7 +32,7 @@ If you tried an earlier build under its previous name, TWIN copies your saved se
 - **Auto-Deep-Check hits** (on by default): during Fast Scan, when a Crimes 2.0 player's first estimate falls inside the slider range (or is at least $100k when the slider is Any), TWIN automatically makes the 2 extra calls. These load the reset-day crimes and all 13 Crimes 2.0 skill levels. The estimate is then recomputed with the skill tiebreakers, and the list is filtered and sorted again. For example, a player whose Vandalism is really Graffiti can drop out of the range. Crimes 1.0 rows are never queued for Auto-Deep-Check.
 - **Saved Targets**: each scanned row, and the profile card, has a ☆/★ button. The **★ Saved Targets (N)** drawer in the toolbar lists saved players across search pages and reloads. Each entry shows the tier, a **C1.0 est.** marker for Crimes 1.0, name (linked to the profile), an **Attack** link, the estimated range, days since jail, offenses since jail, and when it was saved. Each entry has a × to remove it, and **Clear All** empties the list. Entries are sorted by estimated warrant, highest first.
 - Each row's badge shows the tier, the range and mid estimate, days since jail, and offenses since jail. Crimes 1.0 badges also show **C1.0 est.** Click a row to open the breakdown and use **Deep Check** or **Rescan**. On a Crimes 1.0 row, Deep Check / Rescan loads the live Crimes 1.0 lifetime category totals.
-- **Feedback** and **Copy Diag** sit in the User List toolbar header, on profile and attack cards, and in ⚙ Settings. Feedback opens a GitHub issue in a new tab. Copy Diag copies a sanitized JSON snapshot to the clipboard and flashes **Copied!**; the snapshot is never shown on screen. The Torn API key is never included.
+- **Feedback** and **Copy Diag** sit in the User List toolbar header, on profile and attack cards, and in ⚙ Settings. Feedback copies a sanitized JSON snapshot to the clipboard, flashes **Diag copied!**, and opens Torn mail compose to `OGChigs [2133812]` in a new tab. Copy Diag copies the same snapshot without opening mail and flashes **Copied!**; the snapshot is never shown on screen. The Torn API key is never included.
 
 ## How the estimate works
 
@@ -78,7 +78,7 @@ On a profile, or after you click Deep Check / Rescan on a Crimes 1.0 row, TWIN a
 
 The same table is shown in TWIN Settings, where the API key is entered.
 
-TWIN only calls `api.torn.com`. It does not request extra torn.com pages, click, navigate, or attack.
+TWIN only calls `api.torn.com` for data. It does not click, attack, or submit anything on Torn. **Feedback** opens Torn's in-game mail compose page in a new tab when you click it.
 
 ## Caveats
 
@@ -91,7 +91,13 @@ TWIN only calls `api.torn.com`. It does not request extra torn.com pages, click,
 
 ## Feedback and Copy Diagnostics
 
-**Feedback** opens `https://github.com/patriothomeservice/Torn-scripts/issues/new` with the title `[TWIN v1.5.0] Feedback`. **Copy Diag** copies a JSON diagnostics snapshot (version, page, viewport, settings, list counts, scan state, and the last 10 sanitized errors). The snapshot stays hidden: there is no diagnostics text box. `hasApiKey` is a boolean only. The key value, `key=` query parameters, and `Authorization: ApiKey` tokens are stripped before copy.
+**Feedback** copies a JSON diagnostics snapshot (version, page, viewport, settings, list counts, scan state, and the last 10 sanitized errors) to the clipboard, flashes **Diag copied!** for about 2 seconds, and opens Torn mail compose to `OGChigs [2133812]` at `https://www.torn.com/messages.php#/p=compose&XID=2133812` in a new tab. Paste the snapshot into the mail, add your note, and send it yourself. **Copy Diag** copies the same snapshot without opening mail. The snapshot stays hidden: there is no diagnostics text box. `hasApiKey` is a boolean only. The key value, `key=` query parameters, and `Authorization: ApiKey` tokens are stripped before copy.
+
+## 1.5.1 changes
+
+- **Feedback** copies the hidden, scrubbed diagnostics snapshot and opens Torn mail compose to `OGChigs [2133812]` (`https://www.torn.com/messages.php#/p=compose&XID=2133812`) in a new tab.
+- Feedback stays a real link (`target="_blank"`), so the mail tab opens from the click itself on mobile browsers and Torn PDA. Copy starts in that same click, using `navigator.clipboard.writeText` and the off-screen textarea fallback.
+- **Copy Diag** remains a one-tap copy and does not open mail.
 
 ## 1.5.0 changes
 
@@ -122,4 +128,4 @@ TWIN only calls `api.torn.com`. It does not request extra torn.com pages, click,
 
 - `../twin.user.js`: the userscript (source of truth; the update URL points here).
 - `twin/README.md`: this documentation.
-- `twin/test-model.mjs`: Node tests for the model, filters, range slider, pre-filter, Auto-Deep-Check, Saved Targets, Crimes 1.0, Auto-scan, diagnostics sanitizing, User List sort stability, and v1.3.0 scan/cache/rate-limit rules (`node twin/test-model.mjs` from the repository root). Calibration checks that need local research files skip cleanly when those files are absent.
+- `twin/test-model.mjs`: Node tests for the model, filters, range slider, pre-filter, Auto-Deep-Check, Saved Targets, Crimes 1.0, Auto-scan, diagnostics sanitizing, Feedback mail URL, User List sort stability, and v1.3.0 scan/cache/rate-limit rules (`node twin/test-model.mjs` from the repository root). Calibration checks that need local research files skip cleanly when those files are absent.
