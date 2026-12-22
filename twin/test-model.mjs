@@ -301,40 +301,159 @@ test('Slider scale includes $500k, $750k, $1M, $2M and labels read correctly', (
 
 
 // ---------- TWIN v1.2.0 ----------
-test('TWIN version is 1.5.1', () => {
-  assert.equal(Core.VERSION, '1.5.1');
+test('TWIN version is 1.6.0', () => {
+  assert.equal(Core.VERSION, '1.6.0');
 });
 test('mergeSettings defaults autoScan on and keeps an explicit off', () => {
   assert.equal(Core.mergeSettings(null).autoScan, true);
   assert.equal(Core.mergeSettings({}).autoScan, true);
   assert.equal(Core.mergeSettings({ autoScan: false }).autoScan, false);
 });
+test('mergeSettings defaults hideTraveling on and keeps an explicit off', () => {
+  assert.equal(Core.mergeSettings(null).hideTraveling, true);
+  assert.equal(Core.mergeSettings({}).hideTraveling, true);
+  assert.equal(Core.mergeSettings({ hideTraveling: false }).hideTraveling, false);
+});
+test('mergeSettings defaults minDaysSinceJail to any and rejects unknown values', () => {
+  assert.equal(Core.mergeSettings(null).minDaysSinceJail, 'any');
+  assert.equal(Core.mergeSettings({}).minDaysSinceJail, 'any');
+  assert.equal(Core.mergeSettings({ minDaysSinceJail: '30' }).minDaysSinceJail, '30');
+  assert.equal(Core.mergeSettings({ minDaysSinceJail: 'never' }).minDaysSinceJail, 'never');
+  assert.equal(Core.mergeSettings({ minDaysSinceJail: 'nope' }).minDaysSinceJail, 'any');
+});
 
 // 11. Pre-filter: skip non-Okay rows before API calls when Okay Only is on
 test('Pre-filter skips non-Okay rows before API calls (Okay Only) and always skips Jail/Federal', () => {
   const statuses = ['Okay', 'Hospital', 'Abroad', 'Jail', 'Federal', 'Okay', 'Fallen'];
-  const plan = (okayOnly) => {
+  const plan = (okayOnly, hideTraveling) => {
     const scan = [];
     let skippedNonOkay = 0;
+    let skippedTraveling = 0;
     let skippedJail = 0;
     statuses.forEach((st, i) => {
-      const d = Core.scanSkipDecision(st, okayOnly);
-      if (d.skip) { if (d.markReset) skippedJail++; else skippedNonOkay++; }
-      else scan.push(i);
+      const d = Core.scanSkipDecision(st, okayOnly, hideTraveling);
+      if (d.skip) {
+        if (d.markReset) skippedJail++;
+        else if (d.reason === 'traveling') skippedTraveling++;
+        else skippedNonOkay++;
+      } else scan.push(i);
     });
-    return { scan, skippedNonOkay, skippedJail };
+    return { scan, skippedNonOkay, skippedTraveling, skippedJail };
   };
-  const on = plan(true);
+  const on = plan(true, true);
   assert.deepEqual(on.scan, [0, 5], 'only Okay rows reach the API when Okay Only is on');
-  assert.equal(on.skippedNonOkay, 3);
+  assert.equal(on.skippedNonOkay, 2);
+  assert.equal(on.skippedTraveling, 1);
   assert.equal(on.skippedJail, 2);
 
-  const off = plan(false);
-  assert.deepEqual(off.scan, [0, 1, 2, 5, 6], 'Hospital/Abroad/Fallen are scanned when Okay Only is off');
+  const off = plan(false, false);
+  assert.deepEqual(off.scan, [0, 1, 2, 5, 6], 'Hospital/Abroad/Fallen are scanned when Okay Only and Hide Traveling are off');
   assert.equal(off.skippedNonOkay, 0);
+  assert.equal(off.skippedTraveling, 0);
   assert.equal(off.skippedJail, 2, 'Jail/Federal always skipped at 0 calls');
 
-  assert.deepEqual(Core.scanSkipDecision(undefined, true), { skip: false, reason: '', markReset: false });
+  assert.deepEqual(Core.scanSkipDecision(undefined, true, false), { skip: false, reason: '', markReset: false });
+});
+
+test('Hide Traveling skips and hides Traveling/Abroad at 0 calls even when Okay Only is off', () => {
+  assert.equal(Core.classifyTravelFromIcon('icon71_abc', '', ''), 'Traveling');
+  assert.equal(Core.classifyTravelHint('Traveling'), 'Traveling');
+  assert.equal(Core.classifyTravelHint('Returning to Torn'), 'Traveling');
+  assert.equal(Core.classifyTravelHint('In flight'), 'Traveling');
+  assert.equal(Core.classifyTravelHint('Abroad'), 'Abroad');
+  assert.equal(Core.classifyTravelHint('In Mexico'), 'Abroad');
+  assert.equal(Core.classifyTravelHint('Okay'), null);
+  assert.equal(Core.isTravelingOrAbroad('Traveling'), true);
+  assert.equal(Core.isTravelingOrAbroad('Abroad'), true);
+  assert.equal(Core.isTravelingOrAbroad('Hospital'), false);
+
+  const statuses = ['Okay', 'Traveling', 'Abroad', 'Hospital', 'Jail'];
+  const scanWhen = (okayOnly, hideTraveling) => {
+    const scan = [];
+    statuses.forEach((st, i) => {
+      const d = Core.scanSkipDecision(st, okayOnly, hideTraveling);
+      if (!d.skip) scan.push(i);
+      else assert.equal(d.markReset, st === 'Jail');
+    });
+    return scan;
+  };
+
+  assert.deepEqual(Core.scanSkipDecision('Traveling', false, true), { skip: true, reason: 'traveling', markReset: false });
+  assert.deepEqual(Core.scanSkipDecision('Abroad', false, true), { skip: true, reason: 'traveling', markReset: false });
+  assert.deepEqual(scanWhen(false, true), [0, 3], 'Traveling/Abroad skipped at 0 calls when Hide Traveling is on');
+  assert.deepEqual(scanWhen(true, false), [0], 'Okay Only still skips Traveling/Abroad at 0 calls');
+  assert.deepEqual(scanWhen(false, false), [0, 1, 2, 3], 'Traveling/Abroad are scanned only when both filters are off');
+
+  const rows = [
+    { id: '1', origIdx: 0, domStatus: 'Okay', estimate: { status: 'ok', tier: 'worth', mid: 800000 } },
+    { id: '2', origIdx: 1, domStatus: 'Traveling', estimate: { status: 'ok', tier: 'worth', mid: 900000 } },
+    { id: '3', origIdx: 2, domStatus: 'Abroad', estimate: null },
+    { id: '4', origIdx: 3, domStatus: 'Hospital', estimate: { status: 'ok', tier: 'maybe', mid: 200000 } },
+  ];
+  const ids = (r) => r.visible.map((x) => x.id);
+
+  const hidden = Core.filterAndSortRows(rows, { hideTraveling: true, okayOnly: false });
+  assert.deepEqual(ids(hidden), ['1', '4'], 'Hide Traveling hides Traveling and Abroad even if Okay Only is off');
+  assert.deepEqual(hidden.hidden.map((x) => x.id).sort(), ['2', '3']);
+
+  const shown = Core.filterAndSortRows(rows, { hideTraveling: false, okayOnly: false });
+  assert.deepEqual(ids(shown), ['1', '2', '3', '4'], 'Traveling and Abroad stay visible when both filters are off');
+
+  const okay = Core.filterAndSortRows(rows, { hideTraveling: false, okayOnly: true });
+  assert.deepEqual(ids(okay), ['1'], 'Okay Only still hides Traveling and Abroad');
+
+  const diag = JSON.parse(Core.formatDiagnosticsJson({ settings: { hideTraveling: true, okayOnly: false } }));
+  assert.equal(diag.settings.hideTraveling, true);
+  const diagOff = JSON.parse(Core.formatDiagnosticsJson({ settings: { hideTraveling: false } }));
+  assert.equal(diagOff.settings.hideTraveling, false);
+  const diagDefault = JSON.parse(Core.formatDiagnosticsJson({ settings: {} }));
+  assert.equal(diagDefault.settings.hideTraveling, true);
+});
+
+test('minDaysSinceJail filters scanned players and keeps unscanned rows visible', () => {
+  const mk = (id, days, extra) => Object.assign({
+    id,
+    origIdx: Number(id),
+    domStatus: 'Okay',
+    estimate: days === 'unscanned' ? null : {
+      status: 'ok',
+      tier: extra && extra.tier ? extra.tier : 'worth',
+      mid: extra && extra.mid != null ? extra.mid : 800000,
+      daysSinceJail: days,
+      lastJailDate: extra && extra.lastJailDate !== undefined ? extra.lastJailDate : (days == null ? null : '2026-01-01'),
+    },
+  }, extra && extra.domStatus ? { domStatus: extra.domStatus } : {});
+
+  const rows = [
+    mk('1', 1),
+    mk('2', 2),
+    mk('3', 7),
+    mk('4', 30),
+    mk('5', 90),
+    mk('6', 120),
+    mk('7', null, { lastJailDate: null }),
+    mk('8', 0, { tier: 'reset', mid: 0, lastJailDate: '2026-12-22', domStatus: 'Jail' }),
+    mk('9', 'unscanned'),
+  ];
+  const ids = (opts) => Core.filterAndSortRows(rows, Object.assign({ hideTraveling: false, okayOnly: false }, opts)).visible.map((r) => r.id);
+
+  assert.deepEqual(ids({ minDaysSinceJail: 'any' }), ['1', '2', '3', '4', '5', '6', '7', '8', '9']);
+  assert.deepEqual(ids({ minDaysSinceJail: '2' }), ['2', '3', '4', '5', '6', '7', '9']);
+  assert.deepEqual(ids({ minDaysSinceJail: '7' }), ['3', '4', '5', '6', '7', '9']);
+  assert.deepEqual(ids({ minDaysSinceJail: '30' }), ['4', '5', '6', '7', '9']);
+  assert.deepEqual(ids({ minDaysSinceJail: '90' }), ['5', '6', '7', '9']);
+  assert.deepEqual(ids({ minDaysSinceJail: 'never' }), ['7', '9']);
+
+  assert.equal(Core.passesMinDaysSinceJail(rows[6], '90'), true, 'never-jailed pass day minimums');
+  assert.equal(Core.passesMinDaysSinceJail(rows[7], '2'), false, 'currently jailed fail day minimums');
+  assert.equal(Core.passesMinDaysSinceJail(rows[8], 'never'), true, 'unscanned stay visible');
+  assert.equal(Core.countActiveUserListFilters({ hideTraveling: true }), 1);
+  assert.equal(Core.countActiveUserListFilters({ hideTraveling: true, okayOnly: true, minDaysSinceJail: '7' }), 3);
+
+  const diag = JSON.parse(Core.formatDiagnosticsJson({ settings: { minDaysSinceJail: '14' } }));
+  assert.equal(diag.settings.minDaysSinceJail, '14');
+  const diagDefault = JSON.parse(Core.formatDiagnosticsJson({ settings: {} }));
+  assert.equal(diagDefault.settings.minDaysSinceJail, 'any');
 });
 
 // 12. Auto-Deep-Check trigger logic
@@ -872,22 +991,26 @@ test('Turning Auto-scan off stops an auto-started scan and starts nothing new', 
   assert.equal(Core.autoScanOnAttach({ isUserList: true, autoScan: false, hasKey: true, hidden: false }).start, false);
 });
 
-// ---------- TWIN v1.5.1: Feedback mail & Copy Diagnostics ----------
+// ---------- TWIN v1.6.0: Feedback mail & Copy Diagnostics ----------
 test('Feedback opens Torn mail compose to OGChigs [2133812]', () => {
-  assert.equal(Core.VERSION, '1.5.1');
+  assert.equal(Core.VERSION, '1.6.0');
   assert.equal(Core.FEEDBACK_XID, '2133812');
   assert.equal(Core.FEEDBACK_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
 
   const src = fs.readFileSync(new URL('../twin.user.js', import.meta.url), 'utf8');
-  assert.match(src, /@version\s+1\.5\.1/);
+  assert.match(src, /@version\s+1\.6\.0/);
   assert.match(src, /class="twin-btn twin-btn-sm twin-feedback"/);
   assert.match(src, /href="' \+ Core\.FEEDBACK_URL \+ '" target="_blank" rel="noopener noreferrer"/);
   assert.match(src, /Diag copied!/);
+  assert.match(src, /id="twin-filters-btn"/);
+  assert.match(src, /Hide Traveling \/ Abroad/);
+  assert.match(src, /Time since last jail/);
+  assert.match(src, /id="twin-min-days-jail"/);
   assert.equal(src.includes('github.com/patriothomeservice/Torn-scripts/issues/new'), false);
 });
 
 test('Diagnostics JSON includes the required structure and fields', () => {
-  assert.equal(Core.VERSION, '1.5.1');
+  assert.equal(Core.VERSION, '1.6.0');
   assert.equal(Core.FEEDBACK_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
 
   const json = Core.formatDiagnosticsJson({
@@ -910,6 +1033,8 @@ test('Diagnostics JSON includes the required structure and fields', () => {
       okayOnly: true,
       hideNotWorthIt: false,
       hideV1: true,
+      hideTraveling: true,
+      minDaysSinceJail: '7',
       sortBy: 'warrant_desc',
       sliderRange: { minWarrant: 500000, maxWarrant: 1000000 },
     },
@@ -937,7 +1062,7 @@ test('Diagnostics JSON includes the required structure and fields', () => {
 
   const obj = JSON.parse(json);
   assert.equal(obj.script, 'TWIN');
-  assert.equal(obj.version, '1.5.1');
+  assert.equal(obj.version, '1.6.0');
   assert.equal(obj.timestamp, '2026-12-22T18:00:00.000Z');
   assert.equal(obj.env.page, '/page.php?sid=UserList&sid=UserList');
   assert.equal(obj.env.viewport, '390x844');
@@ -954,6 +1079,8 @@ test('Diagnostics JSON includes the required structure and fields', () => {
   assert.equal(obj.settings.okayOnly, true);
   assert.equal(obj.settings.hideNotWorthIt, false);
   assert.equal(obj.settings.hideV1, true);
+  assert.equal(obj.settings.hideTraveling, true);
+  assert.equal(obj.settings.minDaysSinceJail, '7');
   assert.equal(obj.settings.sortBy, 'warrant_desc');
   assert.equal(obj.settings.sliderRange.minWarrant, 500000);
   assert.equal(obj.settings.sliderRange.maxWarrant, 1000000);
