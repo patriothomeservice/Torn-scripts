@@ -301,8 +301,8 @@ test('Slider scale includes $500k, $750k, $1M, $2M and labels read correctly', (
 
 
 // ---------- TWIN v1.2.0 ----------
-test('TWIN version is 1.4.0', () => {
-  assert.equal(Core.VERSION, '1.4.0');
+test('TWIN version is 1.5.0', () => {
+  assert.equal(Core.VERSION, '1.5.0');
 });
 test('mergeSettings defaults autoScan on and keeps an explicit off', () => {
   assert.equal(Core.mergeSettings(null).autoScan, true);
@@ -870,6 +870,166 @@ test('Turning Auto-scan off stops an auto-started scan and starts nothing new', 
   const manual = Core.autoScanOnToggle(false, { autoStarted: false, scanning: true });
   assert.equal(manual.stopAutoStarted, false);
   assert.equal(Core.autoScanOnAttach({ isUserList: true, autoScan: false, hasKey: true, hidden: false }).start, false);
+});
+
+// ---------- TWIN v1.5.0: Feedback & Copy Diagnostics ----------
+test('Diagnostics JSON includes the required structure and fields', () => {
+  assert.equal(Core.VERSION, '1.5.0');
+  assert.equal(Core.FEEDBACK_URL, 'https://github.com/patriothomeservice/Torn-scripts/issues/new?title=%5BTWIN%20v1.5.0%5D%20Feedback');
+
+  const json = Core.formatDiagnosticsJson({
+    timestamp: '2026-12-22T18:00:00.000Z',
+    env: {
+      page: '/page.php?sid=UserList&sid=UserList',
+      viewport: '390x844',
+      userAgent: 'TestAgent',
+      isPDA: true,
+      storageBackend: 'GM',
+      hasApiKey: true,
+    },
+    settings: {
+      fastScan: true,
+      autoScan: true,
+      autoDeepCheck: true,
+      reqPerMin: 45,
+      cacheHours: 6,
+      fastSkipRecentJail: false,
+      okayOnly: true,
+      hideNotWorthIt: false,
+      hideV1: true,
+      sortBy: 'warrant_desc',
+      sliderRange: { minWarrant: 500000, maxWarrant: 1000000 },
+    },
+    dom: {
+      listFound: true,
+      rowCount: 6,
+      visibleCount: 4,
+      hiddenCount: 2,
+      statusCounts: { Okay: 4, Jail: 1, Hospital: 1 },
+      sampleRowClasses: ['li', 'user-info-row'],
+    },
+    scan: {
+      scanning: false,
+      paused: false,
+      autoStoppedForView: false,
+      autoPausedByHidden: false,
+      deepRunning: false,
+      cacheSize: 3,
+      cacheHits: 1,
+      savedCount: 2,
+      rateWindowUsed: 8,
+    },
+    recentErrors: [{ time: '2026-12-22T17:59:00.000Z', source: 'scan', code: '5', message: 'Too many requests' }],
+  });
+
+  const obj = JSON.parse(json);
+  assert.equal(obj.script, 'TWIN');
+  assert.equal(obj.version, '1.5.0');
+  assert.equal(obj.timestamp, '2026-12-22T18:00:00.000Z');
+  assert.equal(obj.env.page, '/page.php?sid=UserList&sid=UserList');
+  assert.equal(obj.env.viewport, '390x844');
+  assert.equal(obj.env.userAgent, 'TestAgent');
+  assert.equal(obj.env.isPDA, true);
+  assert.equal(obj.env.storageBackend, 'GM');
+  assert.equal(obj.env.hasApiKey, true);
+  assert.equal(obj.settings.fastScan, true);
+  assert.equal(obj.settings.autoScan, true);
+  assert.equal(obj.settings.autoDeepCheck, true);
+  assert.equal(obj.settings.reqPerMin, 45);
+  assert.equal(obj.settings.cacheHours, 6);
+  assert.equal(obj.settings.fastSkipRecentJail, false);
+  assert.equal(obj.settings.okayOnly, true);
+  assert.equal(obj.settings.hideNotWorthIt, false);
+  assert.equal(obj.settings.hideV1, true);
+  assert.equal(obj.settings.sortBy, 'warrant_desc');
+  assert.equal(obj.settings.sliderRange.minWarrant, 500000);
+  assert.equal(obj.settings.sliderRange.maxWarrant, 1000000);
+  assert.equal(obj.dom.listFound, true);
+  assert.equal(obj.dom.rowCount, 6);
+  assert.equal(obj.dom.visibleCount, 4);
+  assert.equal(obj.dom.hiddenCount, 2);
+  assert.deepEqual(obj.dom.statusCounts, { Okay: 4, Jail: 1, Hospital: 1 });
+  assert.deepEqual(obj.dom.sampleRowClasses, ['li', 'user-info-row']);
+  assert.equal(obj.scan.scanning, false);
+  assert.equal(obj.scan.cacheSize, 3);
+  assert.equal(obj.scan.cacheHits, 1);
+  assert.equal(obj.scan.savedCount, 2);
+  assert.equal(obj.scan.rateWindowUsed, 8);
+  assert.equal(obj.recentErrors.length, 1);
+  assert.equal(obj.recentErrors[0].source, 'scan');
+  assert.equal(Object.prototype.hasOwnProperty.call(obj, 'apiKey'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(obj.env, 'apiKey'), false);
+
+  const anyRange = JSON.parse(Core.formatDiagnosticsJson({
+    settings: { sliderRange: { minWarrant: 0, maxWarrant: Infinity } },
+  }));
+  assert.equal(anyRange.settings.sliderRange.maxWarrant, null);
+  assert.equal(Core.sanitizePageLocation('/page.php', '?sid=UserList&key=SHOULDSTRIP&foo=1'), '/page.php?sid=UserList&foo=1');
+});
+
+test('Diagnostics ring buffer caps at 10 entries and keeps the newest', () => {
+  const ring = Core.createDiagRing();
+  assert.equal(Core.DIAG_RING_MAX, 10);
+  for (let i = 1; i <= 12; i++) {
+    ring.push({ time: 't' + i, source: 'test', code: String(i), message: 'm' + i });
+  }
+  const list = ring.list();
+  assert.equal(ring.size(), 10);
+  assert.equal(list.length, 10);
+  assert.equal(list[0].message, 'm3');
+  assert.equal(list[0].code, '3');
+  assert.equal(list[9].message, 'm12');
+  assert.equal(list[9].code, '12');
+
+  const built = Core.buildDiagnostics({ recentErrors: list.concat([{ time: 't13', source: 'x', code: '13', message: 'm13' }]) });
+  assert.equal(built.recentErrors.length, 10);
+  assert.equal(built.recentErrors[0].message, 'm4');
+  assert.equal(built.recentErrors[9].message, 'm13');
+});
+
+test('Diagnostics scrubber removes API key, key= query, and Authorization ApiKey tokens', () => {
+  const key = 'AbCdEfGhIjKlMnOp';
+  const samples = [
+    'request failed with key ' + key,
+    'https://api.torn.com/user/1?selections=basic&key=' + key,
+    'Authorization: ApiKey ' + key,
+    'header ApiKey ' + key + ' rejected',
+  ];
+  for (const sample of samples) {
+    const cleaned = Core.sanitizeDiagnosticsText(sample, key);
+    assert.equal(cleaned.includes(key), false, 'scrubbed text still contained the key: ' + cleaned);
+  }
+
+  const nested = Core.sanitizeDiagnosticsText({
+    url: 'https://api.torn.com/v2/user/1?key=' + key,
+    headers: { Authorization: 'ApiKey ' + key },
+    nested: ['failed ' + key],
+  }, key);
+  const nestedJson = JSON.stringify(nested);
+  assert.equal(nestedJson.includes(key), false);
+
+  const json = Core.formatDiagnosticsJson({
+    env: {
+      page: '/page.php?sid=UserList&key=' + key,
+      viewport: '800x600',
+      userAgent: 'UA ' + key,
+      isPDA: false,
+      storageBackend: 'localStorage',
+      hasApiKey: true,
+    },
+    recentErrors: [{
+      time: '2026-12-22T18:00:00.000Z',
+      source: 'api',
+      code: '2',
+      message: 'Authorization: ApiKey ' + key + ' rejected for ?key=' + key,
+    }],
+  }, key);
+  assert.equal(json.includes(key), false, 'diagnostics JSON leaked the API key');
+  const obj = JSON.parse(json);
+  assert.equal(obj.env.hasApiKey, true);
+  assert.equal(obj.env.page.includes('key='), false);
+  assert.equal(obj.recentErrors[0].message.includes(key), false);
+  assert.match(obj.recentErrors[0].message, /ApiKey/);
 });
 
 for (const t of queuedTests) {

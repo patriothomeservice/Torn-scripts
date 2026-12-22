@@ -32,6 +32,7 @@ If you tried an earlier build under its previous name, TWIN copies your saved se
 - **Auto-Deep-Check hits** (on by default): during Fast Scan, when a Crimes 2.0 player's first estimate falls inside the slider range (or is at least $100k when the slider is Any), TWIN automatically makes the 2 extra calls. These load the reset-day crimes and all 13 Crimes 2.0 skill levels. The estimate is then recomputed with the skill tiebreakers, and the list is filtered and sorted again. For example, a player whose Vandalism is really Graffiti can drop out of the range. Crimes 1.0 rows are never queued for Auto-Deep-Check.
 - **Saved Targets**: each scanned row, and the profile card, has a ☆/★ button. The **★ Saved Targets (N)** drawer in the toolbar lists saved players across search pages and reloads. Each entry shows the tier, a **C1.0 est.** marker for Crimes 1.0, name (linked to the profile), an **Attack** link, the estimated range, days since jail, offenses since jail, and when it was saved. Each entry has a × to remove it, and **Clear All** empties the list. Entries are sorted by estimated warrant, highest first.
 - Each row's badge shows the tier, the range and mid estimate, days since jail, and offenses since jail. Crimes 1.0 badges also show **C1.0 est.** Click a row to open the breakdown and use **Deep Check** or **Rescan**. On a Crimes 1.0 row, Deep Check / Rescan loads the live Crimes 1.0 lifetime category totals.
+- **Feedback** and **Copy Diag** sit in the User List toolbar header, on profile and attack cards, and in ⚙ Settings. Feedback opens a GitHub issue in a new tab. Copy Diag copies a sanitized JSON snapshot to the clipboard and flashes **Copied!**; the snapshot is never shown on screen. The Torn API key is never included.
 
 ## How the estimate works
 
@@ -88,6 +89,17 @@ TWIN only calls `api.torn.com`. It does not request extra torn.com pages, click,
 - Calibration used high-value listed targets ($1.5M–$10.7M). Accuracy for small warrants is unknown.
 - Status detection on the User List relies on Torn's status icons. Check it on live Torn, including touch-dragging the slider in Torn PDA.
 
+## Feedback and Copy Diagnostics
+
+**Feedback** opens `https://github.com/patriothomeservice/Torn-scripts/issues/new` with the title `[TWIN v1.5.0] Feedback`. **Copy Diag** copies a JSON diagnostics snapshot (version, page, viewport, settings, list counts, scan state, and the last 10 sanitized errors). The snapshot stays hidden: there is no diagnostics text box. `hasApiKey` is a boolean only. The key value, `key=` query parameters, and `Authorization: ApiKey` tokens are stripped before copy.
+
+## 1.5.0 changes
+
+- Compact **Feedback** and **Copy Diag** buttons on the User List toolbar, profile card, attack banner, and Settings.
+- One-tap Copy Diag writes a sanitized diagnostics JSON snapshot to the clipboard and flashes **Copied!** for about 2 seconds. Diagnostics data is never rendered on screen.
+- Clipboard write tries `navigator.clipboard.writeText`, then a silent off-screen textarea fallback for Torn PDA. A one-line **Copy failed** status appears only if both methods fail.
+- Diagnostics include environment, settings, User List DOM counts, scan state, and a 10-entry error ring. The API key is never included.
+
 ## 1.4.0 changes
 
 - Crimes 1.0 players are estimated from call 1: RESET in Jail/Federal, RECENT JAIL under 2 days, otherwise the Most Wanted Crimes 1.0 prior with a **C1.0 est.** badge.
@@ -109,4 +121,4 @@ TWIN only calls `api.torn.com`. It does not request extra torn.com pages, click,
 
 - `../twin.user.js`: the userscript (source of truth; the update URL points here).
 - `twin/README.md`: this documentation.
-- `twin/test-model.mjs`: Node tests for the model, filters, range slider, pre-filter, Auto-Deep-Check, Saved Targets, Crimes 1.0, Auto-scan, and v1.3.0 scan/cache/rate-limit rules (`node twin/test-model.mjs` from the repository root). Calibration checks that need local research files skip cleanly when those files are absent.
+- `twin/test-model.mjs`: Node tests for the model, filters, range slider, pre-filter, Auto-Deep-Check, Saved Targets, Crimes 1.0, Auto-scan, diagnostics sanitizing, and v1.3.0 scan/cache/rate-limit rules (`node twin/test-model.mjs` from the repository root). Calibration checks that need local research files skip cleanly when those files are absent.
