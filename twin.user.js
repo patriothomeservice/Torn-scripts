@@ -1,0 +1,2407 @@
+// ==UserScript==
+// @name         TWIN
+// @namespace    twin
+// @version      1.2.0
+// @description  Torn Detective Agency wanted-reward estimator with Advanced Search range slider, auto-Deep-Check, and saved target list.
+// @author       OGChigs
+// @updateURL    https://raw.githubusercontent.com/patriothomeservice/Torn-scripts/main/twin.user.js
+// @downloadURL  https://raw.githubusercontent.com/patriothomeservice/Torn-scripts/main/twin.user.js
+// @match        https://www.torn.com/page.php?sid=UserList*
+// @match        https://www.torn.com/loader.php?sid=UserList*
+// @match        https://www.torn.com/profiles.php*
+// @match        https://www.torn.com/loader.php?sid=attack*
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_deleteValue
+// @grant        GM_xmlhttpRequest
+// @grant        GM_registerMenuCommand
+// @connect      api.torn.com
+// @run-at       document-idle
+// ==/UserScript==
+
+// Calibrated Detective Agency Wanted Reward (warrant) estimator.
+// Display & analysis only: never clicks, attacks, or submits anything on Torn.
+// Compatible with Tampermonkey / Violentmonkey and Torn PDA (GM_* shims or PDA_httpGet + localStorage).
+
+(function () {
+  'use strict';
+
+  // =====================================================================
+  // CORE: pure model, skill tiebreakers, filtering & sorting (Node-tested)
+  // =====================================================================
+  const Core = (function () {
+    const VERSION = '1.2.0';
+    const CAT_KEYS = [
+      'vandalism',
+      'theft',
+      'counterfeiting',
+      'fraud',
+      'illicitservices',
+      'cybercrime',
+    ];
+    const CAT_LABELS = {
+      vandalism: 'Vandalism',
+      theft: 'Theft',
+      counterfeiting: 'Counterfeiting',
+      fraud: 'Fraud',
+      illicitservices: 'Illicit',
+      cybercrime: 'Cybercrime',
+    };
+    const CAT_WEIGHTS = {
+      vandalism: 15875,
+      theft: 10215,
+      counterfeiting: 10325,
+      fraud: 47365,
+      illicitservices: 6666,
+      cybercrime: 23310,
+    };
+    const FLAT_WEIGHT = 17761;
+    const WARRANT_RATE = 0.20;
+    const RANGE_LOW_MULT = 0.5;
+    const RANGE_HIGH_MULT = 1.7;
+    const STAT_LIST = 'jailed,criminaloffenses,vandalism,theft,counterfeiting,fraud,illicitservices,cybercrime';
+
+    const DEFAULT_SETTINGS = {
+      usePdaKey: true,
+      cacheTtlHours: 6,
+      reqPerMin: 45,
+      fastScan: true,
+      fastSkipRecentJail: false,
+      barCollapsed: false,
+      autoDeepCheck: true,
+      savedOpen: false,
+    };
+
+    function mergeSettings(saved) {
+      const s = Object.assign({}, DEFAULT_SETTINGS, saved && typeof saved === 'object' ? saved : {});
+      s.cacheTtlHours = clampNum(s.cacheTtlHours, 0.5, 72, DEFAULT_SETTINGS.cacheTtlHours);
+      s.reqPerMin = clampNum(s.reqPerMin, 10, 90, DEFAULT_SETTINGS.reqPerMin);
+      s.usePdaKey = !!s.usePdaKey;
+      s.fastScan = !!s.fastScan;
+      s.fastSkipRecentJail = !!s.fastSkipRecentJail;
+      s.barCollapsed = !!s.barCollapsed;
+      s.autoDeepCheck = s.autoDeepCheck !== false;
+      s.savedOpen = !!s.savedOpen;
+      return s;
+    }
+
+    function clampNum(v, min, max, fallback) {
+      const n = Number(v);
+      if (!Number.isFinite(n)) return fallback;
+      return Math.min(max, Math.max(min, n));
+    }
+
+    function formatMoney(n) {
+      if (n == null || !Number.isFinite(n)) return '—';
+      const abs = Math.abs(n);
+      const sign = n < 0 ? '-' : '';
+      if (abs >= 1e9) return sign + '$' + (abs / 1e9).toFixed(2) + 'B';
+      if (abs >= 1e6) return sign + '$' + (abs / 1e6).toFixed(2) + 'M';
+      if (abs >= 1e3) return sign + '$' + Math.round(abs / 1e3) + 'k';
+      return sign + '$' + Math.round(abs);
+    }
+
+    // Stepped warrant scale for the dual-handle range slider (last stop = no upper cap).
+    const WARRANT_SCALE = [0, 50000, 100000, 150000, 200000, 250000, 350000, 500000, 750000, 1000000, 1500000, 2000000, 3000000, 5000000, 7500000, 10000000, Infinity];
+
+    function formatScaleValue(v) {
+      if (v === Infinity || v == null || !Number.isFinite(Number(v))) return v === 0 ? '$0' : 'Any';
+      const n = Number(v);
+      if (n === 0) return '$0';
+      if (n >= 1e6) return '$' + String(Math.round((n / 1e6) * 100) / 100) + 'M';
+      if (n >= 1e3) return '$' + String(Math.round(n / 1e3)) + 'k';
+      return '$' + Math.round(n);
+    }
+
+    /** Clamp two slider indices so 0 <= lo <= hi <= last. Returns dollar values too. */
+    function normalizeRangeIndices(loIdx, hiIdx) {
+      const last = WARRANT_SCALE.length - 1;
+      let lo = Math.round(Number(loIdx));
+      let hi = Math.round(Number(hiIdx));
+      if (!Number.isFinite(lo)) lo = 0;
+      if (!Number.isFinite(hi)) hi = last;
+      lo = Math.min(last, Math.max(0, lo));
+      hi = Math.min(last, Math.max(0, hi));
+      if (lo > hi) { const t = lo; lo = hi; hi = t; }
+      return { loIdx: lo, hiIdx: hi, minWarrant: WARRANT_SCALE[lo], maxWarrant: WARRANT_SCALE[hi] };
+    }
+
+    function formatRangeLabel(minWarrant, maxWarrant) {
+      const lo = Number(minWarrant) > 0 ? Number(minWarrant) : 0;
+      const hi = maxWarrant === Infinity || maxWarrant == null || !Number.isFinite(Number(maxWarrant)) ? Infinity : Number(maxWarrant);
+      if (lo === 0 && hi === Infinity) return 'Warrant: Any';
+      if (hi === Infinity) return 'Warrant: ' + formatScaleValue(lo) + '+';
+      if (lo === 0) return 'Warrant: up to ' + formatScaleValue(hi);
+      return 'Warrant: ' + formatScaleValue(lo) + ' – ' + formatScaleValue(hi);
+    }
+
+    function formatDays(d) {
+      if (d == null || !Number.isFinite(d)) return '—';
+      if (d < 1) return d.toFixed(1) + 'd';
+      if (d < 10) return d.toFixed(1) + 'd';
+      return Math.round(d) + 'd';
+    }
+
+    function formatNum(n) {
+      if (n == null || !Number.isFinite(n)) return '0';
+      const rounded = Math.round(n * 10) / 10;
+      return rounded.toLocaleString('en-US');
+    }
+
+    /**
+     * Parse /v2/user/{id}/personalstats?stat=... response into { map, timestamps, hasV2 }.
+     */
+    function parsePersonalStatsArray(resp) {
+      const map = {};
+      const timestamps = {};
+      const list = resp && Array.isArray(resp.personalstats) ? resp.personalstats : [];
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (!item || typeof item.name !== 'string') continue;
+        map[item.name] = Number(item.value) || 0;
+        if (item.timestamp != null) {
+          timestamps[item.name] = Number(item.timestamp) || 0;
+        }
+      }
+      const hasV2 = Object.prototype.hasOwnProperty.call(map, 'criminaloffenses') ||
+        CAT_KEYS.some((k) => Object.prototype.hasOwnProperty.call(map, k));
+      return { map, timestamps, hasV2 };
+    }
+
+    /**
+     * Parse /v2/user/{id}/personalstats?cat=crimes response.
+     */
+    function parseCrimesCat(resp) {
+      const crimes = resp && resp.personalstats && resp.personalstats.crimes;
+      if (!crimes || typeof crimes !== 'object') {
+        return { version: null, skills: null, organizedCrimes: null };
+      }
+      const version = crimes.version || null;
+      const skills = crimes.skills && typeof crimes.skills === 'object' ? Object.assign({}, crimes.skills) : null;
+      const organizedCrimes = crimes.offenses && crimes.offenses.organized_crimes != null
+        ? Number(crimes.offenses.organized_crimes)
+        : null;
+      return { version, skills, organizedCrimes };
+    }
+
+    /**
+     * Estimate warrant from cur, base, optional pre, jailedTimestamp, optional skills, version, domStatus.
+     */
+    function estimateWarrant(input) {
+      const cur = (input && input.cur) || {};
+      const base = (input && input.base) || null;
+      const pre = (input && input.pre) || null;
+      const jailedTs = input && input.jailedTimestamp ? Number(input.jailedTimestamp) : 0;
+      const nowSec = input && input.nowSec ? Number(input.nowSec) : Math.floor(Date.now() / 1000);
+      const skills = (input && input.skills && typeof input.skills === 'object') ? input.skills : null;
+      const version = (input && input.version) || null;
+      const domStatus = (input && input.domStatus) || 'Okay';
+      const hasV2 = input && input.hasV2 !== undefined
+        ? !!input.hasV2
+        : (Object.prototype.hasOwnProperty.call(cur, 'criminaloffenses') || CAT_KEYS.some((k) => Object.prototype.hasOwnProperty.call(cur, k)));
+
+      const daysSinceJail = jailedTs > 0 ? Math.max(0, (nowSec - jailedTs) / 86400) : null;
+      const lastJailDate = jailedTs > 0 ? new Date(jailedTs * 1000).toISOString().slice(0, 10) : null;
+
+      // Crimes 1.0 check
+      if (version === 'v1' || !hasV2) {
+        return {
+          status: 'v1',
+          version: 'v1',
+          tier: 'v1',
+          tierLabel: 'Crimes 1.0',
+          mid: null,
+          low: null,
+          high: null,
+          flatMid: null,
+          rawCatMid: null,
+          totalOffenses: 0,
+          byCategory: {},
+          daysSinceJail,
+          lastJailDate,
+          domStatus,
+          skills: null,
+          notes: ['Crimes 1.0 player (unmodeled — uses legacy crime categories)'],
+          longStreakCaution: false,
+          hasPre: !!pre,
+          hasSkills: false,
+          fastSkipped: false,
+        };
+      }
+
+      // Fast-skip recently jailed (<1 day)
+      if (input && input.fastSkipped) {
+        const isReset = domStatus === 'Jail' || domStatus === 'Federal';
+        return {
+          status: 'ok',
+          version: 'v2',
+          tier: isReset ? 'reset' : 'low',
+          tierLabel: isReset ? 'RESET' : 'RECENT JAIL',
+          mid: 0,
+          low: 0,
+          high: 0,
+          flatMid: 0,
+          rawCatMid: 0,
+          totalOffenses: 0,
+          byCategory: {},
+          daysSinceJail,
+          lastJailDate,
+          domStatus,
+          skills,
+          notes: ['Recently jailed (<1d) — skipped baseline call in Fast Scan'],
+          longStreakCaution: false,
+          hasPre: false,
+          hasSkills: !!skills,
+          fastSkipped: true,
+        };
+      }
+
+      const byCategory = {};
+      let totalOffenses = 0;
+
+      for (let i = 0; i < CAT_KEYS.length; i++) {
+        const c = CAT_KEYS[i];
+        const curVal = Number(cur[c]) || 0;
+        const baseVal = base ? (Number(base[c]) || 0) : curVal;
+        const preVal = pre ? (Number(pre[c]) || 0) : null;
+        const delta = Math.max(0, curVal - baseVal);
+        const reset = preVal !== null ? Math.max(0, baseVal - preVal) : 0;
+        const n = delta + 0.5 * reset;
+        byCategory[c] = n;
+        totalOffenses += n;
+      }
+
+      // Skill tiebreaker adjustments
+      const effWeights = Object.assign({}, CAT_WEIGHTS);
+      const notes = [];
+
+      if (skills) {
+        if (byCategory.vandalism > 0 && skills.arson != null && Number(skills.arson) <= 5) {
+          effWeights.vandalism = 1500;
+          notes.push('Vandalism looks like Graffiti (Arson skill ' + skills.arson + ')');
+        }
+        if (byCategory.counterfeiting > 0 && skills.forgery != null && skills.bootlegging != null) {
+          const forg = Number(skills.forgery);
+          const boot = Number(skills.bootlegging);
+          if (forg >= 20 && boot <= 10) {
+            effWeights.counterfeiting = 20000;
+            notes.push('Counterfeiting looks like Forgery (Forgery ' + forg + ', Bootlegging ' + boot + ')');
+          } else if (forg <= 5 && boot >= 20) {
+            effWeights.counterfeiting = 800;
+            notes.push('Counterfeiting looks like Bootlegging (Bootlegging ' + boot + ', Forgery ' + forg + ')');
+          }
+        }
+        if (byCategory.fraud > 0 && skills.scamming != null && Number(skills.scamming) <= 5) {
+          effWeights.fraud = 6000;
+          notes.push('Fraud without Scamming (Scamming skill ' + skills.scamming + ')');
+        }
+      }
+
+      let weightedProfit = 0;
+      let rawWeightedProfit = 0;
+      for (let i = 0; i < CAT_KEYS.length; i++) {
+        const c = CAT_KEYS[i];
+        weightedProfit += byCategory[c] * effWeights[c];
+        rawWeightedProfit += byCategory[c] * CAT_WEIGHTS[c];
+      }
+
+      const mid = Math.round(WARRANT_RATE * weightedProfit);
+      const rawCatMid = Math.round(WARRANT_RATE * rawWeightedProfit);
+      const flatMid = Math.round(WARRANT_RATE * FLAT_WEIGHT * totalOffenses);
+      const low = Math.round(mid * RANGE_LOW_MULT);
+      const high = Math.round(mid * RANGE_HIGH_MULT);
+
+      // Fraud-heavy spread note
+      if (
+        byCategory.fraud > 0 &&
+        weightedProfit > 0 &&
+        (byCategory.fraud * effWeights.fraud) >= 0.45 * weightedProfit &&
+        Math.abs(mid - flatMid) >= 200000
+      ) {
+        notes.push('Fraud-heavy spread — flat model gives ' + formatMoney(flatMid));
+      }
+
+      const longStreakCaution = daysSinceJail !== null && daysSinceJail > 90;
+      if (longStreakCaution) {
+        notes.push('Long jail-free streak (>90d) — could have hidden crit-fail reset');
+      }
+
+      if (!pre) {
+        notes.push('Fast scan (reset-day half-credit skipped)');
+      }
+
+      // Profitability / arrest-worthiness tier
+      let tier = 'low';
+      let tierLabel = 'NOT WORTH IT';
+      if (domStatus === 'Jail' || domStatus === 'Federal') {
+        tier = 'reset';
+        tierLabel = 'RESET';
+      } else if (mid < 100000 || (daysSinceJail !== null && daysSinceJail < 2)) {
+        tier = 'low';
+        tierLabel = 'NOT WORTH IT';
+      } else if (mid < 500000) {
+        tier = 'maybe';
+        tierLabel = 'MAYBE';
+      } else if (mid < 2000000) {
+        tier = 'worth';
+        tierLabel = 'WORTH IT';
+      } else {
+        tier = 'high';
+        tierLabel = 'HIGH VALUE';
+      }
+
+      return {
+        status: 'ok',
+        version: 'v2',
+        tier,
+        tierLabel,
+        mid,
+        low,
+        high,
+        flatMid,
+        rawCatMid,
+        totalOffenses,
+        byCategory,
+        daysSinceJail,
+        lastJailDate,
+        domStatus,
+        skills,
+        notes,
+        longStreakCaution,
+        hasPre: !!pre,
+        hasSkills: !!skills,
+        fastSkipped: false,
+      };
+    }
+
+    /**
+     * Pure filter & sort for UserList rows.
+     * Each item: { id, origIdx, domStatus, estimate (null if unscanned) }
+     */
+    function filterAndSortRows(items, opts) {
+      const o = Object.assign({
+        sortBy: 'original',
+        minWarrant: 0,
+        maxWarrant: Infinity,
+        hideNotWorthIt: false,
+        hideV1: false,
+        okayOnly: false,
+      }, opts || {});
+
+      const visible = [];
+      const hidden = [];
+
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        const est = it.estimate || null;
+        let show = true;
+
+        if (o.okayOnly && it.domStatus && it.domStatus !== 'Okay') {
+          show = false;
+        }
+        if (show && o.hideV1 && est && est.tier === 'v1') {
+          show = false;
+        }
+        if (show && o.hideNotWorthIt && est && (est.tier === 'low' || est.tier === 'reset')) {
+          show = false;
+        }
+        const minW = Number(o.minWarrant) > 0 ? Number(o.minWarrant) : 0;
+        const maxW = o.maxWarrant == null || o.maxWarrant === Infinity || !Number.isFinite(Number(o.maxWarrant))
+          ? Infinity : Number(o.maxWarrant);
+        const rangeActive = minW > 0 || maxW < Infinity;
+        if (show && rangeActive) {
+          if (!est) {
+            // Unscanned (or failed-scan) rows stay visible so they can still be scanned / deep-checked.
+          } else if (est.tier === 'v1' || est.mid == null) {
+            show = false; // no warrant estimate to compare against the range
+          } else if (est.tier === 'reset') {
+            show = false; // currently in Jail / Federal: warrant reset
+          } else {
+            const mid = Number(est.mid);
+            show = mid >= minW && mid <= maxW;
+          }
+        }
+
+        if (show) visible.push(it);
+        else hidden.push(it);
+      }
+
+      const sortBy = o.sortBy || 'original';
+      const cmp = (a, b) => {
+        if (sortBy === 'original') return a.origIdx - b.origIdx;
+        const ea = a.estimate;
+        const eb = b.estimate;
+        const aHas = ea && ea.status === 'ok' && ea.mid != null;
+        const bHas = eb && eb.status === 'ok' && eb.mid != null;
+        if (aHas && !bHas) return -1;
+        if (!aHas && bHas) return 1;
+        if (!aHas && !bHas) return a.origIdx - b.origIdx;
+
+        if (sortBy === 'warrant_desc') {
+          const diff = (eb.mid || 0) - (ea.mid || 0);
+          return diff !== 0 ? diff : a.origIdx - b.origIdx;
+        }
+        if (sortBy === 'warrant_asc') {
+          const diff = (ea.mid || 0) - (eb.mid || 0);
+          return diff !== 0 ? diff : a.origIdx - b.origIdx;
+        }
+        if (sortBy === 'days_desc') {
+          const da = ea.daysSinceJail != null ? ea.daysSinceJail : -1;
+          const db = eb.daysSinceJail != null ? eb.daysSinceJail : -1;
+          return db !== da ? db - da : a.origIdx - b.origIdx;
+        }
+        if (sortBy === 'offenses_desc') {
+          const diff = (eb.totalOffenses || 0) - (ea.totalOffenses || 0);
+          return diff !== 0 ? diff : a.origIdx - b.origIdx;
+        }
+        return a.origIdx - b.origIdx;
+      };
+
+      visible.sort(cmp);
+      hidden.sort((a, b) => a.origIdx - b.origIdx);
+
+      return { visible, hidden };
+    }
+
+    // ---- v1.2.0: pre-filter, auto-Deep-Check, saved targets (pure, Node-tested) ----
+    const AUTO_DEEP_ANY_MIN = 100000;
+
+    /**
+     * Decide whether a bulk scan should skip a User List row BEFORE any API call.
+     * Jail / Federal are always skipped (0 calls, warrant reset). When okayOnly is on,
+     * every non-Okay status (Hospital, Abroad/Traveling, Fallen, ...) is skipped too.
+     */
+    function scanSkipDecision(domStatus, okayOnly) {
+      const st = domStatus || 'Okay';
+      if (st === 'Jail' || st === 'Federal') return { skip: true, reason: 'jail', markReset: true };
+      if (okayOnly && st !== 'Okay') return { skip: true, reason: 'non-okay', markReset: false };
+      return { skip: false, reason: '', markReset: false };
+    }
+
+    function normalizeMax(maxWarrant) {
+      return maxWarrant == null || maxWarrant === Infinity || !Number.isFinite(Number(maxWarrant)) ? Infinity : Number(maxWarrant);
+    }
+
+    /**
+     * Is this estimate a hit worth spending the 2 extra Deep Check calls on?
+     * Slider at Any: mid >= $100k. Otherwise: minWarrant <= mid <= maxWarrant.
+     * Only scanned Crimes 2.0 players that are not already deep and not in Jail/Federal.
+     */
+    function shouldAutoDeepCheck(est, opts) {
+      const o = opts || {};
+      if (!o.enabled) return false;
+      if (!est || est.status !== 'ok' || est.tier === 'v1' || est.tier === 'reset') return false;
+      if (est.mid == null || !Number.isFinite(Number(est.mid))) return false;
+      if (est.hasSkills && est.hasPre) return false;
+      if (est.fastSkipped) return false;
+      const mid = Number(est.mid);
+      const minW = Number(o.minWarrant) > 0 ? Number(o.minWarrant) : 0;
+      const maxW = normalizeMax(o.maxWarrant);
+      if (minW <= 0 && maxW === Infinity) return mid >= AUTO_DEEP_ANY_MIN;
+      return mid >= minW && mid <= maxW;
+    }
+
+    function cleanSavedTarget(t) {
+      if (!t || t.id == null) return null;
+      const id = String(t.id);
+      if (!/^\d{1,10}$/.test(id)) return null;
+      const num = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
+      return {
+        id,
+        name: String(t.name || ('Player ' + id)).replace(/\s+/g, ' ').trim().slice(0, 40) || ('Player ' + id),
+        savedAt: Number(t.savedAt) || 0,
+        tier: typeof t.tier === 'string' ? t.tier : 'unscanned',
+        tierLabel: typeof t.tierLabel === 'string' ? t.tierLabel : '',
+        mid: num(t.mid),
+        low: num(t.low),
+        high: num(t.high),
+        daysSinceJail: num(t.daysSinceJail),
+        totalOffenses: num(t.totalOffenses),
+        domStatus: typeof t.domStatus === 'string' ? t.domStatus : 'Okay',
+      };
+    }
+
+    /** Validate, dedupe by id (latest savedAt wins) and sort by mid warrant high -> low. */
+    function normalizeSavedTargets(list) {
+      const byId = {};
+      (Array.isArray(list) ? list : []).forEach((raw) => {
+        const t = cleanSavedTarget(raw);
+        if (!t) return;
+        if (!byId[t.id] || t.savedAt >= byId[t.id].savedAt) byId[t.id] = t;
+      });
+      return sortSavedTargets(Object.keys(byId).map((k) => byId[k]));
+    }
+
+    function sortSavedTargets(list) {
+      return list.slice().sort((a, b) => {
+        const am = a.mid == null ? -1 : a.mid;
+        const bm = b.mid == null ? -1 : b.mid;
+        if (bm !== am) return bm - am;
+        return (b.savedAt || 0) - (a.savedAt || 0);
+      });
+    }
+
+    /** Build a saved-target record from a row/profile estimate. */
+    function savedTargetFromEstimate(id, name, est, domStatus, savedAt) {
+      return cleanSavedTarget({
+        id, name, savedAt: savedAt || Date.now(),
+        tier: est ? est.tier : 'unscanned',
+        tierLabel: est ? est.tierLabel : '',
+        mid: est ? est.mid : null,
+        low: est ? est.low : null,
+        high: est ? est.high : null,
+        daysSinceJail: est ? est.daysSinceJail : null,
+        totalOffenses: est ? est.totalOffenses : null,
+        domStatus: domStatus || (est && est.domStatus) || 'Okay',
+      });
+    }
+
+    /** Add or update (dedupe by id). Returns a new sorted list. */
+    function addSavedTarget(list, target) {
+      const t = cleanSavedTarget(target);
+      const rest = normalizeSavedTargets(list).filter((x) => !t || x.id !== t.id);
+      return normalizeSavedTargets(t ? rest.concat([t]) : rest);
+    }
+
+    function removeSavedTarget(list, id) {
+      return normalizeSavedTargets(list).filter((x) => x.id !== String(id));
+    }
+
+    function isSavedTarget(list, id) {
+      return normalizeSavedTargets(list).some((x) => x.id === String(id));
+    }
+
+    /** Refresh a saved target's numbers from a newer estimate (keeps savedAt). */
+    function refreshSavedTarget(list, id, est, domStatus) {
+      const cur = normalizeSavedTargets(list).find((x) => x.id === String(id));
+      if (!cur || !est) return normalizeSavedTargets(list);
+      return addSavedTarget(list, savedTargetFromEstimate(id, cur.name, est, domStatus || cur.domStatus, cur.savedAt));
+    }
+
+    return {
+      VERSION,
+      AUTO_DEEP_ANY_MIN,
+      scanSkipDecision,
+      shouldAutoDeepCheck,
+      normalizeSavedTargets,
+      sortSavedTargets,
+      savedTargetFromEstimate,
+      addSavedTarget,
+      removeSavedTarget,
+      isSavedTarget,
+      refreshSavedTarget,
+      CAT_KEYS,
+      CAT_LABELS,
+      CAT_WEIGHTS,
+      FLAT_WEIGHT,
+      WARRANT_RATE,
+      STAT_LIST,
+      DEFAULT_SETTINGS,
+      mergeSettings,
+      formatMoney,
+      formatDays,
+      formatNum,
+      parsePersonalStatsArray,
+      parseCrimesCat,
+      estimateWarrant,
+      filterAndSortRows,
+      WARRANT_SCALE,
+      formatScaleValue,
+      normalizeRangeIndices,
+      formatRangeLabel,
+    };
+  })();
+
+  // Node.js export for unit tests
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = Core;
+    return;
+  }
+
+  // =====================================================================
+  // BROWSER RUNTIME: Storage, HTTP, Rate-Limited Queue, Cache
+  // =====================================================================
+  const TAG = '[TWIN]';
+  const LS_PREFIX = 'twin:';
+  const hasGM = typeof GM_getValue === 'function' && typeof GM_setValue === 'function';
+  const gmXhr = (typeof GM_xmlhttpRequest === 'function')
+    ? GM_xmlhttpRequest
+    : (typeof GM !== 'undefined' && (GM.xmlHttpRequest || GM.xmlhttpRequest)) || null;
+  const pdaGet = typeof PDA_httpGet === 'function' ? PDA_httpGet : null;
+  const PDA_KEY = '###PDA-APIKEY###';
+  const pdaKeyAvailable = /^[A-Za-z0-9]{16}$/.test(PDA_KEY);
+
+  const store = {
+    get(k, fallback) {
+      try {
+        if (hasGM) {
+          const v = GM_getValue(k);
+          return v === undefined ? fallback : v;
+        }
+        const raw = window.localStorage.getItem(LS_PREFIX + k);
+        return raw == null ? fallback : JSON.parse(raw);
+      } catch (e) {
+        return fallback;
+      }
+    },
+    set(k, v) {
+      try {
+        if (hasGM) GM_setValue(k, v);
+        else window.localStorage.setItem(LS_PREFIX + k, JSON.stringify(v));
+      } catch (e) { /* ignore quota errors */ }
+    },
+    del(k) {
+      try {
+        if (hasGM) {
+          if (typeof GM_deleteValue === 'function') GM_deleteValue(k);
+          else GM_setValue(k, undefined);
+        } else {
+          window.localStorage.removeItem(LS_PREFIX + k);
+        }
+      } catch (e) { /* ignore */ }
+    },
+  };
+
+  // Storage migration: v1.x stored settings/cache/key under tnic_* / dawe_*; copy them once into twin_*.
+  function migrateLegacy(newKey, oldKey, midKey) {
+    const cur = store.get(newKey, undefined);
+    if (cur !== undefined && cur !== null && cur !== '') return cur;
+    if (midKey) {
+      const mid = store.get(midKey, undefined);
+      if (mid !== undefined && mid !== null && mid !== '') { store.set(newKey, mid); return mid; }
+    }
+    const old = store.get(oldKey, undefined);
+    if (old !== undefined && old !== null && old !== '') { store.set(newKey, old); return old; }
+    // localStorage fallback (Torn PDA without GM storage): older builds used a different key prefix.
+    if (!hasGM) {
+      for (const legacyPrefix of ['tnic:', 'dawe:']) {
+        try {
+          const raw = window.localStorage.getItem(legacyPrefix + oldKey);
+          if (raw != null) { const v = JSON.parse(raw); if (v !== null && v !== '') { store.set(newKey, v); return v; } }
+        } catch (e) { /* ignore */ }
+      }
+      if (midKey) {
+        try {
+          const raw = window.localStorage.getItem('tnic:' + midKey);
+          if (raw != null) { const v = JSON.parse(raw); if (v !== null && v !== '') { store.set(newKey, v); return v; } }
+        } catch (e) { /* ignore */ }
+      }
+    }
+    return undefined;
+  }
+  let settings = Core.mergeSettings(migrateLegacy('twin_settings', 'dawe_settings', 'tnic_settings') || null);
+  let cacheMap = loadCache();
+
+  function loadCache() {
+    const raw = migrateLegacy('twin_cache', 'dawe_cache', 'tnic_cache') || {};
+    return raw && typeof raw === 'object' ? raw : {};
+  }
+
+  function saveCache() {
+    // Prune oldest if > 500 entries
+    const keys = Object.keys(cacheMap);
+    if (keys.length > 500) {
+      keys.sort((a, b) => ((cacheMap[a] && cacheMap[a].ts) || 0) - ((cacheMap[b] && cacheMap[b].ts) || 0));
+      for (let i = 0; i < keys.length - 450; i++) {
+        delete cacheMap[keys[i]];
+      }
+    }
+    store.set('twin_cache', cacheMap);
+  }
+
+  function clearCache() {
+    cacheMap = {};
+    store.del('twin_cache');
+  }
+
+  function getCachedEntry(playerId) {
+    const entry = cacheMap[String(playerId)];
+    if (!entry || !entry.ts) return null;
+    const ttlMs = settings.cacheTtlHours * 3600 * 1000;
+    if (Date.now() - entry.ts > ttlMs) {
+      delete cacheMap[String(playerId)];
+      return null;
+    }
+    return entry;
+  }
+
+  function setCachedEntry(playerId, entry) {
+    cacheMap[String(playerId)] = Object.assign({ ts: Date.now() }, entry);
+    saveCache();
+  }
+
+  function getApiKey() {
+    const manual = String(migrateLegacy('twin_api_key', 'dawe_api_key', 'tnic_api_key') || '').trim();
+    if (manual) return manual;
+    if (settings.usePdaKey && pdaKeyAvailable) return PDA_KEY;
+    return '';
+  }
+
+  function setApiKey(key) {
+    const cleaned = String(key || '').trim();
+    if (!cleaned) store.del('twin_api_key');
+    else store.set('twin_api_key', cleaned);
+  }
+
+  function httpGetJson(url, timeoutMs) {
+    const timeout = timeoutMs || 15000;
+    if (gmXhr) {
+      return new Promise((resolve, reject) => {
+        gmXhr({
+          method: 'GET',
+          url,
+          timeout,
+          anonymous: true,
+          headers: { Accept: 'application/json' },
+          onload(res) {
+            try {
+              resolve({ status: res.status, data: JSON.parse(res.responseText || '{}') });
+            } catch (e) {
+              reject(new Error('Invalid JSON (HTTP ' + res.status + ')'));
+            }
+          },
+          onerror: () => reject(new Error('Network error')),
+          ontimeout: () => reject(new Error('Request timed out')),
+        });
+      });
+    }
+    if (pdaGet) {
+      return Promise.resolve(pdaGet(url, { Accept: 'application/json' })).then((res) => {
+        const text = String((res && (res.responseText != null ? res.responseText : res.body)) || '{}');
+        return { status: Number(res && res.status) || 200, data: JSON.parse(text) };
+      });
+    }
+    return window.fetch(url, { headers: { Accept: 'application/json' } })
+      .then((r) => r.json().then((data) => ({ status: r.status, data })));
+  }
+
+  // Serialized rate-limited API queue with automatic backoff on Torn error code 5
+  const apiQueue = {
+    lastCallAt: 0,
+    backoffUntil: 0,
+    recentCalls: [],
+    tail: Promise.resolve(),
+
+    currentRpm() {
+      const cutoff = Date.now() - 60000;
+      while (this.recentCalls.length && this.recentCalls[0] < cutoff) {
+        this.recentCalls.shift();
+      }
+      return this.recentCalls.length;
+    },
+
+    enqueue(fn) {
+      const p = this.tail.then(() => fn());
+      this.tail = p.catch(() => {});
+      return p;
+    },
+
+    async fetchTorn(pathWithQuery, attempt) {
+      const tries = attempt || 0;
+      const key = getApiKey();
+      if (!key) {
+        const err = new Error('No Torn API key configured');
+        err.code = 'NO_KEY';
+        throw err;
+      }
+
+      return this.enqueue(async () => {
+        const minSpacing = Math.ceil(60000 / settings.reqPerMin);
+        const now = Date.now();
+        const waitUntil = Math.max(this.lastCallAt + minSpacing, this.backoffUntil);
+        if (waitUntil > now) {
+          await sleep(waitUntil - now);
+        }
+
+        const sep = pathWithQuery.indexOf('?') >= 0 ? '&' : '?';
+        const url = 'https://api.torn.com' + pathWithQuery + sep + 'key=' + encodeURIComponent(key) + '&comment=TWIN';
+        this.lastCallAt = Date.now();
+        this.recentCalls.push(this.lastCallAt);
+
+        const res = await httpGetJson(url, 15000);
+        const data = res.data || {};
+        if (data.error) {
+          const code = Number(data.error.code);
+          const msg = String(data.error.error || 'Torn API error');
+          if (code === 5) {
+            // Too many requests — exponential backoff
+            const backoffMs = Math.min(60000, 15000 * Math.pow(2, tries));
+            this.backoffUntil = Date.now() + backoffMs;
+            if (tries < 2) {
+              await sleep(backoffMs);
+              return this.fetchTorn(pathWithQuery, tries + 1);
+            }
+            const err = new Error('Rate limited (code 5) — paused');
+            err.code = 5;
+            throw err;
+          }
+          const err = new Error('Torn API error ' + code + ': ' + msg);
+          err.code = code;
+          throw err;
+        }
+        return data;
+      });
+    },
+  };
+
+  function sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+
+  /**
+   * Fetch & compute a player's warrant estimate, reusing cache when fresh & deep enough.
+   * opts: { deep: boolean, domStatus: string, forceRefresh: boolean, fastSkipRecentJail: boolean }
+   */
+  async function fetchPlayerEstimate(playerId, opts) {
+    const id = String(playerId);
+    const o = Object.assign({
+      deep: false,
+      domStatus: 'Okay',
+      forceRefresh: false,
+      fastSkipRecentJail: false,
+    }, opts || {});
+
+    const cached = !o.forceRefresh ? getCachedEntry(id) : null;
+    if (cached && cached.raw) {
+      const satisfies = !o.deep || (cached.raw.version === 'v1') || (cached.hasPre && cached.hasSkills);
+      if (satisfies) {
+        const est = Core.estimateWarrant(Object.assign({}, cached.raw, { domStatus: o.domStatus }));
+        return { estimate: est, fromCache: true };
+      }
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    let cur = cached && cached.raw ? cached.raw.cur : null;
+    let jailedTs = cached && cached.raw ? cached.raw.jailedTimestamp : 0;
+    let hasV2 = cached && cached.raw ? cached.raw.hasV2 : true;
+    let base = cached && cached.raw ? cached.raw.base : null;
+    let pre = cached && cached.raw ? cached.raw.pre : null;
+    let skills = cached && cached.raw ? cached.raw.skills : null;
+    let version = cached && cached.raw ? cached.raw.version : null;
+    let organizedCrimes = cached && cached.raw ? cached.raw.organizedCrimes : null;
+
+    // Call 1: latest personalstats
+    if (!cur) {
+      const r1 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST);
+      const p1 = Core.parsePersonalStatsArray(r1);
+      cur = p1.map;
+      jailedTs = p1.timestamps.jailed || 0;
+      hasV2 = p1.hasV2;
+    }
+
+    // Early exit for Crimes 1.0 (1 call!)
+    if (!hasV2) {
+      const raw = { cur, base: null, pre: null, jailedTimestamp: jailedTs, nowSec, skills: null, version: 'v1', hasV2: false, organizedCrimes: null };
+      const est = Core.estimateWarrant(Object.assign({}, raw, { domStatus: o.domStatus }));
+      setCachedEntry(id, { hasPre: false, hasSkills: false, raw });
+      return { estimate: est, fromCache: false };
+    }
+
+    // Optional fast-skip if jailed within last 24h (1 call!)
+    const daysSince = jailedTs > 0 ? Math.max(0, (nowSec - jailedTs) / 86400) : null;
+    if (!o.deep && o.fastSkipRecentJail && daysSince !== null && daysSince < 1) {
+      const raw = { cur, base: null, pre: null, jailedTimestamp: jailedTs, nowSec, skills: null, version: 'v2', hasV2: true, fastSkipped: true, organizedCrimes };
+      const est = Core.estimateWarrant(Object.assign({}, raw, { domStatus: o.domStatus }));
+      setCachedEntry(id, { hasPre: false, hasSkills: false, raw });
+      return { estimate: est, fromCache: false };
+    }
+
+    // Call 2: baseline at last jail snapshot (J + 3600)
+    if (!base && jailedTs > 0) {
+      const r2 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST + '&timestamp=' + (jailedTs + 3600));
+      base = Core.parsePersonalStatsArray(r2).map;
+    } else if (!base) {
+      // Never jailed (jailedTs === 0): baseline is 0 for all categories
+      base = {};
+    }
+
+    // Call 3 (deep mode): reset-day baseline (J - 86400 + 3600)
+    if (o.deep && !pre && jailedTs > 86400) {
+      const r3 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST + '&timestamp=' + (jailedTs - 86400 + 3600));
+      pre = Core.parsePersonalStatsArray(r3).map;
+    }
+
+    // Call 4 (deep mode): Crimes 2.0 skills + version
+    if (o.deep && !skills && version !== 'v1') {
+      const r4 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?cat=crimes');
+      const p4 = Core.parseCrimesCat(r4);
+      version = p4.version || 'v2';
+      skills = p4.skills;
+      organizedCrimes = p4.organizedCrimes;
+    }
+
+    const raw = {
+      cur,
+      base,
+      pre,
+      jailedTimestamp: jailedTs,
+      nowSec,
+      skills,
+      version: version || 'v2',
+      hasV2,
+      fastSkipped: false,
+      organizedCrimes,
+    };
+    const est = Core.estimateWarrant(Object.assign({}, raw, { domStatus: o.domStatus }));
+    setCachedEntry(id, { hasPre: !!pre, hasSkills: !!skills, raw });
+    return { estimate: est, fromCache: false };
+  }
+
+  async function fetchPlayerBounties(playerId) {
+    try {
+      const data = await apiQueue.fetchTorn('/v2/user/' + String(playerId) + '/bounties');
+      const list = Array.isArray(data && data.bounties) ? data.bounties : [];
+      return list;
+    } catch (e) {
+      return [];
+    }
+  }
+
+  // =====================================================================
+  // STYLES (Dark Torn-native UI, responsive for desktop & Torn PDA)
+  // =====================================================================
+  function injectStyles() {
+    if (document.getElementById('twin-styles')) return;
+    const style = document.createElement('style');
+    style.id = 'twin-styles';
+    style.textContent = `
+.twin-box {
+  background: #1e2024;
+  border: 1px solid #353941;
+  border-radius: 6px;
+  color: #e4e6eb;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  font-size: 12px;
+  line-height: 1.4;
+  box-sizing: border-box;
+  margin: 8px 0;
+  box-shadow: 0 2px 6px rgba(0,0,0,0.35);
+}
+.twin-box * { box-sizing: border-box; }
+.twin-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  background: #262930;
+  border-bottom: 1px solid #353941;
+  border-radius: 6px 6px 0 0;
+}
+.twin-box.twin-collapsed .twin-header { border-bottom: none; border-radius: 6px; }
+.twin-box.twin-collapsed .twin-body { display: none; }
+.twin-title {
+  font-weight: 700;
+  font-size: 13px;
+  color: #f3f4f6;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.twin-sub { color: #9ca3af; font-size: 11px; font-weight: 400; }
+.twin-body { padding: 8px 10px; display: flex; flex-direction: column; gap: 8px; }
+.twin-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.twin-btn {
+  background: #323741;
+  color: #f3f4f6;
+  border: 1px solid #484f5c;
+  border-radius: 4px;
+  padding: 4px 9px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.twin-btn:hover { background: #3e4451; }
+.twin-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.twin-btn-primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
+.twin-btn-primary:hover { background: #1d4ed8; }
+.twin-btn-danger { background: #991b1b; border-color: #b91c1c; color: #fff; }
+.twin-btn-danger:hover { background: #7f1d1d; }
+.twin-btn-sm { padding: 2px 7px; font-size: 11px; }
+.twin-select, .twin-input {
+  background: #141619;
+  color: #e4e6eb;
+  border: 1px solid #434956;
+  border-radius: 4px;
+  padding: 3px 6px;
+  font-size: 12px;
+}
+.twin-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #d1d5db;
+  font-size: 11.5px;
+  cursor: pointer;
+  user-select: none;
+}
+.twin-status-text { color: #9ca3af; font-size: 11.5px; }
+.twin-count { margin-left: auto; font-weight: 600; color: #cbd5e1; font-size: 11.5px; }
+
+/* Dual-handle warrant range slider */
+.twin-range { display: flex; flex-direction: column; gap: 4px; flex: 1 1 260px; min-width: 220px; max-width: 520px; padding: 2px 4px 0 4px; }
+.twin-range-head { display: flex; align-items: center; gap: 8px; }
+.twin-range-label { font-weight: 700; color: #f3f4f6; font-size: 12px; white-space: nowrap; }
+.twin-range-reset { padding: 1px 7px; font-size: 10.5px; }
+.twin-range-reset[hidden] { display: none; }
+.twin-range-slider { position: relative; height: 40px; margin: 0 14px; touch-action: none; }
+.twin-range-track, .twin-range-fill { position: absolute; top: 17px; height: 6px; border-radius: 3px; pointer-events: none; }
+.twin-range-track { left: 0; right: 0; background: #3b404b; }
+.twin-range-fill { background: linear-gradient(90deg, #3b82f6, #22d3ee); }
+.twin-range input[type="range"] {
+  position: absolute; left: 0; top: 0; width: 100%; height: 40px; margin: 0; padding: 0;
+  -webkit-appearance: none; appearance: none; background: transparent; pointer-events: none; outline: none;
+}
+.twin-range input[type="range"]::-webkit-slider-runnable-track { background: transparent; height: 40px; border: none; }
+.twin-range input[type="range"]::-moz-range-track { background: transparent; height: 40px; border: none; }
+.twin-range input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none; pointer-events: auto; cursor: grab;
+  width: 28px; height: 28px; border-radius: 50%; margin-top: 6px;
+  background: #f8fafc; border: 3px solid #3b82f6; box-shadow: 0 1px 4px rgba(0,0,0,0.6);
+}
+.twin-range input[type="range"]::-moz-range-thumb {
+  pointer-events: auto; cursor: grab; box-sizing: border-box;
+  width: 28px; height: 28px; border-radius: 50%;
+  background: #f8fafc; border: 3px solid #3b82f6; box-shadow: 0 1px 4px rgba(0,0,0,0.6);
+}
+.twin-range input[type="range"]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px rgba(59,130,246,0.45); }
+.twin-range input[type="range"]:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 4px rgba(59,130,246,0.45); }
+.twin-range-ticks { position: relative; height: 14px; margin: -4px 14px 0 14px; color: #6b7280; font-size: 10px; }
+.twin-range-ticks span { position: absolute; top: 0; transform: translateX(-50%); white-space: nowrap; }
+
+/* Tier badges */
+.twin-tier {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.twin-tier-high { background: #0e7490; color: #ecfeff; border: 1px solid #22d3ee; }
+.twin-tier-worth { background: #166534; color: #dcfce7; border: 1px solid #22c55e; }
+.twin-tier-maybe { background: #92400e; color: #fef3c7; border: 1px solid #f59e0b; }
+.twin-tier-low { background: #374151; color: #d1d5db; border: 1px solid #4b5563; }
+.twin-tier-reset { background: #7f1d1d; color: #fecaca; border: 1px solid #ef4444; }
+.twin-tier-v1 { background: #3f3f46; color: #a1a1aa; border: 1px solid #52525b; }
+.twin-tier-unscanned { background: #27272a; color: #9ca3af; border: 1px solid #3f3f46; }
+
+/* UserList inline row pill & expandable drawer */
+.twin-row-wrap {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  padding: 4px 8px 5px 8px;
+  background: #1a1c20;
+  border-top: 1px dashed #2e323b;
+  font-size: 11.5px;
+  color: #e4e6eb;
+}
+.twin-row-pill {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+.twin-row-pill:hover { opacity: 0.92; }
+.twin-row-val { font-weight: 700; color: #f8fafc; }
+.twin-row-meta { color: #9ca3af; }
+.twin-caution { color: #fbbf24; font-weight: 600; font-size: 11px; }
+.twin-elig { color: #6b7280; font-size: 10.5px; font-style: italic; margin-left: auto; }
+.twin-row-drawer {
+  display: none;
+  margin-top: 6px;
+  padding: 7px 8px;
+  background: #131518;
+  border: 1px solid #2e323b;
+  border-radius: 4px;
+  font-size: 11.5px;
+}
+.twin-row-drawer.twin-open { display: block; }
+.twin-pills { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0; }
+.twin-cat-pill {
+  background: #262930;
+  border: 1px solid #3b404b;
+  border-radius: 3px;
+  padding: 1px 6px;
+  font-size: 11px;
+  color: #d1d5db;
+}
+.twin-note-list { margin: 4px 0; padding-left: 16px; color: #cbd5e1; }
+.twin-note-list li { margin: 1px 0; }
+.twin-hidden-row { display: none !important; }
+
+/* Save star + Saved Targets drawer */
+.twin-star { background: transparent; border: 1px solid #4b5563; color: #9ca3af; border-radius: 4px; padding: 0 6px; font-size: 14px; line-height: 20px; cursor: pointer; margin-left: 2px; }
+.twin-star:hover { border-color: #fbbf24; color: #fbbf24; }
+.twin-star.twin-star-on { color: #fbbf24; border-color: #fbbf24; background: rgba(251,191,36,0.12); }
+.twin-row-deepening { color: #93c5fd; font-size: 10.5px; font-style: italic; }
+.twin-row-skipped { color: #9ca3af; font-style: italic; }
+.twin-saved-btn.twin-saved-open { border-color: #fbbf24; color: #fde68a; }
+.twin-saved-drawer { border: 1px solid #353941; border-radius: 4px; background: #141619; padding: 6px 8px; display: flex; flex-direction: column; gap: 4px; }
+.twin-saved-drawer[hidden] { display: none; }
+.twin-saved-head { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.twin-saved-item { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 4px 0; border-top: 1px dashed #2e323b; font-size: 11.5px; }
+.twin-saved-item a { color: #93c5fd; text-decoration: none; }
+.twin-saved-item a:hover { text-decoration: underline; }
+.twin-saved-name { font-weight: 700; }
+.twin-saved-attack { background: #7f1d1d; border: 1px solid #b91c1c; color: #fee2e2 !important; border-radius: 3px; padding: 0 6px; font-weight: 700; }
+.twin-saved-remove { margin-left: auto; background: transparent; border: 1px solid #4b5563; color: #d1d5db; border-radius: 3px; cursor: pointer; padding: 0 6px; line-height: 18px; }
+.twin-saved-remove:hover { border-color: #ef4444; color: #fca5a5; }
+
+/* Profile card */
+.twin-profile-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 8px;
+}
+.twin-stat-card {
+  background: #141619;
+  border: 1px solid #2e323b;
+  border-radius: 4px;
+  padding: 6px 8px;
+}
+.twin-stat-label { font-size: 10.5px; color: #9ca3af; text-transform: uppercase; }
+.twin-stat-val { font-size: 14px; font-weight: 700; color: #f9fafb; margin-top: 2px; }
+.twin-bounty-box {
+  background: #2a1c1c;
+  border: 1px solid #7f1d1d;
+  border-radius: 4px;
+  padding: 6px 8px;
+  color: #fecaca;
+  font-size: 11.5px;
+}
+
+/* Attack banner */
+.twin-attack-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: #1e2024;
+  border: 1px solid #353941;
+  border-radius: 6px;
+  color: #e4e6eb;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  font-size: 12px;
+  margin: 6px 0;
+}
+
+/* Settings Modal */
+.twin-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0,0,0,0.65);
+  z-index: 999999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+}
+.twin-modal {
+  background: #1e2024;
+  border: 1px solid #434956;
+  border-radius: 8px;
+  color: #e4e6eb;
+  width: 100%;
+  max-width: 420px;
+  padding: 14px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  font-size: 12.5px;
+  box-shadow: 0 8px 30px rgba(0,0,0,0.6);
+}
+.twin-modal h3 { margin: 0 0 10px 0; font-size: 15px; color: #f9fafb; }
+.twin-field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+.twin-field label { font-weight: 600; font-size: 12px; color: #d1d5db; }
+.twin-modal-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 12px; }
+`;
+    document.head.appendChild(style);
+  }
+
+  function escapeHtml(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function tierBadgeHtml(tier, label) {
+    const cls = 'twin-tier twin-tier-' + escapeHtml(tier || 'unscanned');
+    return '<span class="' + cls + '">' + escapeHtml(label || 'Unscanned') + '</span>';
+  }
+
+
+  // =====================================================================
+  // SAVED TARGETS (persisted; shared by User List drawer and Profile card)
+  // =====================================================================
+  let savedTargets = Core.normalizeSavedTargets(store.get('twin_saved', []));
+  const savedListeners = [];
+
+  function persistSavedTargets() {
+    store.set('twin_saved', savedTargets);
+    savedListeners.forEach((fn) => { try { fn(); } catch (e) { /* ignore */ } });
+  }
+  function onSavedTargetsChange(fn) { savedListeners.push(fn); }
+  function isTargetSaved(id) { return Core.isSavedTarget(savedTargets, id); }
+  function saveTarget(id, name, est, domStatus) {
+    savedTargets = Core.addSavedTarget(savedTargets, Core.savedTargetFromEstimate(id, name, est, domStatus, Date.now()));
+    persistSavedTargets();
+  }
+  function unsaveTarget(id) {
+    savedTargets = Core.removeSavedTarget(savedTargets, id);
+    persistSavedTargets();
+  }
+  function clearSavedTargets() {
+    savedTargets = [];
+    persistSavedTargets();
+  }
+  function refreshSavedIfPresent(id, est, domStatus) {
+    if (!est || !isTargetSaved(id)) return;
+    savedTargets = Core.refreshSavedTarget(savedTargets, id, est, domStatus);
+    persistSavedTargets();
+  }
+  function starButtonHtml(id) {
+    const on = isTargetSaved(id);
+    return '<button type="button" class="twin-star' + (on ? ' twin-star-on' : '') + '" data-twin-star="' + escapeHtml(id) + '" title="' +
+      (on ? 'Remove from Saved Targets' : 'Save to Saved Targets') + '" aria-pressed="' + (on ? 'true' : 'false') + '">' + (on ? '★' : '☆') + '</button>';
+  }
+  function formatSavedTime(ts) {
+    if (!ts) return '';
+    try {
+      return new Date(ts).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) + ' ET';
+    } catch (e) {
+      return new Date(ts).toLocaleString();
+    }
+  }
+
+  // =====================================================================
+  // SETTINGS MODAL
+  // =====================================================================
+  function openSettingsModal(onSaved) {
+    const existing = document.getElementById('twin-settings-modal');
+    if (existing) existing.remove();
+
+    const backdrop = document.createElement('div');
+    backdrop.id = 'twin-settings-modal';
+    backdrop.className = 'twin-modal-backdrop';
+
+    const savedKey = String(store.get('twin_api_key', '') || '');
+    const cacheCount = Object.keys(cacheMap).length;
+
+    backdrop.innerHTML = `
+      <div class="twin-modal">
+        <h3>TWIN — Torn Warrant Information Network · Settings</h3>
+        <div class="twin-field">
+          <label for="twin-key-in">Torn API Key (Public or Limited)</label>
+          <input id="twin-key-in" class="twin-input" type="password" autocomplete="off" placeholder="16-character Torn API key" value="${escapeHtml(savedKey)}" />
+          <span class="twin-sub">Stored locally in your browser/Torn PDA. Never sent anywhere except api.torn.com.</span>
+        </div>
+        ${pdaKeyAvailable ? `
+        <div class="twin-field">
+          <label class="twin-check">
+            <input id="twin-pda-key" type="checkbox" ${settings.usePdaKey ? 'checked' : ''} />
+            Use Torn PDA injected API key when manual key is blank
+          </label>
+        </div>` : ''}
+        <div class="twin-field">
+          <label for="twin-rpm-in">Rate Limit Throttle (requests / min, 10–90)</label>
+          <input id="twin-rpm-in" class="twin-input" type="number" min="10" max="90" value="${settings.reqPerMin}" />
+        </div>
+        <div class="twin-field">
+          <label for="twin-ttl-in">Cache TTL (hours, 0.5–72)</label>
+          <input id="twin-ttl-in" class="twin-input" type="number" min="0.5" max="72" step="0.5" value="${settings.cacheTtlHours}" />
+          <span class="twin-sub">Currently cached players: ${cacheCount}</span>
+        </div>
+        <div class="twin-modal-actions">
+          <button type="button" class="twin-btn twin-btn-danger" id="twin-clear-cache">Clear Cache</button>
+          <button type="button" class="twin-btn" id="twin-cancel-settings">Cancel</button>
+          <button type="button" class="twin-btn twin-btn-primary" id="twin-save-settings">Save</button>
+        </div>
+      </div>
+    `;
+
+    document.body.appendChild(backdrop);
+
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) backdrop.remove();
+    });
+    backdrop.querySelector('#twin-cancel-settings').addEventListener('click', () => backdrop.remove());
+    backdrop.querySelector('#twin-clear-cache').addEventListener('click', () => {
+      clearCache();
+      backdrop.querySelector('#twin-clear-cache').textContent = 'Cache Cleared';
+      if (typeof onSaved === 'function') onSaved({ cacheCleared: true });
+    });
+    backdrop.querySelector('#twin-save-settings').addEventListener('click', () => {
+      const k = backdrop.querySelector('#twin-key-in').value.trim();
+      setApiKey(k);
+      const pdaCb = backdrop.querySelector('#twin-pda-key');
+      settings = Core.mergeSettings({
+        usePdaKey: pdaCb ? pdaCb.checked : settings.usePdaKey,
+        reqPerMin: Number(backdrop.querySelector('#twin-rpm-in').value),
+        cacheTtlHours: Number(backdrop.querySelector('#twin-ttl-in').value),
+        fastScan: settings.fastScan,
+        fastSkipRecentJail: settings.fastSkipRecentJail,
+        barCollapsed: settings.barCollapsed,
+        autoDeepCheck: settings.autoDeepCheck,
+        savedOpen: settings.savedOpen,
+      });
+      store.set('twin_settings', settings);
+      backdrop.remove();
+      if (typeof onSaved === 'function') onSaved({ cacheCleared: false });
+    });
+  }
+
+  if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand('TWIN: Settings', () => openSettingsModal());
+    GM_registerMenuCommand('TWIN: Clear Cache', () => clearCache());
+  }
+
+  // =====================================================================
+  // DOM STATUS DETECTION HELPERS
+  // =====================================================================
+  function detectRowDomStatus(li) {
+    if (!li) return 'Okay';
+    const html = li.innerHTML || '';
+    const iconNodes = li.querySelectorAll('[id^="icon"], li[class*="icon"], .icons-wrap li, ul.big.svg li, ul.small.svg li');
+    for (let i = 0; i < iconNodes.length; i++) {
+      const el = iconNodes[i];
+      const id = el.id || '';
+      const cls = String(el.className || '');
+      const title = (el.getAttribute('title') || '') + ' ' + (el.getAttribute('aria-label') || '');
+      if (/^icon70\b/i.test(id) || /\bicon70\b/i.test(cls) || /Federal/i.test(title)) return 'Federal';
+      if (/^icon16\b/i.test(id) || /\bicon16\b/i.test(cls) || /\bIn jail\b|\bJail\b/i.test(title)) return 'Jail';
+      if (/^icon15\b/i.test(id) || /\bicon15\b/i.test(cls) || /\bHospital\b/i.test(title)) return 'Hospital';
+      if (/^icon71\b/i.test(id) || /\bicon71\b/i.test(cls) || /\bTraveling\b|\bAbroad\b/i.test(title)) return 'Abroad';
+      if (/^icon77\b/i.test(id) || /\bicon77\b/i.test(cls) || /\bFallen\b/i.test(title)) return 'Fallen';
+    }
+    if (/id="icon70/i.test(html)) return 'Federal';
+    if (/id="icon16/i.test(html)) return 'Jail';
+    if (/id="icon15/i.test(html)) return 'Hospital';
+    if (/id="icon71/i.test(html)) return 'Abroad';
+    return 'Okay';
+  }
+
+  function detectProfileDomStatus() {
+    const statusEl = document.querySelector('.profile-status .main-desc, .profile-container .status, [class*="statusDesc"]');
+    const txt = statusEl ? (statusEl.textContent || '') : '';
+    if (/federal/i.test(txt)) return 'Federal';
+    if (/in jail/i.test(txt)) return 'Jail';
+    if (/hospital/i.test(txt)) return 'Hospital';
+    if (/traveling|abroad|returning|in (mexico|cayman|canada|hawaii|uk|argentina|switzerland|japan|china|uae|south africa)/i.test(txt)) return 'Abroad';
+    if (/fallen/i.test(txt)) return 'Fallen';
+    return 'Okay';
+  }
+
+  function renderCategoryPills(byCategory, organizedCrimes) {
+    const parts = [];
+    for (let i = 0; i < Core.CAT_KEYS.length; i++) {
+      const k = Core.CAT_KEYS[i];
+      const v = byCategory && byCategory[k] ? byCategory[k] : 0;
+      if (v > 0) {
+        parts.push('<span class="twin-cat-pill">' + Core.CAT_LABELS[k] + ': ' + Core.formatNum(v) + '</span>');
+      }
+    }
+    if (organizedCrimes != null && organizedCrimes > 0) {
+      parts.push('<span class="twin-cat-pill" title="OCs are tracked separately and not added to warrant">OCs (total): ' + Core.formatNum(organizedCrimes) + '</span>');
+    }
+    return parts.length ? '<div class="twin-pills">' + parts.join('') + '</div>' : '<div class="twin-sub">No offenses recorded since last jail snapshot.</div>';
+  }
+
+  function renderSkillsSummary(skills) {
+    if (!skills) return '';
+    const labels = [
+      ['arson', 'Arson'], ['graffiti', 'Graffiti'],
+      ['forgery', 'Forgery'], ['bootlegging', 'Bootleg'],
+      ['scamming', 'Scam'], ['hustling', 'Hustle'], ['card_skimming', 'Skim'],
+      ['cracking', 'Crack'], ['disposal', 'Disposal'],
+      ['burglary', 'Burglary'], ['pickpocketing', 'Pickpocket'], ['shoplifting', 'Shoplift'], ['search_for_cash', 'SFC'],
+    ];
+    const pills = [];
+    for (let i = 0; i < labels.length; i++) {
+      const [key, lbl] = labels[i];
+      if (skills[key] != null) {
+        pills.push('<span class="twin-cat-pill">' + lbl + ' ' + Number(skills[key]) + '</span>');
+      }
+    }
+    return pills.length ? '<div class="twin-pills">' + pills.join('') + '</div>' : '';
+  }
+
+  // =====================================================================
+  // SURFACE 1: ADVANCED SEARCH / USER LIST
+  // =====================================================================
+  function initUserListPage() {
+    const RANGE_LAST = Core.WARRANT_SCALE.length - 1;
+
+    const ulState = {
+      rows: [],        // { id, li, origIdx, domStatus, estimate, scanning, error }
+      rowById: {},
+      scanning: false,
+      paused: false,
+      stopRequested: false,
+      scannedCount: 0,
+      cacheHits: 0,
+      sortBy: 'original',
+      minWarrant: 0,
+      maxWarrant: Infinity,
+      hideNotWorthIt: false,
+      hideV1: false,
+      okayOnly: false,
+      listObserver: null,
+      applyingDom: false,
+      skippedNonOkay: 0,
+      skippedJail: 0,
+      deepQueue: [],
+      deepQueued: {},
+      deepTried: {},
+      deepRunning: false,
+      deepDone: 0,
+    };
+
+    function bindRangeSlider(bar) {
+      const minIn = bar.querySelector('#twin-range-min');
+      const maxIn = bar.querySelector('#twin-range-max');
+      const fill = bar.querySelector('#twin-range-fill');
+      const label = bar.querySelector('#twin-range-label');
+      const resetBtn = bar.querySelector('#twin-range-reset');
+
+      function sync(changed) {
+        let a = Math.round(Number(minIn.value));
+        let b = Math.round(Number(maxIn.value));
+        // Keep thumbs from crossing: the thumb being dragged stops at the other one.
+        if (a > b) {
+          if (changed === 'min') a = b; else b = a;
+        }
+        const lo = a;
+        const hi = b;
+        minIn.value = String(lo);
+        maxIn.value = String(hi);
+        const loPct = (lo / RANGE_LAST) * 100;
+        const hiPct = (hi / RANGE_LAST) * 100;
+        fill.style.left = loPct + '%';
+        fill.style.width = Math.max(0, hiPct - loPct) + '%';
+        // Put the thumb that still has room to move on top when they meet.
+        const minOnTop = lo >= RANGE_LAST - 1 || (lo === hi && lo > RANGE_LAST / 2);
+        minIn.style.zIndex = minOnTop ? '4' : '3';
+        maxIn.style.zIndex = minOnTop ? '3' : '4';
+        ulState.minWarrant = Core.WARRANT_SCALE[lo];
+        ulState.maxWarrant = Core.WARRANT_SCALE[hi];
+        label.textContent = Core.formatRangeLabel(ulState.minWarrant, ulState.maxWarrant);
+        minIn.setAttribute('aria-valuetext', Core.formatScaleValue(ulState.minWarrant));
+        maxIn.setAttribute('aria-valuetext', Core.formatScaleValue(ulState.maxWarrant));
+        resetBtn.hidden = !(lo > 0 || hi < RANGE_LAST);
+        applySortAndFilter();
+        if (changed !== 'init') queueAutoDeepForVisible();
+      }
+
+      minIn.addEventListener('input', () => sync('min'));
+      maxIn.addEventListener('input', () => sync('max'));
+      minIn.addEventListener('change', () => sync('min'));
+      maxIn.addEventListener('change', () => sync('max'));
+      resetBtn.addEventListener('click', () => {
+        minIn.value = '0';
+        maxIn.value = String(RANGE_LAST);
+        sync('reset');
+      });
+      sync('init');
+    }
+
+
+    // ---------- v1.2.0: Saved Targets drawer ----------
+    function rowPlayerName(row) {
+      const link = row.li.querySelector('a[href*="profiles.php?XID="]');
+      const txt = link ? (link.textContent || '').replace(/\s+/g, ' ').trim() : '';
+      return txt || ('Player ' + row.id);
+    }
+
+    function updateStarButtons(root, id) {
+      if (!root) return;
+      const on = isTargetSaved(id);
+      root.querySelectorAll('[data-twin-star]').forEach((btn) => {
+        if (btn.getAttribute('data-twin-star') !== String(id)) return;
+        btn.textContent = on ? '★' : '☆';
+        btn.classList.toggle('twin-star-on', on);
+        btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+        btn.title = on ? 'Remove from Saved Targets' : 'Save to Saved Targets';
+      });
+    }
+
+    function toggleSaveRow(row) {
+      if (isTargetSaved(row.id)) unsaveTarget(row.id);
+      else if (row.estimate) saveTarget(row.id, rowPlayerName(row), row.estimate, row.domStatus);
+    }
+
+    function renderSavedDrawer() {
+      const bar = document.getElementById('twin-bar');
+      if (!bar) return;
+      const list = Core.normalizeSavedTargets(savedTargets);
+      const btn = bar.querySelector('#twin-saved-btn');
+      const drawer = bar.querySelector('#twin-saved-drawer');
+      if (btn) {
+        btn.textContent = '★ Saved Targets (' + list.length + ')';
+        btn.classList.toggle('twin-saved-open', !!settings.savedOpen);
+      }
+      if (!drawer) return;
+      drawer.hidden = !settings.savedOpen;
+      if (!settings.savedOpen) return;
+      let html = '<div class="twin-saved-head"><strong>Saved Targets (' + list.length + ')</strong>' +
+        '<span class="twin-sub">Sorted by est. warrant high → low · kept across pages &amp; reloads</span>' +
+        (list.length ? '<button type="button" class="twin-btn twin-btn-sm twin-btn-danger" id="twin-saved-clear">Clear All</button>' : '') +
+        '</div>';
+      if (!list.length) {
+        html += '<div class="twin-sub">No saved targets yet. Tap ☆ on a scanned row or on a player profile to save it.</div>';
+      }
+      list.forEach((t) => {
+        const id = escapeHtml(t.id);
+        let val;
+        if (t.tier === 'v1') val = '<span class="twin-row-meta">Crimes 1.0 (unmodeled)</span>';
+        else if (t.tier === 'reset') val = '<span class="twin-row-meta">Warrant reset (in ' + escapeHtml(t.domStatus || 'Jail') + ')</span>';
+        else if (t.mid == null) val = '<span class="twin-row-meta">No estimate</span>';
+        else val = '<span class="twin-row-val">' + Core.formatMoney(t.low) + '–' + Core.formatMoney(t.high) + ' (~' + Core.formatMoney(t.mid) + ')</span>';
+        html += '<div class="twin-saved-item" data-id="' + id + '">' +
+          tierBadgeHtml(t.tier, t.tierLabel || 'Saved') +
+          '<a class="twin-saved-name" href="/profiles.php?XID=' + id + '">' + escapeHtml(t.name) + ' [' + id + ']</a>' +
+          '<a class="twin-saved-attack" href="/loader.php?sid=attack&amp;user2ID=' + id + '">Attack</a>' +
+          val +
+          '<span class="twin-row-meta">· ' + Core.formatDays(t.daysSinceJail) + ' since jail · ' + Core.formatNum(t.totalOffenses) + ' crimes</span>' +
+          '<span class="twin-sub">saved ' + escapeHtml(formatSavedTime(t.savedAt)) + '</span>' +
+          '<button type="button" class="twin-saved-remove" data-remove="' + id + '" title="Remove">×</button>' +
+          '</div>';
+      });
+      drawer.innerHTML = html;
+      const clearBtn = drawer.querySelector('#twin-saved-clear');
+      if (clearBtn) {
+        clearBtn.addEventListener('click', () => {
+          if (window.confirm('Remove all ' + list.length + ' saved targets?')) clearSavedTargets();
+        });
+      }
+      drawer.querySelectorAll('[data-remove]').forEach((b) => {
+        b.addEventListener('click', () => unsaveTarget(b.getAttribute('data-remove')));
+      });
+    }
+
+    // ---------- v1.2.0: Auto-Deep-Check hits ----------
+    function autoDeepEligible(row) {
+      if (!row || row.scanning || row.deepening || row.error || !row.estimate) return false;
+      if (ulState.deepTried[row.id]) return false;
+      return Core.shouldAutoDeepCheck(row.estimate, {
+        enabled: settings.autoDeepCheck && settings.fastScan,
+        minWarrant: ulState.minWarrant,
+        maxWarrant: ulState.maxWarrant,
+      });
+    }
+
+    function queueAutoDeep(row) {
+      if (!autoDeepEligible(row) || ulState.deepQueued[row.id]) return;
+      ulState.deepQueued[row.id] = true;
+      ulState.deepQueue.push(row.id);
+      pumpDeepQueue();
+    }
+
+    function queueAutoDeepForVisible() {
+      // A previous Stop only applies to that scan; a new trigger (slider / toggle) may deep-check again.
+      if (!ulState.scanning) ulState.stopRequested = false;
+      ulState.rows.forEach((r) => queueAutoDeep(r));
+    }
+
+    async function pumpDeepQueue() {
+      if (ulState.deepRunning) return;
+      ulState.deepRunning = true;
+      try {
+        while (ulState.deepQueue.length) {
+          while (ulState.paused && !ulState.stopRequested) await sleep(250);
+          if (ulState.stopRequested) { ulState.deepQueue.length = 0; ulState.deepQueued = {}; break; }
+          const id = ulState.deepQueue.shift();
+          delete ulState.deepQueued[id];
+          const row = ulState.rowById[id];
+          if (!row || !autoDeepEligible(row)) continue;
+          if (!getApiKey()) break;
+          ulState.deepTried[id] = true;
+          row.deepening = true;
+          renderRowBadge(row);
+          try {
+            const res = await fetchPlayerEstimate(row.id, { deep: true, domStatus: row.domStatus, forceRefresh: false, fastSkipRecentJail: false });
+            row.estimate = res.estimate;
+            ulState.deepDone++;
+            refreshSavedIfPresent(row.id, row.estimate, row.domStatus);
+          } catch (err) {
+            if (err && (err.code === 2 || err.code === 1 || err.code === 10 || err.code === 13 || err.code === 18 || err.code === 5)) {
+              ulState.stopRequested = true;
+              ulState.deepQueue.length = 0;
+              updateProgressBar(err.code === 5 ? 'Rate limited (code 5) — stopped.' : 'Invalid API key — check ⚙ Settings.');
+            }
+          } finally {
+            row.deepening = false;
+            renderRowBadge(row);
+            applySortAndFilter();
+            updateProgressBar();
+          }
+        }
+      } finally {
+        ulState.deepRunning = false;
+      }
+    }
+
+    function findListContainer() {
+      return document.querySelector('ul.user-info-list-wrap');
+    }
+
+    function ensureControlBar(listEl) {
+      let bar = document.getElementById('twin-bar');
+      if (bar) return bar;
+      bar = document.createElement('div');
+      bar.id = 'twin-bar';
+      bar.className = 'twin-box' + (settings.barCollapsed ? ' twin-collapsed' : '');
+      bar.innerHTML = `
+        <div class="twin-header">
+          <div class="twin-title">
+            <span>TWIN</span> <span class="twin-sub">Torn Warrant Information Network</span>
+            <span class="twin-sub" id="twin-progress">Ready</span>
+          </div>
+          <div class="twin-row" style="gap:6px;">
+            <button type="button" class="twin-btn twin-btn-sm" id="twin-settings-btn" title="Settings">⚙ Settings</button>
+            <button type="button" class="twin-btn twin-btn-sm" id="twin-collapse-btn" title="Collapse/Expand">${settings.barCollapsed ? '▸' : '▾'}</button>
+          </div>
+        </div>
+        <div class="twin-body">
+          <div class="twin-row">
+            <button type="button" class="twin-btn twin-btn-primary" id="twin-scan-btn">Scan Visible</button>
+            <button type="button" class="twin-btn" id="twin-pause-btn" disabled>Pause</button>
+            <button type="button" class="twin-btn twin-btn-danger" id="twin-stop-btn" disabled>Stop</button>
+            <label class="twin-check" title="2 calls/player (skips reset-day & skills; click any row for Deep Check)">
+              <input type="checkbox" id="twin-fast-scan" ${settings.fastScan ? 'checked' : ''} />
+              Fast Scan (2 calls)
+            </label>
+            <label class="twin-check" title="In Fast Scan, skip baseline call if jailed < 1 day ago (1 call/player)">
+              <input type="checkbox" id="twin-fast-skip" ${settings.fastSkipRecentJail ? 'checked' : ''} />
+              Skip &lt;1d Jail
+            </label>
+            <label class="twin-check" title="During Fast Scan, automatically load reset-day crimes + Crimes 2.0 skills for players whose estimate lands inside the slider range (or ≥ $100k when the slider is Any)">
+              <input type="checkbox" id="twin-auto-deep" ${settings.autoDeepCheck ? 'checked' : ''} />
+              Auto-Deep-Check hits
+            </label>
+            <button type="button" class="twin-btn twin-btn-sm twin-saved-btn" id="twin-saved-btn" title="Show / hide saved targets">★ Saved Targets (0)</button>
+            <span class="twin-status-text" id="twin-api-msg"></span>
+          </div>
+          <div class="twin-row">
+            <label class="twin-check">Sort:
+              <select class="twin-select" id="twin-sort">
+                <option value="original">Original order</option>
+                <option value="warrant_desc">Est. Warrant (High → Low)</option>
+                <option value="warrant_asc">Est. Warrant (Low → High)</option>
+                <option value="days_desc">Days Since Jail (High → Low)</option>
+                <option value="offenses_desc">Offenses Since Jail (High → Low)</option>
+              </select>
+            </label>
+            <label class="twin-check"><input type="checkbox" id="twin-hide-low" /> Hide Not Worth It</label>
+            <label class="twin-check"><input type="checkbox" id="twin-hide-v1" /> Hide Crimes 1.0</label>
+            <label class="twin-check"><input type="checkbox" id="twin-okay-only" /> Okay Only</label>
+            <span class="twin-count" id="twin-showing">Showing 0 / 0 players</span>
+          </div>
+          <div class="twin-row">
+            <div class="twin-range" id="twin-range">
+              <div class="twin-range-head">
+                <span class="twin-range-label" id="twin-range-label" aria-live="polite">Warrant: Any</span>
+                <button type="button" class="twin-btn twin-range-reset" id="twin-range-reset" hidden>Reset</button>
+              </div>
+              <div class="twin-range-slider">
+                <div class="twin-range-track"></div>
+                <div class="twin-range-fill" id="twin-range-fill"></div>
+                <input type="range" id="twin-range-min" min="0" max="${RANGE_LAST}" step="1" value="0" aria-label="Minimum estimated warrant" />
+                <input type="range" id="twin-range-max" min="0" max="${RANGE_LAST}" step="1" value="${RANGE_LAST}" aria-label="Maximum estimated warrant" />
+              </div>
+              <div class="twin-range-ticks" aria-hidden="true"><span style="left:0.00%">$0</span><span style="left:43.75%">$500k</span><span style="left:56.25%">$1M</span><span style="left:68.75%">$2M</span><span style="left:100.00%">Any</span></div>
+            </div>
+          </div>
+          <div class="twin-saved-drawer" id="twin-saved-drawer" ${settings.savedOpen ? '' : 'hidden'}></div>
+        </div>
+      `;
+
+      const anchor = listEl.parentNode;
+      if (anchor) anchor.insertBefore(bar, listEl);
+
+      // Bind toolbar events
+      bar.querySelector('#twin-collapse-btn').addEventListener('click', () => {
+        settings.barCollapsed = !settings.barCollapsed;
+        store.set('twin_settings', settings);
+        bar.classList.toggle('twin-collapsed', settings.barCollapsed);
+        bar.querySelector('#twin-collapse-btn').textContent = settings.barCollapsed ? '▸' : '▾';
+      });
+
+      bar.querySelector('#twin-settings-btn').addEventListener('click', () => {
+        openSettingsModal((info) => {
+          if (info && info.cacheCleared) {
+            ulState.rows.forEach((r) => { r.estimate = null; renderRowBadge(r); });
+            applySortAndFilter();
+          }
+          updateProgressBar();
+        });
+      });
+
+      bar.querySelector('#twin-fast-scan').addEventListener('change', (e) => {
+        settings.fastScan = !!e.target.checked;
+        store.set('twin_settings', settings);
+      });
+      bar.querySelector('#twin-fast-skip').addEventListener('change', (e) => {
+        settings.fastSkipRecentJail = !!e.target.checked;
+        store.set('twin_settings', settings);
+      });
+
+      bar.querySelector('#twin-scan-btn').addEventListener('click', () => startBulkScan());
+      bar.querySelector('#twin-pause-btn').addEventListener('click', () => {
+        if (!ulState.scanning) return;
+        ulState.paused = !ulState.paused;
+        bar.querySelector('#twin-pause-btn').textContent = ulState.paused ? 'Resume' : 'Pause';
+        updateProgressBar();
+      });
+      bar.querySelector('#twin-stop-btn').addEventListener('click', () => {
+        ulState.stopRequested = true;
+        ulState.paused = false;
+        ulState.deepQueue.length = 0;
+        ulState.deepQueued = {};
+        updateProgressBar();
+      });
+
+      bar.querySelector('#twin-sort').addEventListener('change', (e) => {
+        ulState.sortBy = e.target.value;
+        applySortAndFilter();
+      });
+      bindRangeSlider(bar);
+      bar.querySelector('#twin-auto-deep').addEventListener('change', (e) => {
+        settings.autoDeepCheck = !!e.target.checked;
+        store.set('twin_settings', settings);
+        if (settings.autoDeepCheck) queueAutoDeepForVisible();
+      });
+      bar.querySelector('#twin-saved-btn').addEventListener('click', () => {
+        settings.savedOpen = !settings.savedOpen;
+        store.set('twin_settings', settings);
+        renderSavedDrawer();
+      });
+      onSavedTargetsChange(() => {
+        renderSavedDrawer();
+        ulState.rows.forEach((r) => updateStarButtons(r.li, r.id));
+      });
+      bar.querySelector('#twin-hide-low').addEventListener('change', (e) => {
+        ulState.hideNotWorthIt = !!e.target.checked;
+        applySortAndFilter();
+      });
+      bar.querySelector('#twin-hide-v1').addEventListener('change', (e) => {
+        ulState.hideV1 = !!e.target.checked;
+        applySortAndFilter();
+      });
+      bar.querySelector('#twin-okay-only').addEventListener('change', (e) => {
+        ulState.okayOnly = !!e.target.checked;
+        applySortAndFilter();
+      });
+
+      return bar;
+    }
+
+    function updateProgressBar(msg) {
+      const bar = document.getElementById('twin-bar');
+      if (!bar) return;
+      const prog = bar.querySelector('#twin-progress');
+      const total = ulState.rows.length;
+      const scanned = ulState.rows.filter((r) => r.estimate != null && !(r.estimate.tier === 'reset' && (r.domStatus === 'Jail' || r.domStatus === 'Federal'))).length;
+      const rpm = apiQueue.currentRpm();
+      const stateLabel = ulState.scanning ? (ulState.paused ? 'Paused · ' : 'Scanning · ') : '';
+      const skipped = ulState.skippedNonOkay + ulState.skippedJail;
+      const eligible = Math.max(0, total - skipped);
+      const skippedTxt = (ulState.skippedNonOkay ? ' · Skipped ' + ulState.skippedNonOkay + ' non-Okay' : '') + (ulState.skippedJail ? ' · Skipped ' + ulState.skippedJail + ' Jail/Fed' : '');
+      const deepTxt = (ulState.deepDone ? ' · Deep-checked ' + ulState.deepDone : '') + (ulState.deepQueue.length ? ' · Deep queue ' + ulState.deepQueue.length : '');
+      prog.textContent = stateLabel + 'Scanned ' + scanned + '/' + (skipped ? eligible : total) + skippedTxt + ' · ' + rpm + '/' + settings.reqPerMin + ' req/min · Cache hits: ' + ulState.cacheHits + deepTxt;
+
+      bar.querySelector('#twin-scan-btn').disabled = ulState.scanning || total === 0;
+      bar.querySelector('#twin-pause-btn').disabled = !ulState.scanning;
+      bar.querySelector('#twin-pause-btn').textContent = ulState.paused ? 'Resume' : 'Pause';
+      bar.querySelector('#twin-stop-btn').disabled = !ulState.scanning;
+
+      if (msg !== undefined) {
+        bar.querySelector('#twin-api-msg').textContent = msg;
+      }
+    }
+
+    function renderRowBadge(row) {
+      let wrap = row.li.querySelector('.twin-row-wrap');
+      if (!wrap) {
+        wrap = document.createElement('div');
+        wrap.className = 'twin-row-wrap';
+        row.li.appendChild(wrap);
+      }
+
+      const wasOpen = !!wrap.querySelector('.twin-row-drawer.twin-open');
+      const est = row.estimate;
+      let pillHtml = '';
+      let drawerHtml = '';
+
+      if (row.scanning) {
+        pillHtml = tierBadgeHtml('unscanned', 'Scanning…') + '<span class="twin-row-meta">Fetching crime &amp; jail snapshots…</span>';
+      } else if (row.error) {
+        pillHtml = tierBadgeHtml('reset', 'Error') + '<span class="twin-row-meta">' + escapeHtml(row.error) + '</span>';
+      } else if (!est && row.skipped) {
+        pillHtml = tierBadgeHtml('unscanned', 'Skipped') +
+          '<span class="twin-row-skipped">Status: ' + escapeHtml(row.domStatus) + ' — skipped before API calls' + (row.skipped === 'non-okay' ? ' (Okay Only)' : '') + '. Click to scan anyway.</span>';
+      } else if (!est) {
+        const statusNote = row.domStatus && row.domStatus !== 'Okay' ? ' · Status: ' + row.domStatus : '';
+        pillHtml = tierBadgeHtml('unscanned', 'Unscanned') +
+          '<span class="twin-row-meta">Click to scan player' + escapeHtml(statusNote) + '</span>' +
+          '<span class="twin-elig" title="Hidden Torn eligibility check still decides whether Arrest appears">Eligibility hidden</span>';
+      } else if (est.tier === 'v1') {
+        pillHtml = tierBadgeHtml('v1', 'Crimes 1.0') +
+          '<span class="twin-row-meta">Unmodeled (legacy Crimes 1.0) · Last jail: ' + Core.formatDays(est.daysSinceJail) + '</span>';
+        drawerHtml = '<div class="twin-sub">Crimes 1.0 players use different categories and are not modeled by this estimator.</div>';
+      } else if (est.tier === 'reset') {
+        pillHtml = tierBadgeHtml('reset', est.domStatus === 'Federal' ? 'Federal' : 'In Jail') +
+          '<span class="twin-row-meta">Warrant reset / unavailable</span>';
+        drawerHtml = '<div class="twin-sub">Player is currently in ' + escapeHtml(est.domStatus) + '. Warrant resets on jail.</div>';
+      } else {
+        const rangeStr = Core.formatMoney(est.low) + '–' + Core.formatMoney(est.high) + ' (~' + Core.formatMoney(est.mid) + ')';
+        const cautionHtml = est.longStreakCaution ? '<span class="twin-caution" title="Long jail-free streak (>90d) — could have hidden crit-fail reset">⚠ &gt;90d streak</span>' : '';
+        const modeTag = est.hasSkills ? '' : '<span class="twin-sub">[fast]</span>';
+        pillHtml = tierBadgeHtml(est.tier, est.tierLabel) +
+          '<span class="twin-row-val">' + rangeStr + '</span>' +
+          '<span class="twin-row-meta">· ' + Core.formatDays(est.daysSinceJail) + ' · ' + Core.formatNum(est.totalOffenses) + ' crimes</span>' +
+          cautionHtml + modeTag +
+          '<span class="twin-elig" title="Hidden Torn eligibility check still decides whether Arrest appears">Eligibility hidden</span>';
+
+        const notesHtml = est.notes && est.notes.length
+          ? '<ul class="twin-note-list">' + est.notes.map((n) => '<li>' + escapeHtml(n) + '</li>').join('') + '</ul>'
+          : '';
+        drawerHtml = `
+          <div class="twin-row" style="justify-content:space-between;margin-bottom:4px;">
+            <span><strong>Category model:</strong> ${Core.formatMoney(est.mid)} (${Core.formatMoney(est.low)}–${Core.formatMoney(est.high)}) · <strong>Flat model:</strong> ${Core.formatMoney(est.flatMid)}</span>
+            <span class="twin-sub">Last jail snapshot: ${escapeHtml(est.lastJailDate || 'Never/Unknown')} (${Core.formatDays(est.daysSinceJail)})</span>
+          </div>
+          ${renderCategoryPills(est.byCategory, null)}
+          ${est.skills ? '<div class="twin-sub" style="margin-top:4px;">Crimes 2.0 Skills:</div>' + renderSkillsSummary(est.skills) : ''}
+          ${notesHtml}
+          <div class="twin-row" style="margin-top:6px;">
+            ${!est.hasSkills ? '<button type="button" class="twin-btn twin-btn-sm twin-btn-primary twin-deep-btn">Deep Check (Skills + Reset Day)</button>' : ''}
+            <button type="button" class="twin-btn twin-btn-sm twin-rescan-btn">Rescan</button>
+          </div>
+        `;
+      }
+
+      const starHtml = est && !row.scanning ? starButtonHtml(row.id) : '';
+      const deepTag = row.deepening ? '<span class="twin-row-deepening">Deep-checking…</span>' : '';
+      wrap.innerHTML =
+        '<div class="twin-row-pill">' + pillHtml + deepTag + starHtml + '</div>' +
+        (drawerHtml ? '<div class="twin-row-drawer' + (wasOpen ? ' twin-open' : '') + '">' + drawerHtml + '</div>' : '');
+
+      const pillEl = wrap.querySelector('.twin-row-pill');
+      const drawerEl = wrap.querySelector('.twin-row-drawer');
+      if (pillEl) {
+        pillEl.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (!row.estimate && !row.scanning) {
+            scanSingleRow(row, { deep: !settings.fastScan, forceRefresh: false });
+          } else if (drawerEl) {
+            drawerEl.classList.toggle('twin-open');
+          }
+        });
+      }
+      const deepBtn = wrap.querySelector('.twin-deep-btn');
+      if (deepBtn) {
+        deepBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          scanSingleRow(row, { deep: true, forceRefresh: false });
+        });
+      }
+      const starBtn = wrap.querySelector('[data-twin-star]');
+      if (starBtn) {
+        starBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          e.preventDefault();
+          toggleSaveRow(row);
+        });
+      }
+      const rescanBtn = wrap.querySelector('.twin-rescan-btn');
+      if (rescanBtn) {
+        rescanBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          scanSingleRow(row, { deep: true, forceRefresh: true });
+        });
+      }
+    }
+
+    async function scanSingleRow(row, opts) {
+      if (!getApiKey()) {
+        updateProgressBar('Set your Torn API key in ⚙ Settings first.');
+        openSettingsModal();
+        return;
+      }
+      row.scanning = true;
+      row.error = null;
+      renderRowBadge(row);
+      try {
+        const res = await fetchPlayerEstimate(row.id, {
+          deep: !!opts.deep,
+          domStatus: row.domStatus,
+          forceRefresh: !!opts.forceRefresh,
+          fastSkipRecentJail: settings.fastSkipRecentJail,
+        });
+        row.estimate = res.estimate;
+        row.skipped = null;
+        if (res.fromCache) ulState.cacheHits++;
+        refreshSavedIfPresent(row.id, row.estimate, row.domStatus);
+      } catch (err) {
+        row.error = err && err.message ? err.message : 'Scan failed';
+        if (err && (err.code === 2 || err.code === 1 || err.code === 10 || err.code === 13 || err.code === 18)) {
+          ulState.stopRequested = true;
+          updateProgressBar('Invalid API key — check ⚙ Settings.');
+        } else if (err && err.code === 5) {
+          ulState.stopRequested = true;
+          updateProgressBar('Rate limited (code 5) — stopped scan.');
+        }
+      } finally {
+        row.scanning = false;
+        renderRowBadge(row);
+        applySortAndFilter();
+        updateProgressBar();
+        if (!opts.deep) queueAutoDeep(row);
+      }
+    }
+
+    async function startBulkScan() {
+      if (ulState.scanning) return;
+      if (!getApiKey()) {
+        updateProgressBar('Set your Torn API key in ⚙ Settings first.');
+        openSettingsModal();
+        return;
+      }
+      ulState.scanning = true;
+      ulState.paused = false;
+      ulState.stopRequested = false;
+      ulState.skippedNonOkay = 0;
+      ulState.skippedJail = 0;
+      ulState.deepDone = 0;
+      updateProgressBar('');
+
+      const snapshotRows = ulState.rows.slice();
+      for (let i = 0; i < snapshotRows.length; i++) {
+        if (ulState.stopRequested) break;
+        while (ulState.paused && !ulState.stopRequested) {
+          await sleep(250);
+        }
+        if (ulState.stopRequested) break;
+
+        const row = snapshotRows[i];
+        // Skip rows already scanned at the requested depth
+        if (row.estimate && (settings.fastScan || row.estimate.hasSkills || row.estimate.tier === 'v1')) {
+          continue;
+        }
+        // Pre-filter from DOM status icons BEFORE any API call (0 calls spent).
+        row.domStatus = detectRowDomStatus(row.li);
+        const decision = Core.scanSkipDecision(row.domStatus, ulState.okayOnly);
+        if (decision.skip) {
+          if (decision.markReset) {
+            ulState.skippedJail++;
+            if (!row.estimate || row.estimate.tier !== 'reset') {
+              row.estimate = Core.estimateWarrant({
+                cur: { criminaloffenses: 0 },
+                base: { criminaloffenses: 0 },
+                jailedTimestamp: Math.floor(Date.now() / 1000),
+                domStatus: row.domStatus,
+                hasV2: true,
+              });
+            }
+          } else {
+            ulState.skippedNonOkay++;
+            if (!row.estimate) row.skipped = decision.reason;
+          }
+          renderRowBadge(row);
+          applySortAndFilter();
+          updateProgressBar();
+          continue;
+        }
+        row.skipped = null;
+
+        await scanSingleRow(row, { deep: !settings.fastScan, forceRefresh: false });
+      }
+
+      ulState.scanning = false;
+      ulState.paused = false;
+      // Catch hits that came from cache or were scanned before the slider moved.
+      if (!ulState.stopRequested) queueAutoDeepForVisible();
+      updateProgressBar(ulState.stopRequested ? 'Scan stopped.' : 'Scan complete.');
+    }
+
+    function applySortAndFilter() {
+      const listEl = findListContainer();
+      if (!listEl) return;
+
+      const { visible, hidden } = Core.filterAndSortRows(ulState.rows, {
+        sortBy: ulState.sortBy,
+        minWarrant: ulState.minWarrant,
+        maxWarrant: ulState.maxWarrant,
+        hideNotWorthIt: ulState.hideNotWorthIt,
+        hideV1: ulState.hideV1,
+        okayOnly: ulState.okayOnly,
+      });
+
+      ulState.applyingDom = true;
+      try {
+        for (let i = 0; i < visible.length; i++) {
+          visible[i].li.classList.remove('twin-hidden-row');
+          listEl.appendChild(visible[i].li);
+        }
+        for (let i = 0; i < hidden.length; i++) {
+          hidden[i].li.classList.add('twin-hidden-row');
+          listEl.appendChild(hidden[i].li);
+        }
+      } finally {
+        ulState.applyingDom = false;
+      }
+
+      const showingEl = document.getElementById('twin-showing');
+      if (showingEl) {
+        showingEl.textContent = 'Showing ' + visible.length + ' / ' + ulState.rows.length + ' players';
+      }
+    }
+
+    function collectRows(listEl) {
+      const lis = Array.from(listEl.children).filter((el) => el.tagName === 'LI' && el.querySelector('a[href*="profiles.php?XID="]'));
+      const newRows = [];
+      const newById = {};
+
+      for (let i = 0; i < lis.length; i++) {
+        const li = lis[i];
+        const link = li.querySelector('a[href*="profiles.php?XID="]');
+        const m = link && link.href ? link.href.match(/XID=(\d+)/i) : null;
+        if (!m) continue;
+        const id = m[1];
+        const origIdx = li.dataset.twinOrigIdx != null ? Number(li.dataset.twinOrigIdx) : i;
+        li.dataset.twinOrigIdx = String(origIdx);
+        const domStatus = detectRowDomStatus(li);
+
+        const prev = ulState.rowById[id];
+        let estimate = prev && prev.li === li ? prev.estimate : null;
+        if (!estimate) {
+          const cached = getCachedEntry(id);
+          if (cached && cached.raw) {
+            estimate = Core.estimateWarrant(Object.assign({}, cached.raw, { domStatus }));
+          }
+        }
+
+        const row = { id, li, origIdx, domStatus, estimate, scanning: false, error: null, skipped: !estimate && prev && prev.li === li ? (prev.skipped || null) : null };
+        newRows.push(row);
+        newById[id] = row;
+      }
+
+      ulState.rows = newRows;
+      ulState.rowById = newById;
+      for (let i = 0; i < newRows.length; i++) {
+        renderRowBadge(newRows[i]);
+      }
+      applySortAndFilter();
+      updateProgressBar();
+      renderSavedDrawer();
+    }
+
+    function attachToList() {
+      const listEl = findListContainer();
+      if (!listEl) return false;
+      ensureControlBar(listEl);
+      collectRows(listEl);
+
+      if (ulState.listObserver) ulState.listObserver.disconnect();
+      let debounceTimer = null;
+      ulState.listObserver = new MutationObserver(() => {
+        if (ulState.applyingDom) return;
+        clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+          const currentIds = Array.from(listEl.children)
+            .map((el) => {
+              const a = el.querySelector && el.querySelector('a[href*="profiles.php?XID="]');
+              const m = a && a.href ? a.href.match(/XID=(\d+)/i) : null;
+              return m ? m[1] : '';
+            })
+            .filter(Boolean);
+          const prevIds = ulState.rows.map((r) => r.id);
+          const changed = currentIds.length !== prevIds.length || currentIds.some((id) => !ulState.rowById[id]);
+          if (changed) {
+            if (ulState.scanning) ulState.stopRequested = true;
+            // Clear stale origIdx so new page starts at 0..N-1
+            Array.from(listEl.children).forEach((el) => { if (el.dataset) delete el.dataset.twinOrigIdx; });
+            collectRows(listEl);
+          }
+        }, 250);
+      });
+      ulState.listObserver.observe(listEl, { childList: true });
+      return true;
+    }
+
+    // Wait for Torn's async UserList to render
+    let tries = 0;
+    const bootTimer = setInterval(() => {
+      tries++;
+      if (attachToList() || tries > 60) {
+        clearInterval(bootTimer);
+      }
+    }, 300);
+
+    window.addEventListener('hashchange', () => {
+      if (ulState.scanning) ulState.stopRequested = true;
+      setTimeout(() => {
+        const listEl = findListContainer();
+        if (listEl) {
+          Array.from(listEl.children).forEach((el) => { if (el.dataset) delete el.dataset.twinOrigIdx; });
+          collectRows(listEl);
+        }
+      }, 600);
+    });
+  }
+
+  // =====================================================================
+  // SURFACE 2: PLAYER PROFILE (profiles.php?XID=...)
+  // =====================================================================
+  function initProfilePage() {
+    const m = window.location.search.match(/[?&]XID=(\d+)/i);
+    if (!m) return;
+    const playerId = m[1];
+
+    let profileEst = null;
+    let profileDomStatus = 'Okay';
+    function profilePlayerName() {
+      const el = document.querySelector('.profile-container .name, [class*="profile-name"], .profile-wrapper h4, h4');
+      let txt = el ? (el.textContent || '').replace(/\s+/g, ' ').trim() : '';
+      txt = txt.replace(/\s*\[\d+\]\s*$/, '').trim();
+      if (!txt) {
+        const t = (document.title || '').replace(/\s*\|.*$/, '').trim();
+        txt = t && !/^torn$/i.test(t) ? t : '';
+      }
+      return txt || ('Player ' + playerId);
+    }
+    function updateProfileStar() {
+      const btn = document.getElementById('twin-prof-star');
+      if (!btn) return;
+      btn.hidden = !profileEst;
+      const on = isTargetSaved(playerId);
+      btn.textContent = on ? '★' : '☆';
+      btn.classList.toggle('twin-star-on', on);
+      btn.title = on ? 'Remove from Saved Targets' : 'Save to Saved Targets';
+    }
+
+    function mountCard() {
+      if (document.getElementById('twin-profile-card')) return true;
+      const host = document.querySelector('.profile-wrapper, #profileroot, .content-wrapper');
+      if (!host) return false;
+
+      const card = document.createElement('div');
+      card.id = 'twin-profile-card';
+      card.className = 'twin-box';
+      card.innerHTML = `
+        <div class="twin-header">
+          <div class="twin-title">
+            <span>TWIN</span> <span class="twin-sub">Torn Warrant Information Network</span>
+            <span id="twin-prof-tier"></span>
+          </div>
+          <div class="twin-row" style="gap:6px;">
+            <span class="twin-elig" title="Hidden Torn eligibility check still decides whether Arrest appears">Eligibility hidden</span>
+            <button type="button" class="twin-star" id="twin-prof-star" data-twin-star="${playerId}" title="Save to Saved Targets" hidden>☆</button>
+            <button type="button" class="twin-btn twin-btn-sm" id="twin-prof-refresh">Refresh</button>
+            <button type="button" class="twin-btn twin-btn-sm" id="twin-prof-settings">⚙</button>
+          </div>
+        </div>
+        <div class="twin-body" id="twin-prof-body">
+          <div class="twin-sub">Loading warrant estimate…</div>
+        </div>
+      `;
+      host.insertBefore(card, host.firstChild);
+
+      card.querySelector('#twin-prof-refresh').addEventListener('click', () => loadProfileData(true));
+      card.querySelector('#twin-prof-star').addEventListener('click', () => {
+        if (!profileEst) return;
+        if (isTargetSaved(playerId)) unsaveTarget(playerId);
+        else saveTarget(playerId, profilePlayerName(), profileEst, profileDomStatus);
+      });
+      onSavedTargetsChange(() => updateProfileStar());
+      card.querySelector('#twin-prof-settings').addEventListener('click', () => openSettingsModal(() => loadProfileData(false)));
+
+      loadProfileData(false);
+      return true;
+    }
+
+    async function loadProfileData(forceRefresh) {
+      const body = document.getElementById('twin-prof-body');
+      const tierSlot = document.getElementById('twin-prof-tier');
+      if (!body) return;
+
+      if (!getApiKey()) {
+        tierSlot.innerHTML = tierBadgeHtml('unscanned', 'No API Key');
+        body.innerHTML = '<div class="twin-sub">Configure your Public or Limited Torn API key in ⚙ Settings to estimate warrants.</div>';
+        return;
+      }
+
+      body.innerHTML = '<div class="twin-sub">Fetching crime history, jail snapshots, skills &amp; bounties…</div>';
+      const domStatus = detectProfileDomStatus();
+
+      try {
+        const [estRes, bounties] = await Promise.all([
+          fetchPlayerEstimate(playerId, { deep: true, domStatus, forceRefresh }),
+          fetchPlayerBounties(playerId),
+        ]);
+        const est = estRes.estimate;
+        profileEst = est;
+        profileDomStatus = domStatus;
+        refreshSavedIfPresent(playerId, est, domStatus);
+        updateProfileStar();
+        tierSlot.innerHTML = tierBadgeHtml(est.tier, est.tierLabel);
+
+        let html = '';
+        if (est.tier === 'v1') {
+          html += '<div class="twin-sub">Crimes 1.0 player — legacy categories are not modeled. Last jail: ' + Core.formatDays(est.daysSinceJail) + ' (' + escapeHtml(est.lastJailDate || 'Unknown') + ').</div>';
+        } else {
+          const rangeText = Core.formatMoney(est.low) + ' – ' + Core.formatMoney(est.high);
+          html += `
+            <div class="twin-profile-grid">
+              <div class="twin-stat-card">
+                <div class="twin-stat-label">Est. Warrant Range</div>
+                <div class="twin-stat-val">${rangeText}</div>
+              </div>
+              <div class="twin-stat-card">
+                <div class="twin-stat-label">Mid Estimate (Flat)</div>
+                <div class="twin-stat-val">${Core.formatMoney(est.mid)} <span class="twin-sub">(${Core.formatMoney(est.flatMid)})</span></div>
+              </div>
+              <div class="twin-stat-card">
+                <div class="twin-stat-label">Days Since Last Jail</div>
+                <div class="twin-stat-val">${Core.formatDays(est.daysSinceJail)} <span class="twin-sub">${escapeHtml(est.lastJailDate || '')}</span></div>
+              </div>
+              <div class="twin-stat-card">
+                <div class="twin-stat-label">Offenses Since Jail</div>
+                <div class="twin-stat-val">${Core.formatNum(est.totalOffenses)}</div>
+              </div>
+            </div>
+          `;
+          html += '<div class="twin-sub" style="margin-top:2px;">Offenses by category since last jail:</div>';
+          html += renderCategoryPills(est.byCategory, est.organizedCrimes);
+
+          if (est.skills) {
+            html += '<div class="twin-sub" style="margin-top:2px;">Crimes 2.0 Skill Clues (1–100):</div>';
+            html += renderSkillsSummary(est.skills);
+          }
+
+          if (est.notes && est.notes.length) {
+            html += '<ul class="twin-note-list">' + est.notes.map((n) => '<li>' + escapeHtml(n) + '</li>').join('') + '</ul>';
+          }
+        }
+
+        if (bounties && bounties.length > 0) {
+          const totalReward = bounties.reduce((sum, b) => sum + (Number(b.reward) || 0) * (Number(b.quantity) || 1), 0);
+          const maxReward = bounties.reduce((mx, b) => Math.max(mx, Number(b.reward) || 0), 0);
+          const totalQty = bounties.reduce((sum, b) => sum + (Number(b.quantity) || 1), 0);
+          html += `
+            <div class="twin-bounty-box">
+              <strong>Player Bounties (separate from Arrest Warrant):</strong>
+              ${totalQty} active ${totalQty === 1 ? 'bounty' : 'bounties'} · Top: ${Core.formatMoney(maxReward)} · Total pool: ${Core.formatMoney(totalReward)}
+            </div>
+          `;
+        }
+
+        body.innerHTML = html;
+      } catch (err) {
+        tierSlot.innerHTML = tierBadgeHtml('reset', 'Error');
+        body.innerHTML = '<div class="twin-sub" style="color:#fca5a5;">' + escapeHtml(err && err.message ? err.message : 'Failed to load estimate') + '</div>';
+      }
+    }
+
+    let tries = 0;
+    const timer = setInterval(() => {
+      tries++;
+      if (mountCard() || tries > 50) clearInterval(timer);
+    }, 250);
+  }
+
+  // =====================================================================
+  // SURFACE 3: ATTACK PAGE (loader.php?sid=attack&user2ID=...)
+  // =====================================================================
+  function initAttackPage() {
+    const m = window.location.search.match(/[?&]user2ID=(\d+)/i);
+    if (!m) return;
+    const targetId = m[1];
+
+    function mountBanner() {
+      if (document.getElementById('twin-attack-banner')) return true;
+      const host = document.querySelector('[class*="playersModelWrap"], .content-wrapper, #mainContainer');
+      if (!host) return false;
+
+      const banner = document.createElement('div');
+      banner.id = 'twin-attack-banner';
+      banner.className = 'twin-attack-banner';
+      banner.innerHTML = '<span class="twin-sub">TWIN: loading…</span>';
+      host.insertBefore(banner, host.firstChild);
+
+      loadAttackData(false);
+      return true;
+    }
+
+    async function loadAttackData(forceRefresh) {
+      const banner = document.getElementById('twin-attack-banner');
+      if (!banner) return;
+
+      if (!getApiKey()) {
+        banner.innerHTML = tierBadgeHtml('unscanned', 'TWIN') +
+          '<span class="twin-sub">Set Torn API key in ⚙ Settings</span>' +
+          '<button type="button" class="twin-btn twin-btn-sm" id="twin-atk-settings" style="margin-left:auto;">⚙</button>';
+        banner.querySelector('#twin-atk-settings').addEventListener('click', () => openSettingsModal(() => loadAttackData(false)));
+        return;
+      }
+
+      try {
+        const res = await fetchPlayerEstimate(targetId, { deep: true, domStatus: 'Okay', forceRefresh });
+        const est = res.estimate;
+        let text = '';
+        if (est.tier === 'v1') {
+          text = 'Crimes 1.0 (unmodeled) · ' + Core.formatDays(est.daysSinceJail) + ' since jail';
+        } else {
+          text = 'Est. Warrant: <strong>' + Core.formatMoney(est.low) + '–' + Core.formatMoney(est.high) + '</strong> (~' + Core.formatMoney(est.mid) + ') · ' +
+            Core.formatDays(est.daysSinceJail) + ' since jail · ' + Core.formatNum(est.totalOffenses) + ' crimes';
+          if (est.longStreakCaution) {
+            text += ' <span class="twin-caution">⚠ &gt;90d streak</span>';
+          }
+        }
+        banner.innerHTML = tierBadgeHtml(est.tier, est.tierLabel) +
+          '<span>' + text + '</span>' +
+          '<span class="twin-elig" title="Hidden Torn eligibility check still decides whether Arrest appears">Eligibility hidden</span>' +
+          '<button type="button" class="twin-btn twin-btn-sm" id="twin-atk-refresh" title="Refresh">↻</button>' +
+          '<button type="button" class="twin-btn twin-btn-sm" id="twin-atk-settings" title="Settings">⚙</button>';
+
+        banner.querySelector('#twin-atk-refresh').addEventListener('click', () => loadAttackData(true));
+        banner.querySelector('#twin-atk-settings').addEventListener('click', () => openSettingsModal(() => loadAttackData(false)));
+      } catch (err) {
+        banner.innerHTML = tierBadgeHtml('reset', 'TWIN Error') +
+          '<span class="twin-sub">' + escapeHtml(err && err.message ? err.message : 'Error') + '</span>' +
+          '<button type="button" class="twin-btn twin-btn-sm" id="twin-atk-settings" style="margin-left:auto;">⚙</button>';
+        banner.querySelector('#twin-atk-settings').addEventListener('click', () => openSettingsModal(() => loadAttackData(false)));
+      }
+    }
+
+    let tries = 0;
+    const timer = setInterval(() => {
+      tries++;
+      if (mountBanner() || tries > 50) clearInterval(timer);
+    }, 250);
+  }
+
+  // =====================================================================
+  // ROUTER
+  // =====================================================================
+  injectStyles();
+  const path = window.location.pathname;
+  const search = window.location.search;
+
+  if ((path === '/page.php' || path === '/loader.php') && /[?&]sid=UserList\b/i.test(search)) {
+    initUserListPage();
+  } else if (path === '/profiles.php') {
+    initProfilePage();
+  } else if (path === '/loader.php' && /[?&]sid=attack\b/i.test(search)) {
+    initAttackPage();
+  }
+})();
