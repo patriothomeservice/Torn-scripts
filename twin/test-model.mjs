@@ -1032,6 +1032,79 @@ test('Diagnostics scrubber removes API key, key= query, and Authorization ApiKey
   assert.match(obj.recentErrors[0].message, /ApiKey/);
 });
 
+// ---------- TWIN v1.5.0: User List sort stability ----------
+test('Player-only DOM reorder ignores interleaved non-player children and is idempotent', () => {
+  const start = [
+    { id: null, kind: 'clear' },
+    { id: '1', kind: 'player' },
+    { id: null, kind: 'spacer' },
+    { id: '2', kind: 'player' },
+    { id: '3', kind: 'player' },
+    { id: null, kind: 'ad' },
+  ];
+  const desired = ['3', '1', '2'];
+  const first = Core.reorderPlayerNodes(start, desired);
+  assert.deepEqual(Core.playerIdsFromNodes(first.nodes), desired);
+  assert.ok(first.moves > 0);
+  assert.equal(first.nodes[0].kind, 'clear');
+  assert.equal(first.nodes.filter((n) => !n.id).map((n) => n.kind).join(','), 'clear,spacer,ad');
+
+  const second = Core.reorderPlayerNodes(first.nodes, desired);
+  assert.equal(second.moves, 0, 'repeat reorder must make 0 DOM moves');
+  assert.deepEqual(Core.playerIdsFromNodes(second.nodes), desired);
+  assert.deepEqual(second.nodes.map((n) => n.kind), first.nodes.map((n) => n.kind));
+
+  const already = Core.reorderPlayerNodes(
+    [{ id: '3' }, { id: null, kind: 'clear' }, { id: '1' }, { id: '2' }],
+    desired
+  );
+  assert.equal(already.moves, 0);
+});
+
+test('Sort stays stable for tied Crimes 1.0, unscanned rows, and mixed tiers', () => {
+  const v1 = {
+    status: 'ok',
+    version: 'v1',
+    v1Prior: true,
+    tier: 'high',
+    mid: 2342926,
+    daysSinceJail: 12,
+    totalOffenses: 0,
+  };
+  const rows = [
+    { id: '30', origIdx: 2, domStatus: 'Okay', estimate: Object.assign({}, v1) },
+    { id: '10', origIdx: 0, domStatus: 'Okay', estimate: Object.assign({}, v1) },
+    { id: '20', origIdx: 1, domStatus: 'Okay', estimate: null },
+    { id: '40', origIdx: 3, domStatus: 'Okay', estimate: null },
+    { id: '50', origIdx: 4, domStatus: 'Jail', estimate: { status: 'ok', tier: 'reset', mid: 0, daysSinceJail: 1, totalOffenses: 10 } },
+    { id: '60', origIdx: 5, domStatus: 'Okay', estimate: { status: 'ok', version: 'v1', tier: 'low', mid: 0, daysSinceJail: 1, totalOffenses: 0 } },
+    { id: '70', origIdx: 6, domStatus: 'Okay', estimate: { status: 'ok', version: 'v2', tier: 'worth', mid: 800000, daysSinceJail: 9, totalOffenses: 40 } },
+  ];
+
+  const modes = ['original', 'warrant_desc', 'warrant_asc', 'days_desc', 'offenses_desc'];
+  for (const sortBy of modes) {
+    const first = Core.filterAndSortRows(rows, { sortBy });
+    const firstIds = first.visible.concat(first.hidden).map((r) => r.id);
+    for (let i = 0; i < 5; i++) {
+      const again = Core.filterAndSortRows(rows.slice().reverse(), { sortBy });
+      assert.deepEqual(again.visible.concat(again.hidden).map((r) => r.id), firstIds, sortBy + ' must be deterministic');
+    }
+  }
+
+  const warrant = Core.filterAndSortRows(rows, { sortBy: 'warrant_desc' });
+  assert.deepEqual(warrant.visible.map((r) => r.id), ['10', '30', '70', '50', '60', '20', '40']);
+  assert.deepEqual(warrant.hidden.map((r) => r.id), []);
+
+  const original = Core.filterAndSortRows(rows, { sortBy: 'original' });
+  assert.deepEqual(original.visible.map((r) => r.id), ['10', '20', '30', '40', '50', '60', '70']);
+
+  const tiedOrig = Core.filterAndSortRows([
+    { id: '9', origIdx: 1, estimate: Object.assign({}, v1) },
+    { id: '8', origIdx: 1, estimate: Object.assign({}, v1) },
+  ], { sortBy: 'warrant_desc' });
+  assert.deepEqual(tiedOrig.visible.map((r) => r.id), ['8', '9'], 'id is the final tiebreaker');
+});
+
 for (const t of queuedTests) {
   await t.fn();
   passed++;

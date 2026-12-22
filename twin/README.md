@@ -99,6 +99,7 @@ TWIN only calls `api.torn.com`. It does not request extra torn.com pages, click,
 - One-tap Copy Diag writes a sanitized diagnostics JSON snapshot to the clipboard and flashes **Copied!** for about 2 seconds. Diagnostics data is never rendered on screen.
 - Clipboard write tries `navigator.clipboard.writeText`, then a silent off-screen textarea fallback for Torn PDA. A one-line **Copy failed** status appears only if both methods fail.
 - Diagnostics include environment, settings, User List DOM counts, scan state, and a 10-entry error ring. The API key is never included.
+- User List search and sort no longer swap rows in a loop: TWIN ignores its own DOM writes, reorders only player rows around spacers, keeps tied estimates in a fixed order, and re-sorts at most about once per second while a scan is running.
 
 ## 1.4.0 changes
 
@@ -121,4 +122,4 @@ TWIN only calls `api.torn.com`. It does not request extra torn.com pages, click,
 
 - `../twin.user.js`: the userscript (source of truth; the update URL points here).
 - `twin/README.md`: this documentation.
-- `twin/test-model.mjs`: Node tests for the model, filters, range slider, pre-filter, Auto-Deep-Check, Saved Targets, Crimes 1.0, Auto-scan, diagnostics sanitizing, and v1.3.0 scan/cache/rate-limit rules (`node twin/test-model.mjs` from the repository root). Calibration checks that need local research files skip cleanly when those files are absent.
+- `twin/test-model.mjs`: Node tests for the model, filters, range slider, pre-filter, Auto-Deep-Check, Saved Targets, Crimes 1.0, Auto-scan, diagnostics sanitizing, User List sort stability, and v1.3.0 scan/cache/rate-limit rules (`node twin/test-model.mjs` from the repository root). Calibration checks that need local research files skip cleanly when those files are absent.

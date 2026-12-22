@@ -629,6 +629,56 @@
       return moves;
     }
 
+    function playerIdsFromNodes(nodes) {
+      const list = Array.isArray(nodes) ? nodes : [];
+      const ids = [];
+      for (let i = 0; i < list.length; i++) {
+        if (list[i] && list[i].id) ids.push(String(list[i].id));
+      }
+      return ids;
+    }
+
+    /**
+     * Reorder only player nodes to desiredIds. Non-player children (clear lis,
+     * spacers, ads) stay in place. A second call with the same order makes 0 moves.
+     */
+    function reorderPlayerNodes(nodes, desiredIds) {
+      const list = (Array.isArray(nodes) ? nodes : []).map((n) => Object.assign({}, n));
+      const desired = (Array.isArray(desiredIds) ? desiredIds : []).map((id) => String(id));
+      let moves = 0;
+
+      function playerSlots() {
+        const slots = [];
+        for (let i = 0; i < list.length; i++) {
+          if (list[i] && list[i].id) slots.push(i);
+        }
+        return slots;
+      }
+
+      for (let slot = 0; slot < desired.length; slot++) {
+        const slots = playerSlots();
+        const want = desired[slot];
+        if (slots[slot] != null && String(list[slots[slot]].id) === want) continue;
+        const from = list.findIndex((n) => n && String(n.id) === want);
+        if (from < 0) continue;
+        const node = list.splice(from, 1)[0];
+        const slotsAfter = playerSlots();
+        let insertAt;
+        if (slot < slotsAfter.length) insertAt = slotsAfter[slot];
+        else if (slotsAfter.length) insertAt = slotsAfter[slotsAfter.length - 1] + 1;
+        else insertAt = list.length;
+        list.splice(insertAt, 0, node);
+        moves++;
+      }
+      return { nodes: list, moves };
+    }
+
+    function compareRowIds(a, b) {
+      const orig = (Number(a && a.origIdx) || 0) - (Number(b && b.origIdx) || 0);
+      if (orig) return orig;
+      return (Number(a && a.id) || 0) - (Number(b && b.id) || 0);
+    }
+
     function rowPassesFilters(row, opts) {
       const { visible } = filterAndSortRows([row], opts || {});
       return visible.length === 1;
@@ -719,37 +769,37 @@
 
       const sortBy = o.sortBy || 'original';
       const cmp = (a, b) => {
-        if (sortBy === 'original') return a.origIdx - b.origIdx;
+        if (sortBy === 'original') return compareRowIds(a, b);
         const ea = a.estimate;
         const eb = b.estimate;
         const aHas = ea && ea.mid != null && (ea.status === 'ok' || isCrimesV1Estimate(ea));
         const bHas = eb && eb.mid != null && (eb.status === 'ok' || isCrimesV1Estimate(eb));
         if (aHas && !bHas) return -1;
         if (!aHas && bHas) return 1;
-        if (!aHas && !bHas) return a.origIdx - b.origIdx;
+        if (!aHas && !bHas) return compareRowIds(a, b);
 
         if (sortBy === 'warrant_desc') {
           const diff = (eb.mid || 0) - (ea.mid || 0);
-          return diff !== 0 ? diff : a.origIdx - b.origIdx;
+          return diff !== 0 ? diff : compareRowIds(a, b);
         }
         if (sortBy === 'warrant_asc') {
           const diff = (ea.mid || 0) - (eb.mid || 0);
-          return diff !== 0 ? diff : a.origIdx - b.origIdx;
+          return diff !== 0 ? diff : compareRowIds(a, b);
         }
         if (sortBy === 'days_desc') {
           const da = ea.daysSinceJail != null ? ea.daysSinceJail : -1;
           const db = eb.daysSinceJail != null ? eb.daysSinceJail : -1;
-          return db !== da ? db - da : a.origIdx - b.origIdx;
+          return db !== da ? db - da : compareRowIds(a, b);
         }
         if (sortBy === 'offenses_desc') {
           const diff = (eb.totalOffenses || 0) - (ea.totalOffenses || 0);
-          return diff !== 0 ? diff : a.origIdx - b.origIdx;
+          return diff !== 0 ? diff : compareRowIds(a, b);
         }
-        return a.origIdx - b.origIdx;
+        return compareRowIds(a, b);
       };
 
       visible.sort(cmp);
-      hidden.sort((a, b) => a.origIdx - b.origIdx);
+      hidden.sort(compareRowIds);
 
       return { visible, hidden };
     }
@@ -1219,6 +1269,9 @@
       rollingWindowState,
       mergeCacheEntry,
       minimalMovePlan,
+      playerIdsFromNodes,
+      reorderPlayerNodes,
+      compareRowIds,
       scanButtonsEnabled,
       runAbortableLoop,
       normalizeSavedTargets,
@@ -2634,7 +2687,11 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       hideV1: false,
       okayOnly: false,
       listObserver: null,
+      parentObserver: null,
       applyingDom: false,
+      twinDomWriteDepth: 0,
+      sortTimer: null,
+      lastScanSortAt: 0,
       skippedNonOkay: 0,
       skippedJail: 0,
       deepQueue: [],
@@ -2847,13 +2904,14 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
           } finally {
             row.deepening = false;
             renderRowBadge(row);
-            applySortAndFilter();
+            requestSortAndFilter();
             updateProgressBar();
           }
         }
       } finally {
         ulState.deepRunning = false;
         if (!ulState.scanning) ulState.autoStarted = false;
+        flushSortAndFilter();
       }
     }
 
@@ -3068,6 +3126,8 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
     }
 
     function renderRowBadge(row) {
+      beginTwinDomWrite();
+      try {
       let wrap = row.li.querySelector('.twin-row-wrap');
       if (!wrap) {
         wrap = document.createElement('div');
@@ -3145,10 +3205,15 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
 
       const starHtml = est && !row.scanning ? starButtonHtml(row.id) : '';
       const deepTag = row.deepening ? '<span class="twin-row-deepening">Deep-checking…</span>' : '';
-      wrap.innerHTML =
+      const html =
         '<div class="twin-row-pill">' + pillHtml + deepTag + starHtml + '</div>' +
         (drawerHtml ? '<div class="twin-row-drawer' + (wasOpen ? ' twin-open' : '') + '">' + drawerHtml + '</div>' : '');
-
+      if (wrap.getAttribute('data-twin-html') === html) return;
+      wrap.setAttribute('data-twin-html', html);
+      wrap.innerHTML = html;
+      } finally {
+        endTwinDomWrite();
+      }
     }
 
     function bindListDelegation(listEl) {
@@ -3202,7 +3267,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       refreshRowLiveStatus(row);
       if (row.domStatus === 'Jail' || row.domStatus === 'Federal') {
         renderRowBadge(row);
-        applySortAndFilter();
+        requestSortAndFilter();
         return;
       }
       row.scanning = true;
@@ -3241,7 +3306,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         row.scanning = false;
         row.deepening = false;
         renderRowBadge(row);
-        applySortAndFilter();
+        requestSortAndFilter();
         updateProgressBar();
         if (!opts.deep && ulState.scanning && !ulState.stopRequested) queueAutoDeep(row);
       }
@@ -3273,6 +3338,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       ulState.autoStarted = auto;
       ulState.paused = false;
       ulState.stopRequested = false;
+      ulState.lastScanSortAt = Date.now();
       ulState.autoScanPending = false;
       scanAbortCheck = () => !!(ulState.stopRequested);
       ulState.skippedNonOkay = 0;
@@ -3316,7 +3382,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
               if (!row.estimate) row.skipped = decision.reason;
             }
             renderRowBadge(row);
-            applySortAndFilter();
+            requestSortAndFilter();
             updateProgressBar();
             continue;
           }
@@ -3332,7 +3398,83 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       ulState.paused = false;
       if (!ulState.stopRequested) queueAutoDeepForVisible();
       if (!ulState.deepRunning && !ulState.deepQueue.length) ulState.autoStarted = false;
+      flushSortAndFilter();
       updateProgressBar(ulState.stopRequested ? 'Scan stopped.' : (auto ? 'Auto-scan complete.' : 'Scan complete.'));
+    }
+
+    const SCAN_RESORT_MS = 1100;
+
+    function beginTwinDomWrite() {
+      ulState.twinDomWriteDepth++;
+      if (ulState.twinDomWriteDepth > 1) return;
+      ulState.applyingDom = true;
+      if (ulState.listObserver) ulState.listObserver.disconnect();
+      if (ulState.parentObserver) ulState.parentObserver.disconnect();
+    }
+
+    function endTwinDomWrite() {
+      ulState.twinDomWriteDepth = Math.max(0, ulState.twinDomWriteDepth - 1);
+      if (ulState.twinDomWriteDepth > 0) return;
+      const listEl = ulState.attachedList || findListContainer();
+      const host = (listEl && listEl.parentNode) || document.body;
+      if (ulState.listObserver) {
+        ulState.listObserver.takeRecords();
+        if (listEl) ulState.listObserver.observe(listEl, { childList: true, subtree: true });
+        ulState.listObserver.takeRecords();
+      }
+      if (ulState.parentObserver) {
+        ulState.parentObserver.takeRecords();
+        ulState.parentObserver.observe(host, { childList: true });
+        ulState.parentObserver.takeRecords();
+      }
+      ulState.applyingDom = false;
+    }
+
+    function playerListItems(listEl) {
+      return Array.from(listEl.children).filter((el) => (
+        el.tagName === 'LI' && el.querySelector && el.querySelector('a[href*="profiles.php?XID="]')
+      ));
+    }
+
+    function applyPlayerDomOrder(listEl, desiredRows) {
+      let moves = 0;
+      for (let slot = 0; slot < desiredRows.length; slot++) {
+        const players = playerListItems(listEl);
+        const node = desiredRows[slot] && desiredRows[slot].li;
+        if (!node) continue;
+        if (players[slot] === node) continue;
+        const anchor = players[slot] || null;
+        if (anchor) listEl.insertBefore(node, anchor);
+        else {
+          const last = players[players.length - 1];
+          if (last && last.nextSibling) listEl.insertBefore(node, last.nextSibling);
+          else listEl.appendChild(node);
+        }
+        moves++;
+      }
+      return moves;
+    }
+
+    function requestSortAndFilter(opts) {
+      const immediate = !!(opts && opts.immediate) || !(ulState.scanning || ulState.deepRunning);
+      if (immediate) {
+        flushSortAndFilter();
+        return;
+      }
+      if (ulState.sortTimer) return;
+      const wait = Math.max(0, SCAN_RESORT_MS - (Date.now() - (ulState.lastScanSortAt || 0)));
+      ulState.sortTimer = setTimeout(() => {
+        ulState.sortTimer = null;
+        applySortAndFilter();
+      }, wait);
+    }
+
+    function flushSortAndFilter() {
+      if (ulState.sortTimer) {
+        clearTimeout(ulState.sortTimer);
+        ulState.sortTimer = null;
+      }
+      applySortAndFilter();
     }
 
     function applySortAndFilter() {
@@ -3348,31 +3490,16 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         okayOnly: ulState.okayOnly,
       });
 
-      ulState.applyingDom = true;
+      beginTwinDomWrite();
       try {
         const desired = visible.concat(hidden);
         desired.forEach((row, idx) => {
           row.li.classList.toggle('twin-hidden-row', idx >= visible.length);
         });
-        const currentIds = Array.from(listEl.children)
-          .filter((el) => el.tagName === 'LI')
-          .map((el) => {
-            const a = el.querySelector && el.querySelector('a[href*="profiles.php?XID="]');
-            const m = a && a.href ? a.href.match(/XID=(\d+)/i) : null;
-            return m ? m[1] : '';
-          });
-        const desiredIds = desired.map((r) => r.id);
-        const moves = Core.minimalMovePlan(currentIds.filter(Boolean), desiredIds);
-        if (!moves.length && currentIds.filter(Boolean).join() === desiredIds.join()) {
-          // already in order
-        } else {
-          for (let i = 0; i < desired.length; i++) {
-            const node = desired[i].li;
-            if (listEl.children[i] !== node) listEl.insertBefore(node, listEl.children[i] || null);
-          }
-        }
+        applyPlayerDomOrder(listEl, desired);
+        ulState.lastScanSortAt = Date.now();
       } finally {
-        ulState.applyingDom = false;
+        endTwinDomWrite();
       }
 
       const showingEl = document.getElementById('twin-showing');
@@ -3393,10 +3520,13 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         if (!m) continue;
         const id = m[1];
         const prev = ulState.rowById[id];
-        const origIdx = prev && prev.origIdx != null
-          ? prev.origIdx
-          : (li.dataset.twinOrigIdx != null ? Number(li.dataset.twinOrigIdx) : i);
-        if (li.dataset.twinOrigIdx == null) li.dataset.twinOrigIdx = String(origIdx);
+        let origIdx;
+        if (prev && prev.origIdx != null) origIdx = prev.origIdx;
+        else if (li.dataset.twinOrigIdx != null && li.dataset.twinOrigIdx !== '') origIdx = Number(li.dataset.twinOrigIdx);
+        else origIdx = i;
+        if (li.dataset.twinOrigIdx == null || li.dataset.twinOrigIdx === '') {
+          li.dataset.twinOrigIdx = String(origIdx);
+        }
 
         const row = {
           id,
@@ -3416,8 +3546,13 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
 
       ulState.rows = newRows;
       ulState.rowById = newById;
-      for (let i = 0; i < newRows.length; i++) {
-        renderRowBadge(newRows[i]);
+      beginTwinDomWrite();
+      try {
+        for (let i = 0; i < newRows.length; i++) {
+          renderRowBadge(newRows[i]);
+        }
+      } finally {
+        endTwinDomWrite();
       }
       applySortAndFilter();
       updateProgressBar();
@@ -3468,13 +3603,32 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
     }
 
     function currentListIds(listEl) {
-      return Array.from(listEl.children)
+      return playerListItems(listEl)
         .map((el) => {
           const a = el.querySelector && el.querySelector('a[href*="profiles.php?XID="]');
           const m = a && a.href ? a.href.match(/XID=(\d+)/i) : null;
           return m ? m[1] : '';
         })
         .filter(Boolean);
+    }
+
+    function isTwinOnlyMutation(mutation) {
+      const target = mutation && mutation.target;
+      if (target && target.closest && target.closest('[class*="twin-"]')) return true;
+      if (target && target.classList && (
+        target.classList.contains('twin-row-wrap') ||
+        target.classList.contains('twin-row-pill') ||
+        target.classList.contains('twin-row-drawer')
+      )) return true;
+      const nodes = [];
+      if (mutation.addedNodes) Array.prototype.push.apply(nodes, mutation.addedNodes);
+      if (mutation.removedNodes) Array.prototype.push.apply(nodes, mutation.removedNodes);
+      if (!nodes.length) return false;
+      return nodes.every((n) => {
+        if (!n || n.nodeType !== 1) return true;
+        const cls = String(n.className || '');
+        return cls.indexOf('twin-') >= 0;
+      });
     }
 
     function attachToList() {
@@ -3486,21 +3640,20 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       ulState.attachedList = listEl;
 
       if (ulState.listObserver) ulState.listObserver.disconnect();
+      if (ulState.parentObserver) ulState.parentObserver.disconnect();
       let debounceTimer = null;
       const host = listEl.parentNode || document.body;
-      ulState.listObserver = new MutationObserver((mutations) => {
-        if (ulState.applyingDom) return;
-        const live = findListContainer();
-        if (live && live !== ulState.attachedList) {
-          clearTimeout(debounceTimer);
-          debounceTimer = setTimeout(() => attachToList(), 120);
-          return;
-        }
-        if (!live) return;
-        const relevant = mutations.some((m) => m.target === live || (live.contains && live.contains(m.target)) || m.target === host);
-        if (!relevant) return;
+
+      function scheduleListRefresh() {
         clearTimeout(debounceTimer);
         debounceTimer = setTimeout(() => {
+          if (ulState.applyingDom) return;
+          const live = findListContainer();
+          if (!live) return;
+          if (live !== ulState.attachedList) {
+            attachToList();
+            return;
+          }
           const currentIds = currentListIds(live);
           const prevIds = ulState.rows.map((r) => r.id);
           const changed = currentIds.length !== prevIds.length || currentIds.some((id) => !ulState.rowById[id]);
@@ -3514,11 +3667,34 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
               refreshRowLiveStatus(row);
               renderRowBadge(row);
             });
-            applySortAndFilter();
+            requestSortAndFilter();
           }
         }, 250);
+      }
+
+      ulState.listObserver = new MutationObserver((mutations) => {
+        if (ulState.applyingDom) return;
+        const live = findListContainer();
+        if (!live) return;
+        const relevant = mutations.some((m) => !isTwinOnlyMutation(m) && (m.target === live || (live.contains && live.contains(m.target))));
+        if (!relevant) return;
+        scheduleListRefresh();
       });
-      ulState.listObserver.observe(host, { childList: true, subtree: true });
+      ulState.parentObserver = new MutationObserver((mutations) => {
+        if (ulState.applyingDom) return;
+        const live = findListContainer();
+        if (live && live !== ulState.attachedList) {
+          clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(() => attachToList(), 120);
+          return;
+        }
+        if (!live) return;
+        const relevant = mutations.some((m) => !isTwinOnlyMutation(m) && (m.target === host || m.target === live));
+        if (!relevant) return;
+        scheduleListRefresh();
+      });
+      ulState.listObserver.observe(listEl, { childList: true, subtree: true });
+      ulState.parentObserver.observe(host, { childList: true });
       return true;
     }
 
