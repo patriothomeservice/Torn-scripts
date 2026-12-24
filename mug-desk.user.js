@@ -1049,7 +1049,7 @@
   // move once shown, so one cannot slide under your finger. Everything else, and alerts waiting for a
   // place, share one line above them.
   let alertCount = 0;
-  let alerts = []; // { id, until, at, text, ttl, near, place (0 is the lowest, -1 is waiting), node, span }
+  let alerts = []; // { id, until, at, text, ttl, near, late, place (0 is the lowest, -1 is waiting), node, span }
   let notes = []; // { id, text, ttl }
   let places = slots.length;
 
@@ -1079,6 +1079,7 @@
       if (alerts.some((a) => a.place === i)) continue;
       const a = waiting.shift();
       a.place = i;
+      a.ttl = Math.max(a.ttl, 10); // long enough to use, however long it waited
       // A tap already on its way to something else must not land on a button that has just appeared.
       a.node.classList.add('settling');
       setTimeout(() => a.node.classList.remove('settling'), 500);
@@ -1102,21 +1103,28 @@
     renderPill();
   }
 
+  const isFresh = (moment, now) => moment > now - 60; // still to come, or no more than a minute ago
+
   function addAlert(id, text, until) {
     const now = tornNow();
-    dropAlerts((x) => x.id === id);
-    const a = { id, until, at: now, text, ttl: 20, near: false, place: -1, span: h('span', null, text) };
-    a.node = h('div', { class: 'toast' }, a.span,
-      h('a', { class: 'btn strong', href: Core.attackUrl(id) }, 'Attack'),
-      h('button', { type: 'button', class: 'plain', onclick: () => { dropAlerts((x) => x === a); showAlerts(); } }, 'Dismiss'));
-    // A release that is near or just past takes the place of the oldest alert that is neither.
-    const timely = (x) => x.until > now - 60;
+    // News about the same player stays where it is, under the same button.
+    let a = alerts.find((x) => x.id === id);
+    if (!a) {
+      a = { id, place: -1, span: h('span') };
+      a.node = h('div', { class: 'toast' }, a.span,
+        h('a', { class: 'btn strong', href: Core.attackUrl(id) }, 'Attack'),
+        h('button', { type: 'button', class: 'plain', onclick: () => { dropAlerts((x) => x === a); showAlerts(); } }, 'Dismiss'));
+      alerts.push(a);
+    }
+    // late: a release that was already long past when it came up, as when you open Torn after a while.
+    // Only such an alert ever gives up its place, and only to one that is not.
+    Object.assign(a, { until, at: now, text, ttl: 20, near: false, late: !isFresh(until || now, now) });
+    setText(a.span, text);
     const shown = alerts.filter((x) => x.place >= 0);
-    if (timely(a) && shown.length >= places) {
-      const old = shown.filter((x) => !timely(x)).sort((x, y) => (x.until || x.at) - (y.until || y.at))[0];
+    if (a.place < 0 && !a.late && shown.length >= places) {
+      const old = shown.filter((x) => x.late).sort((x, y) => x.until - y.until)[0];
       if (old) unplace(old);
     }
-    alerts.push(a);
     showAlerts();
     announce(text);
     return a;
@@ -1136,15 +1144,15 @@
   }
 
   function announceChange(id, change, isFree) {
-    if (change.kind === 'state') dropAlerts((a) => a.id === id); // no longer true
     if (change.kind === 'state' && isFree) { addAlert(id, change.text, 0); return; }
+    if (change.kind === 'state') dropAlerts((a) => a.id === id); // no longer true
     showNote(id, change.text);
     showAlerts();
     announce(change.text);
   }
   function showNote(id, text) { notes = notes.filter((n) => n.id !== id).concat({ id, text, ttl: 6 }); }
 
-  // Alerts age only while you can see them.
+  // Alerts age only while you can see them, and one that waits for a place starts a minute later.
   function tickAlerts() {
     if (!alerts.length && !notes.length) return;
     const now = tornNow();
@@ -1156,7 +1164,7 @@
         ? snap.state === 'Hospital' && snap.until === a.until && now - a.until <= Core.LIMITS.exitReturnSec
         : snap.state === 'Okay');
       if (!current) { a.ttl = 0; return; }
-      a.ttl--;
+      if (a.place >= 0 || !isFresh(a.until || a.at, now)) a.ttl--;
       if (a.until) { a.text = Core.releaseText(snap, now); setText(a.span, a.text); }
     });
     dropAlerts((a) => a.ttl <= 0);
@@ -1710,7 +1718,6 @@
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) { if (observer) observer.disconnect(); refreshMarket(); startTicker(); return; }
     stopTicker();
-    notes = [];
     placeAgain(); // what matters most may have changed while you were away
     tick();
     refreshMarket();

@@ -404,6 +404,48 @@ const tests = {
     ]);
   },
 
+  async 'one place, two targets'(browser) {
+    // A phone held sideways has one place. Records whose button is there, and what it says.
+    const watch = async (page, ms) => {
+      const seen = [], end = Date.now() + ms;
+      while (Date.now() < end) {
+        const a = (await liveAlerts(page))[0], text = a ? a.text.replace(/\d+ seconds?/, 'N') : 'none';
+        if (seen[seen.length - 1] !== text) seen.push(text);
+        await page.waitForTimeout(150);
+      }
+      return seen;
+    };
+    const free = 'Player700 changed from Hospital to Online';
+    await Promise.all([[4, 'already waiting'], [20, 'arriving later']].map(async ([gap, name]) => {
+      const { page, api, errors } = await open(browser, 'gm', { width: 844, height: 390, scale: 1 });
+      await openDrawer(page); await saveKey(page); await page.click('text=Close');
+      const t = now();
+      api.player(700, 'Okay', { activity: 'Online' }); api.player(701, 'Hospital', { until: t + 17 + gap });
+      await page.evaluate(() => { const s = JSON.parse(localStorage.getItem('GM:mugdesk:settings') || '{}'); s.interval = 120; localStorage.setItem('GM:mugdesk:settings', JSON.stringify(s)); });
+      await seed(page, [700, 701], 17, 0, gap, t);
+      const seen = await watch(page, 41000);
+      const at = seen.indexOf(free), next = seen.findIndex((x) => x.startsWith('Player701'));
+      check(at > 0 && next > at && !seen.slice(next).some((x) => x.startsWith('Player700')), `${name}: a target just freed keeps the button until its alert ends`, seen);
+      check(errors.length === 0, `${name}: no errors`, errors);
+    }));
+    const { page } = await open(browser, 'gm', { width: 844, height: 390, scale: 1 });
+    await seed(page, [700, 701], 16, 0, 1);
+    await page.waitForSelector('.slot .toast:has-text("Player701")', { timeout: 30000 }); await page.waitForTimeout(10000);
+    check(await page.locator('.slot .toast:has-text("Player701")').count() === 1, 'the one that waited then gets its full time');
+  },
+
+  async 'the line above after switching tabs'(browser) {
+    const { page, api } = await open(browser, 'gm');
+    await openDrawer(page); await saveKey(page);
+    api.player(700, 'Okay', { activity: 'Online' }); await addTarget(page, 700); await row(page, 700).locator('text=Online').waitFor();
+    await page.waitForTimeout(10500); api.player(700, 'Okay', { activity: 'Idle' });
+    await page.click('button:has-text("Check all now")'); await page.waitForSelector('.quiet:has-text("Online to Idle")'); await page.click('text=Close');
+    await setHidden(page, true); await page.waitForTimeout(2000); await setHidden(page, false); await page.waitForTimeout(200);
+    check(await page.locator('.quiet').isVisible(), 'news from just before is still there when you return');
+    await page.waitForTimeout(7500);
+    check(!(await page.locator('.quiet').isVisible()), 'and clears by itself');
+  },
+
   async 'coming online in hospital'(browser) {
     const { page, api } = await open(browser, 'gm');
     await openDrawer(page); await saveKey(page);
