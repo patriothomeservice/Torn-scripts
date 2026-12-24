@@ -595,7 +595,8 @@
   // Players you added yourself. Nothing but you changes this list.
   const getOwn = () => asList(store.get('targets', [])).filter(isPlayer);
   // Top traders: { list, at (how old it is), listed (how many players Torn listed, up to 100), skip (players you
-  // removed), build (a renewal in progress), problem and failedAt (of the last renewal, if it did not work out) }
+  // removed), build (a renewal in progress), problem and failedAt (of the last renewal, if it did not work out),
+  // partly (all but a category or so came in), again (ask at once, because you saved another key) }
   function getDirectory() {
     const d = asMap(store.get('traders', {}));
     return Object.assign({}, d, { list: asList(d.list).filter(isPlayer), skip: asList(d.skip), at: Number(d.at) || 0 });
@@ -714,6 +715,7 @@
         for (const end = Date.now() + Math.min(wait, 2000); Date.now() < end && !(run && run.stop);) await sleep(Math.min(200, Math.max(1, end - Date.now())));
         mayCall();
       }
+      mayCall(); // getting a turn takes a moment, and you may have left in it
       if (sent) sent();
       const url = 'https://api.torn.com/v2' + path + (path.includes('?') ? '&' : '?') + 'comment=MugDesk'
         // Skips Torn's 30-second cache. For player stats a timestamp would mean a date in the past instead.
@@ -856,7 +858,9 @@
     if (about && !store.full) say(about);
     const over = () => run.stop || document.hidden;
     let problem = ''; // why it could not go on
+    let hopeless = false; // until you do something about your key
     let last = ''; // why the last one that failed did
+    const STOPPED = ' Check all now has stopped. Press it again later.';
     let misses = 0; // in a row
     let failed = 0;
     try {
@@ -868,9 +872,10 @@
           misses = 0;
         } catch (e) {
           if (over()) break;
-          if (e.action === 'stop') { problem = e.message; break; }
+          if (e.action === 'stop') { problem = e.message; hopeless = true; break; }
           last = e instanceof ApiProblem ? e.message : 'Something went wrong while checking. Try again.';
           if (['wait', 'paused'].includes(e.action)) {
+            last += STOPPED;
             // Sits out a short pause, then asks once more about the same player. A long pause ends the run.
             if (++misses > 4 || pauseLeft() > 60) { problem = e.message; break; }
             while (pauseLeft() > 0 && !over()) await sleep(200);
@@ -885,7 +890,7 @@
       refreshing = null;
       const count = run.done + ' of ' + run.total;
       const reached = run.done - failed;
-      if (problem) { say(problem + (reached ? ' Check all now stopped after ' + reached + ' of ' + run.total + '. Press it again later to carry on.' : ''), true); apiMessage = true; }
+      if (problem) { say(problem + (reached ? ' Check all now stopped after ' + reached + ' of ' + run.total + '. Press it again later to carry on.' : hopeless ? '' : STOPPED), true); apiMessage = true; }
       else if (undoAction) { /* leave that message and its button alone */ }
       else if (store.full) say(FULL_MESSAGE, true);
       else if (run.stop) say('Stopped after ' + count + ' players.');
@@ -928,6 +933,7 @@
     directoryNoRoom = true;
     const old = getDirectory(); // what is saved now, with whatever list you had
     delete old.build;
+    delete old.again;
     store.set('traders', Object.assign(old, { failedAt: localSec(), problem: 'This device has no room to save the top traders.' }));
     return false;
   }
@@ -940,7 +946,8 @@
     const pagesLeft = (x) => asList((x.build || {}).todo);
     if (d.build && !within(d.build.started, pagesLeft(d).length ? Core.LIMITS.directoryRetrySec : Core.LIMITS.directorySec)) delete d.build; // too old to go on with
     if (!d.build) {
-      if (within(d.failedAt, d.partly ? Core.LIMITS.directorySec : Core.LIMITS.directoryRetrySec) || (!d.problem && within(d.at, Core.LIMITS.directorySec))) return;
+      if (!d.again && (within(d.failedAt, d.partly ? Core.LIMITS.directorySec : Core.LIMITS.directoryRetrySec) || (!d.problem && within(d.at, Core.LIMITS.directorySec)))) return;
+      delete d.again;
       d.build = { started: localSec(), todo: [''], total: 1, list: [], seen: [], misses: 0, tries: {} };
       if (!saveTraders(d)) return;
     }
@@ -1006,7 +1013,7 @@
     if (!isFirst && !drawer.hidden && currentTab === 'targets') return;
     delete d.build;
     const leftOut = leftOutOf(d);
-    const list = build.list.filter((t) => !leftOut.has(t.id));
+    const list = build.list.filter((t) => !leftOut.has(t.id)).slice(0, Core.LIMITS.maxTraders);
     // A hundred without one of the categories is still a whole list. Less than a whole list does not push out a
     // longer one, unless it is nearly as long, or the old one is out of date.
     const whole = !build.lost || (list.length >= Core.LIMITS.maxTraders && !build.gaveUp);
@@ -1218,7 +1225,7 @@
 
   function traderState() {
     const d = getDirectory();
-    const problem = d.problem ? ' ' + d.problem + (d.build ? ' Trying again now.' : d.partly ? ' It tries again tomorrow.' : ' It tries again within the hour.') : '';
+    const problem = d.problem ? ' ' + d.problem + (d.build && !d.build.todo.length ? ' It tried again: reopen this tab.' : d.partly ? ' It tries again tomorrow.' : ' It tries again within the hour.') : '';
     if (!apiKey()) return 'Save an API key in Settings, and this week\'s top 100 traders are added here by themselves.';
     if (!d.list.length) {
       if (pauseLeft() > 0) return getPause().message || 'Checks are paused.';
@@ -1460,6 +1467,7 @@
   .bar label { display: flex; align-items: center; gap: 6px; color: var(--quiet); font-size: 13px; margin-left: auto; }
   .bar select { width: auto; }
   .note { color: var(--quiet); font-size: 13px; margin: 8px 0; max-width: 60ch; }
+  .note.roomy { min-height: 4.2em; } /* three lines, because this one changes while there are rows under it */
   .picks { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
   .adding { padding-bottom: 12px; }
   .picks button { min-height: 36px; }
@@ -1622,7 +1630,7 @@
     drawer.style.height = '';
     if (id !== 'targets') drawer.classList.remove('tall');
     if (id === 'log') renderLog();
-    if (id === 'targets') { suggestTarget(); pickView(view); }
+    if (id === 'targets') { suggestTarget(); traderNote.style.minHeight = ''; pickView(view); }
     if (id === 'settings') renderSettings();
     seatMessage();
     showAlerts();
@@ -1643,7 +1651,7 @@
   let undoAction = null;
   undoButton.addEventListener('click', () => { const run = undoAction; say(''); if (run) run(); });
   function say(text, problem, undo) {
-    const hadFocus = shadow.activeElement === undoButton;
+    const hadFocus = hasFocus(undoButton);
     holdStill(() => {
       setText(messageText, text || '');
       message.hidden = !text;
@@ -1657,13 +1665,24 @@
   }
 
   // A message moves nothing. In the targets list it goes above while the drawer can still grow upward for it, and
-  // otherwise over the end of the list, which gets that much more room to scroll.
+  // otherwise over the end of the list, which gets that much more room to scroll but never a taller drawer.
   function seatMessage() {
-    message.classList.remove('below');
-    if (message.hidden || currentTab !== 'targets') return;
-    if (!drawer.classList.contains('tall') && body.scrollHeight <= body.clientHeight + 1) return;
-    message.classList.add('below');
-    body.style.paddingBottom = Math.max(parseFloat(body.style.paddingBottom) || 0, message.offsetHeight + 12) + 'px';
+    const at = body.scrollTop;
+    const had = parseFloat(body.style.paddingBottom) || 0;
+    const overflows = () => body.scrollHeight > body.clientHeight + 1;
+    message.classList.add('below'); // out of the way, to measure the list by itself
+    body.style.paddingBottom = '';
+    if (!alerts.some((a) => a.place >= 0)) drawer.style.height = '';
+    const scrolls = drawer.classList.contains('tall') || overflows();
+    const high = drawer.getBoundingClientRect().height; // not rounded, or the rows shift by part of a pixel
+    let below = scrolls;
+    if (message.hidden || currentTab !== 'targets') below = false;
+    else if (!scrolls) { message.classList.remove('below'); below = overflows(); }
+    message.classList.toggle('below', below);
+    if (below && !scrolls && !drawer.style.height) drawer.style.height = high + 'px';
+    const room = currentTab === 'targets' ? Math.max(scrolls ? had : 0, below ? message.offsetHeight + 12 : 0) : 0;
+    body.style.paddingBottom = room ? room + 'px' : '';
+    body.scrollTop = at; // measuring may have cut it short
   }
 
   // Keeps the players you are looking at in place while lines above them come and go. Not every browser does
@@ -1688,8 +1707,12 @@
     else if (n.top > b.bottom - 40) body.scrollTop += Math.ceil(n.bottom - b.bottom);
   }
 
-  // Focus that falls out of the panel goes to Torn's page, and your next key press with it.
-  const hasFocus = (node) => node.contains(shadow.activeElement);
+  // Focus that falls out of the panel goes to Torn's page, and your next key press with it. This is for when you use
+  // the keyboard: after a click or tap, a key press is meant for the page.
+  function hasFocus(node) {
+    const at = shadow.activeElement;
+    try { return !!at && node.contains(at) && at.matches(':focus-visible'); } catch (e) { return false; } // an older browser
+  }
   const focusPanel = () => (drawer.hidden ? pill : tabButtons[currentTab]).focus({ preventScroll: true });
 
   // ---- alerts ---------------------------------------------------------
@@ -1709,7 +1732,7 @@
     dock.style.setProperty('--room', (onAttackPage ? high : Math.max(120, high - 75 - 62 * places)) + 'px');
     if (alerts.some((a) => a.place >= places)) placeAgain();
     showAlerts();
-    if (!drawer.hidden && currentTab === 'targets') keepRoom();
+    if (!drawer.hidden && currentTab === 'targets') { traderNote.style.minHeight = ''; drawTargets(); keepRoom(); }
   }
 
   function dropAlerts(test) {
@@ -1743,8 +1766,9 @@
     quiet.hidden = !lines.length;
     if (lines.length) setText(quiet, lines[0].text + (lines.length > 1 ? ', and ' + (lines.length - 1) + ' more' : ''));
     // The alerts rest on the drawer, so it keeps its height while any are showing.
-    if (drawer.hidden || !alerts.some((a) => a.place >= 0)) drawer.style.height = '';
-    else if (!drawer.style.height) drawer.style.height = drawer.offsetHeight + 'px';
+    if (drawer.hidden) drawer.style.height = '';
+    else if (!alerts.some((a) => a.place >= 0)) { if (drawer.style.height) seatMessage(); } // lets go of it, unless a message needs it
+    else if (!drawer.style.height) drawer.style.height = drawer.getBoundingClientRect().height + 'px';
   }
 
   function announce(text) {
@@ -2011,8 +2035,12 @@
       setText(traderNote, traderState() + (!getSettings().interval ? ' Auto is off, so their status changes only when you press Check all now.'
         : slowed ? ' Auto keeps most calls for your own targets, so each of these is checked about every ' + every + ' minutes.'
           + (every * 60 > Core.LIMITS.activityMaxAge ? ' That is too seldom to alert you whenever one goes into hospital or leaves early.' : '') : ''));
+      // It changes by itself, so it keeps the most lines it has had and what is under it stays put.
+      const high = traderNote.getBoundingClientRect().height;
+      if (high > (parseFloat(traderNote.style.minHeight) || 0)) traderNote.style.minHeight = high + 'px';
       viewBar.hidden = !traders.length;
       viewNote.hidden = !traders.length || (listed.length > 0 && !viewEarly);
+      viewNote.classList.toggle('roomy', viewEarly);
       setText(viewNote, view === 'free' ? 'Nobody here was free at the last check. Press Check all now, then tap Free now again.'
         : view === 'traded' ? (viewEarly && allIn ? 'Today\'s trade counts are all in. Tap Traded lately again to see everyone who traded.' : countsState())
           : 'Nobody here was in hospital at the last check. Press Check all now, then tap In hospital again.');
@@ -2191,10 +2219,12 @@
     }
     if (!log.length) parts.push(h('p', { class: 'note' }, 'No mugs logged yet. After a mug, enter what you took. Log a failed attempt as 0 to keep $ per energy honest.'));
     if (log.length > logShown) parts.push(h('button', { type: 'button', onclick: () => {
-      const before = logDays.querySelectorAll('.mug').length;
+      const hadFocus = hasFocus(logDays);
       logShown += 40;
       renderLog();
-      logDays.querySelectorAll('.mug button')[before].focus({ preventScroll: true });
+      const more = logDays.querySelector(':scope > button');
+      if (hadFocus && more) more.focus({ preventScroll: true });
+      else if (hadFocus) focusPanel(); // never a Delete button, because a second key press would press it
     } }, 'Show older mugs'));
     logDays.replaceChildren(...parts);
   }
@@ -2213,7 +2243,7 @@
   // ---- settings tab ---------------------------------------------------
   const keyInput = h('input', { type: 'password', autocomplete: 'off', placeholder: '16-character key', maxlength: 32 });
   const keyState = h('p', { class: 'note', role: 'status' });
-  const forgetKey = h('button', { type: 'button', onclick: () => { store.del('key'); store.del('pause'); say('Key removed from this device.'); focusPanel(); renderSettings(); } }, 'Remove key');
+  const forgetKey = h('button', { type: 'button', onclick: () => { store.del('key'); store.del('pause'); say('Key removed from this device.'); if (hasFocus(forgetKey)) focusPanel(); renderSettings(); } }, 'Remove key');
   const checkSetting = (name, label, after) => {
     const box = h('input', { type: 'checkbox', onchange: () => { setSetting(name, box.checked); renderSettings(); if (after) after(); } });
     return { box, node: h('label', { class: 'check' }, box, label), name };
@@ -2240,7 +2270,7 @@
   const traderStatus = h('p', { class: 'note' });
   const tradesStatus = h('p', { class: 'note' });
   const teInput = h('input', { type: 'password', autocomplete: 'off', placeholder: 'TE API key', maxlength: 64 });
-  const teForget = h('button', { type: 'button', onclick: () => { store.del('teKey'); forgetTrades(); say('Torn Exchange key removed from this device.'); focusPanel(); renderSettings(); } }, 'Remove TE key');
+  const teForget = h('button', { type: 'button', onclick: () => { store.del('teKey'); forgetTrades(); say('Torn Exchange key removed from this device.'); if (hasFocus(teForget)) focusPanel(); renderSettings(); } }, 'Remove TE key');
   const teForm = h('form', {
     class: 'grid',
     onsubmit: (e) => {
@@ -2290,7 +2320,7 @@
         Object.values(counts).filter((c) => c.none === 'key').forEach((c) => { delete c.none; delete c.asked; });
         store.keep('counts', counts);
         const d = getDirectory();
-        if (d.failedAt) { delete d.failedAt; store.set('traders', d); }
+        if (d.failedAt) { delete d.failedAt; delete d.problem; d.again = true; store.set('traders', d); }
         say('Testing the key...');
         const result = (text, problem) => { if (apiKey() === key) { say(text, problem); renderSettings(); } };
         syncClock(true).then(() => result('Key saved and working.'), (err) => result(err.message, true));

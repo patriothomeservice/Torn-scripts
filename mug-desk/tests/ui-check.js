@@ -1177,7 +1177,7 @@ const tests = {
     await page.reload(); await install(); await openDrawer(page);
     const has = async (id) => /14 trades and \$1\.2b/.test(await row(page, id).textContent());
     check(await has(1002), 'the trade count shows');
-    await row(page, 1002).locator('text=More').click(); await row(page, 1002).locator('text=Remove').click();
+    await row(page, 1002).locator('text=More').click(); await row(page, 1002).locator('text=Remove').focus(); await page.keyboard.press('Enter');
     check(await focused(page) === 'Undo', 'after Remove the keyboard is on Undo', await focused(page));
     await page.click('text=Undo');
     check(await has(1002) && /Hospital/.test(await row(page, 1002).textContent()), 'Undo brings back the trade count and the status', await row(page, 1002).textContent());
@@ -1290,7 +1290,7 @@ const tests = {
     api.fault = () => 'down'; await seedTraders(page, []); await page.evaluate(() => localStorage.setItem('GM:mugdesk:settings', JSON.stringify({ traders: false })));
     await page.reload(); await install(); await openDrawer(page); await button.click(); await until(async () => (await saved(page, 'pause') || {}).until > 0); await page.waitForTimeout(300);
     for (let i = 0; i < 3; i++) { await shiftClock(page, 20); await page.waitForTimeout(700); }
-    await done(); check(/Could not reach the Torn API/.test(await message(page)), 'with the connection down it says so', await message(page));
+    await done(); check(/^Could not reach the Torn API\..*Check all now has stopped\. Press it again later\.$/.test(await message(page)), 'with the connection down it says so, and that it stopped', await message(page));
     api.fault = null; api.error = 2; await page.waitForTimeout(500); await page.evaluate(() => localStorage.removeItem('GM:mugdesk:pause')); await button.click(); await done();
     check(/^Torn did not accept this API key\. Enter it again in Settings\.$/.test(await message(page)), 'with a refused key it says that, and not how far it got', await message(page));
     check(errors.length === 0, 'no errors', errors);
@@ -1342,6 +1342,71 @@ const tests = {
     check(await until(async () => { const t = await saved(page, 'traders'); return !t.build && t.list.length === 100; }), 'the renewal finishes with 100');
     const ids = (await saved(page, 'traders')).list.map((t) => t.id);
     check(ids.slice(0, 3).join() === '1001,1002,1004', 'who you took back is in the new list, who you removed is not', ids.slice(0, 5));
+    // The same, with Undo after the last page is in, and a retry after one that failed
+    await page.evaluate(() => { const t = JSON.parse(localStorage.getItem('GM:mugdesk:traders')); Object.assign(t, { at: t.at - 90000, failedAt: 1, problem: 'Could not renew the list. Torn answered with error 17.' }); localStorage.setItem('GM:mugdesk:traders', JSON.stringify(t)); });
+    await openDrawer(page); await until(async () => (await saved(page, 'traders')).build); await row(page, 1002).locator('text=More').click(); await row(page, 1002).locator('text=Remove').click();
+    check(await until(async () => { const b = (await saved(page, 'traders')).build; return b && !b.todo.length; }), 'a retry finishes while you look'); await page.waitForTimeout(1200);
+    check(/It tried again: reopen this tab\./.test(await traderBox(page).textContent()), 'and the line under Top traders says how to see it', await traderBox(page).locator('p').first().textContent());
+    await page.click('text=Undo'); await page.click('text=Close'); await until(async () => !(await saved(page, 'traders')).build); await openDrawer(page);
+    check((await traderIds(page)).length === 100 && (await traderIds(page))[1] === '1002' && !/tried again|Could not/.test(await traderBox(page).locator('p').first().textContent()), 'a hundred, never 101', (await traderIds(page)).length);
+  },
+
+  async 'top traders: the lines above the rows keep their height'(browser) {
+    await Promise.all([[360, 740], [320, 568], [390, 844]].map(async ([width, height]) => {
+      const { page, api, install } = await open(browser, 'gm', { traders: true, counts: true, width, height }), at = width + 'x' + height + ': ';
+      const day = Math.floor((now() - 3600) / 86400) * 86400, ids = hundred, last = String(hundred[99]), own = [701, 702, 703, 704, 705, 706], c = { asked: day, day, trades: 120, tradedAt: day - 9 * 86400, sold: 5e9, more: { since: day - 86400, trades: 20, sold: 0 } };
+      own.concat(ids).forEach((id) => api.player(id, 'Okay', { name: 'P' + id })); api.counts = { [last]: [120, day, 5e9] };
+      await seed(page, own, 4000, 5); await seedTraders(page, ids);
+      await page.evaluate(([ids, c, last]) => { localStorage.setItem('GM:mugdesk:settings', JSON.stringify({ interval: 30 })); localStorage.setItem('GM:mugdesk:counts', JSON.stringify(Object.fromEntries(ids.filter((id) => String(id) !== last).map((id) => [id, c])))); }, [own.concat(ids), c, last]);
+      api.delay = 2500; await page.reload(); await install(); await openDrawer(page);
+      const filter = page.locator('.views button:has-text("Traded lately")'), note = page.locator('p.note[role=status]').first();
+      await filter.evaluate((n) => { const b = n.closest('.body'); b.scrollTop += n.getBoundingClientRect().top - b.getBoundingClientRect().top - 10; }); await filter.click();
+      const place = async () => [filter, page.locator('.trader').first()].reduce(async (p, l) => (await p).concat(Math.round((await l.boundingBox()).y)), []), text = await note.textContent(), before = await place();
+      check(/105 of 106 so far\. This can take half an hour/.test(text), at + 'one count is still to come', text);
+      // Another window reads the last one
+      await page.evaluate(([last, c]) => { const all = JSON.parse(localStorage.getItem('GM:mugdesk:counts')); all[last] = c; localStorage.setItem('GM:mugdesk:counts', JSON.stringify(all)); }, [last, c]);
+      check(await until(async () => /all in\. Tap/.test(await note.textContent()), 20000), at + 'the line changes by itself when it is in', await note.textContent());
+      check((await place()).join() === before.join(), at + 'the filters and rows stay put when it does', [before, await place()]);
+      await page.context().close();
+    }));
+  },
+
+  async 'messages without top traders'(browser) {
+    await Promise.all([[390, 844, 1], [390, 844, 2], [412, 915, 2], [412, 915, 3], [320, 568, 1], [393, 852, 3], [1280, 800, 2], [390, 844, 12]].map(async ([width, height, n]) => {
+      const { page, install, api } = await open(browser, 'gm', { width, height }), at = width + 'x' + height + ', ' + n + ' targets: ';
+      const ids = Array.from({ length: n }, (_, i) => 701 + i); ids.forEach((id) => api.player(id, 'Hospital', { until: now() + 5000, name: 'Player' + id }));
+      await page.evaluate((k) => localStorage.setItem('GM:mugdesk:key', JSON.stringify(k)), KEY); await seed(page, ids, 16, 5, 4000);
+      await page.reload(); await install(); await openDrawer(page);
+      const place = () => page.evaluate(() => { const s = document.querySelector('#mugdesk-host').shadowRoot; return [...s.querySelectorAll('.bar button, .target .acts a')].map((n) => Math.round(n.getBoundingClientRect().top)).join(); });
+      const start = await place(), moved = [];
+      const look = async (what) => { const p = await place(); if (p !== start) moved.push([what, start.slice(0, 60), p.slice(0, 60)]); };
+      const says = page.locator('.message'), auto = (v) => page.selectOption('select[aria-label="Check targets automatically"]', v);
+      await page.waitForSelector('.toast:not(.quiet)', { timeout: 9000 }); await look('an alert comes');
+      await auto('300'); await says.waitFor(); await look('a message comes'); await page.click('.toast button:has-text("Dismiss")'); await page.waitForTimeout(300); await look('the alert goes');
+      await page.waitForTimeout(1200); await look('a second later');
+      await tab(page, 'Calculator'); await tab(page, 'Targets'); await look('another tab and back');
+      check(moved.length === 0, at + 'no button moves when messages and alerts come and go', moved);
+      if (n === 12) { await page.locator('.body').evaluate((b) => { b.scrollTop = b.scrollHeight; }); check(await row(page, 712).locator('text=Remove').evaluate((b) => { const r = b.getBoundingClientRect(); return b.getRootNode().elementFromPoint(r.left + 5, r.top + r.height / 2) === b; }), at + 'the last target can be scrolled clear of the message'); }
+      await page.context().close();
+    }));
+    // A failed automatic check says so by itself, with nothing pressed and no alert on show
+    await Promise.all([[412, 915, 3], [320, 568, 1], [393, 852, 3], [390, 844, 2]].map(async ([width, height, n]) => {
+      const { page, install, api } = await open(browser, 'gm', { width, height }), ids = Array.from({ length: n }, (_, i) => 701 + i);
+      ids.forEach((id) => api.player(id, 'Hospital', { until: now() + 9000, name: 'Player' + id })); await seedTraders(page, []); await seed(page, ids, 9000, 27);
+      await page.evaluate(() => localStorage.setItem('GM:mugdesk:settings', JSON.stringify({ interval: 30 }))); api.fault = (u) => (/profile/.test(u.pathname) ? { error: { code: 17, error: 'x' } } : undefined);
+      await page.reload(); await install(); await openDrawer(page);
+      const place = () => page.evaluate(() => [...document.querySelector('#mugdesk-host').shadowRoot.querySelectorAll('.bar button, .target .acts a')].map((b) => Math.round(b.getBoundingClientRect().top)).join()), start = await place();
+      await page.locator('.message').waitFor({ timeout: 15000 }); check(await place() === start, width + 'x' + height + ': an error that comes by itself moves no button', [start, await place()]);
+      await page.context().close();
+    }));
+  },
+
+  async 'leaving in the moment before a call goes out'(browser) {
+    const { page, api, install } = await open(browser, 'gm', { traders: true });
+    api.directory = pretendDirectory; await page.evaluate((k) => localStorage.setItem('GM:mugdesk:key', JSON.stringify(k)), KEY);
+    await page.addInitScript(() => { const real = navigator.locks.request.bind(navigator.locks); navigator.locks.request = (n, ...a) => real(n, ...a).then((v) => { if (n === 'mugdesk-calls') { window.left = true; Object.defineProperty(document, 'hidden', { value: true, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); } return v; }); });
+    await page.reload(); await install(); check(await until(() => page.evaluate(() => window.left === true), 8000), 'you leave just as a call gets its turn'); await page.waitForTimeout(1500);
+    check(api.calls.length === 0, 'and it is not sent', api.calls.length);
   },
 
   async 'top traders: a category that never answers'(browser) {
@@ -1428,17 +1493,23 @@ const tests = {
 
   async 'the keyboard stays in the panel'(browser) {
     const { page, errors } = await open(browser, 'gm', { width: 1280, height: 800, touch: false });
-    await page.evaluate((t) => localStorage.setItem('GM:mugdesk:log', JSON.stringify(Array.from({ length: 60 }, (_, i) => ({ uid: 'u' + i, at: t - i * 60, targetId: '700', name: 'Rin', amount: 1000 + i, energy: 25, source: 'RR' })))), now());
+    await page.evaluate((t) => localStorage.setItem('GM:mugdesk:log', JSON.stringify(Array.from({ length: 100 }, (_, i) => ({ uid: 'u' + i, at: t - i * 60, targetId: '700', name: 'Rin', amount: 1000 + i, energy: 25, source: 'RR' })))), now());
     await page.evaluate(() => { window.typed = 0; document.addEventListener('keydown', () => { window.typed++; }); });
     await openDrawer(page); await saveKey(page); await tab(page, 'Mug log');
     const press = async (l) => { await l.focus(); await page.keyboard.press('Enter'); await page.waitForTimeout(150); return focused(page); };
     check(await press(page.locator('.mug button').first()) === 'Undo', 'Delete: focus goes to Undo', await focused(page));
-    const shown = await page.locator('.mug').count(); await press(page.locator('text=Show older mugs'));
-    check(await page.locator('.mug button').nth(shown).evaluate((n) => n.getRootNode().activeElement === n), 'Show older mugs: focus goes to the first of them', await focused(page));
+    const entries = async () => (await saved(page, 'log')).length, left = await entries(), older = page.locator('text=Show older mugs');
+    check(await press(older) === 'Show older mugs', 'Show older mugs: focus stays on it while there are more', await focused(page));
+    await page.keyboard.press('Enter'); await page.waitForTimeout(150); check(await focused(page) === 'Mug log' && await older.count() === 0, 'and then goes to the tab', await focused(page));
+    for (let i = 0; i < 3; i++) await page.keyboard.press('Enter');
+    check(await entries() === left, 'pressing on deletes nothing', [left, await entries()]);
     await tab(page, 'Settings'); check(await press(page.locator('button:has-text("Remove key")')) === 'Settings', 'Remove key: focus stays in the panel', await focused(page));
     await page.evaluate(() => { window.typed = 0; }); await page.keyboard.press('a'); check(await page.evaluate(() => window.typed) === 0, 'and the next key does not reach Torn');
     await seed(page, [700], 9, 60); await page.waitForSelector('.toast:has-text("leaves hospital in")', { timeout: 6000 });
     check(await press(page.locator('.toast button:has-text("Dismiss")')) === 'Settings' && errors.length === 0, 'Dismiss: focus stays in the panel', await focused(page));
+    // With the mouse, the next key is for Torn's page
+    await page.click('text=Close'); await seed(page, [702], 9, 60); await page.waitForSelector('.toast:has-text("Player702 leaves hospital in")', { timeout: 6000 }); await page.click('.toast button:has-text("Dismiss")');
+    await page.keyboard.press('Space'); await page.waitForTimeout(300); check(await page.locator('.drawer').isHidden(), 'after a mouse click on Dismiss, Space does not open the panel');
   },
 
   async 'top traders: two windows'(browser) {
