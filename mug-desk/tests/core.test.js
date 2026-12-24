@@ -99,6 +99,10 @@ test('exit alert fires at 15 seconds, once per stay', () => {
   assert.equal(C.releaseText(s, 2540), 'Avery should have left hospital 9m ago');
 });
 
+test('what matters most comes first', () => {
+  assert.deepEqual([400, 1010, 900, 1005, 1000].sort((a, b) => C.byMoment(a, b, 1000)), [1005, 1010, 1000, 900, 400]);
+});
+
 test('status changes', () => {
   const at = (t, status, activity) => C.toSnapshot(profile({ last_action: { status: activity || 'Offline' } }, status), 7, t);
   const okay = { state: 'Okay' }, hosp = { state: 'Hospital', until: 90000 };
@@ -106,6 +110,8 @@ test('status changes', () => {
   assert.equal(C.statusChange(at(1000, okay), at(1060, okay), true), null);
   assert.deepEqual(C.statusChange(at(1000, okay, 'Offline'), at(1060, okay, 'Online'), true), { kind: 'activity', text: 'Avery changed from Offline to Online' });
   assert.equal(C.statusChange(at(1000, okay, 'Offline'), at(1060, okay, 'Online'), false), null, 'activity alerts off');
+  assert.deepEqual(C.statusChange(at(1000, hosp, 'Offline'), at(1060, hosp, 'Online'), true), { kind: 'activity', text: 'Avery changed from Offline to Online, still in hospital' });
+  assert.equal(C.statusChange(at(1000, hosp, 'Online'), at(1060, hosp, 'Online'), true), null, 'nothing changed');
   assert.equal(C.statusChange(at(1000, okay, 'Offline'), at(2000, okay, 'Online'), true), null, 'activity between distant checks is not news');
   assert.equal(C.statusChange(undefined, at(1060, okay), true), null, 'first check');
   assert.equal(C.statusChange(at(1000, hosp), at(3400, okay), true).text, 'Avery changed from Hospital to Offline, last checked 40m ago');

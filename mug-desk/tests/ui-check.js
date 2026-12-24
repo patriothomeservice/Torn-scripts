@@ -49,7 +49,7 @@ function makeApi() {
 
 async function open(browser, mode, opts) {
   const o = Object.assign({ width: 390, height: 844, url: 'https://www.torn.com/index.php', scale: 2, touch: true }, opts);
-  const context = o.context || await browser.newContext({ viewport: { width: o.width, height: o.height }, deviceScaleFactor: o.scale, hasTouch: o.touch });
+  const context = o.context || await browser.newContext({ viewport: { width: o.width, height: o.height }, deviceScaleFactor: o.scale, hasTouch: o.touch, reducedMotion: o.still ? 'reduce' : 'no-preference' });
   const api = o.api || makeApi(), errors = [], outside = [];
   if (!o.context) {
     await context.route('**/*', async (r) => {
@@ -113,6 +113,11 @@ const fillStorage = (page) => page.evaluate(() => {
 const freeStorage = (page) => page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('other:')).forEach((k) => localStorage.removeItem(k)));
 const message = (page) => page.locator('.message span').textContent();
 const liveAlerts = (page) => page.evaluate(() => [...document.querySelector('#mugdesk-host').shadowRoot.querySelectorAll('.toast:not(.quiet)')].map((n) => { const b = n.getBoundingClientRect(); return { text: n.firstChild.textContent, top: Math.round(b.top), bottom: Math.round(b.bottom) }; }));
+// Puts targets in storage as if last seen in hospital. first: seconds until the first release, gap: between them.
+const seed = (page, ids, first, age, gap = 0, t = now(), extra = []) => page.evaluate(([list, t, age]) => {
+  localStorage.setItem('GM:mugdesk:targets', JSON.stringify(list.map(([id]) => ({ id: String(id), note: '', source: 'RR' }))));
+  localStorage.setItem('GM:mugdesk:snaps', JSON.stringify(Object.fromEntries(list.map(([id, left]) => [id, { id: String(id), name: 'Player' + id, state: 'Hospital', description: '', until: t + left, activity: 'Offline', fetchedAt: t - age }]))));
+}, [ids.map((id, i) => [id, first + i * gap]).concat(extra), t, age]);
 const profileCalls = (api) => api.calls.filter((c) => /profile/.test(c.path));
 
 const tests = {
@@ -318,7 +323,7 @@ const tests = {
   },
 
   async 'many alerts at once'(browser) {
-    for (const [width, height] of [[390, 844], [390, 664], [320, 568], [844, 390]]) {
+    for (const [width, height, places] of [[390, 844, 3], [390, 664, 3], [320, 568, 2], [844, 390, 1]]) {
       const { page, api, errors } = await open(browser, 'gm', { width, height, scale: 1 });
       const ids = [700, 701, 702, 703, 704, 705, 706, 707];
       ids.forEach((id) => api.player(id, 'Okay', { activity: 'Online' }));
@@ -328,14 +333,85 @@ const tests = {
         localStorage.setItem('GM:mugdesk:snaps', JSON.stringify(Object.fromEntries(ids.map((id) => [id, { id: String(id), name: 'Player' + id, state: 'Hospital', description: '', until: t - 9000, activity: 'Offline', fetchedAt: t - 10800 }]))));
       }, [ids, now()]);
       await tab(page, 'Targets'); await page.click('button:has-text("Check all now")');
-      await page.waitForSelector('.toast:has-text("Player707")'); await page.waitForTimeout(300);
+      await page.waitForSelector(`.quiet:has-text("and ${7 - places} more")`); await page.waitForTimeout(300);
       const a = await liveAlerts(page), drawer = await page.locator('.drawer').boundingBox();
-      check(a.length === 3 && a.every((x) => x.top >= 0 && x.bottom <= drawer.y + 1) && drawer.height > 90, `${width}x${height}: eight targets freed at once, three alerts, all on screen above the drawer`, { a, drawer });
+      check(a.length === places && a.every((x) => x.top >= 0 && x.bottom <= drawer.y + 1) && drawer.height > 200 && (await page.locator('.quiet').boundingBox()).y >= 0, `${width}x${height}: eight targets freed at once, ${places} alerts, the rest counted, all on screen`, { a, drawer });
       const cut = await page.evaluate(() => [...document.querySelector('#mugdesk-host').shadowRoot.querySelectorAll('.toast:not(.quiet) span')].filter((n) => n.scrollHeight > n.clientHeight + 1).map((n) => n.textContent));
       if (width >= 390) check(cut.length === 0, `${width}x${height}: no alert text is cut off`, cut);
       check(await page.locator('.announcer div').count() >= 3 && errors.length === 0, `${width}x${height}: each is announced to screen readers`);
       if (height === 844) await shot(page, '12-many-alerts');
     }
+  },
+
+  async 'alerts never move'(browser) {
+    const buttons = (page) => page.evaluate(() => Object.fromEntries([...document.querySelector('#mugdesk-host').shadowRoot.querySelectorAll('.toast:not(.quiet) a')].map((n) => [n.href.split('=').pop(), Math.round(n.getBoundingClientRect().top)])));
+    // Records where each Attack button is, several times a second. Returns the places each one was seen at.
+    const follow = async (page, ms) => {
+      const seen = {}, end = Date.now() + ms;
+      while (Date.now() < end) { for (const [id, y] of Object.entries(await buttons(page))) (seen[id] = seen[id] || new Set()).add(y); await page.waitForTimeout(120); }
+      return Object.fromEntries(Object.entries(seen).map(([id, set]) => [id, [...set]]));
+    };
+    await Promise.all([[375, 553], [360, 640], [740, 360], [640, 360]].map(async ([width, height]) => {
+      const { page, api } = await open(browser, 'gm', { width, height, scale: 1, still: true });
+      await openDrawer(page); await saveKey(page);
+      [700, 701, 702].forEach((id) => api.player(id, 'Okay', { activity: 'Online' })); api.player(703, 'Traveling', { activity: 'Offline' });
+      await seed(page, [700, 701, 702, 703], -9000, 10800);
+      await tab(page, 'Targets'); await page.click('button:has-text("Check all now")');
+      await page.waitForSelector('.quiet:not([hidden])');
+      const seen = await follow(page, 9000);
+      check(Object.keys(seen).length >= 1 && Object.values(seen).every((y) => y.length === 1), `${width}x${height}: when the line above comes and goes`, seen);
+      // Three releases, four seconds apart
+      await page.click('text=Close'); await page.waitForTimeout(12500);
+      const t = now();
+      [710, 711, 712].forEach((id, i) => api.player(id, 'Hospital', { until: t + 17 + i * 4 }));
+      await seed(page, [710, 711, 712], 17, 0, 4, t);
+      await openDrawer(page);
+      const later = await follow(page, 14000);
+      check(Object.keys(later).length >= 1 && Object.values(later).every((y) => y.length === 1), `${width}x${height}: when more releases follow`, later);
+    }));
+  },
+
+  async 'which alerts get a place'(browser) {
+    await Promise.all([
+      (async () => { // away for half an hour
+        const { page, errors } = await open(browser, 'gm');
+        const t = now();
+        await seed(page, [700, 701, 702, 703, 704], 18, 0, 2, t); await page.waitForTimeout(1200);
+        await setHidden(page, true); await page.waitForTimeout(12000);
+        await shiftClock(page, 1800); await setHidden(page, false); await page.waitForTimeout(300);
+        const line = await page.locator('.quiet').textContent();
+        check(/should have left hospital \d+m ago, and 1 more$/.test(line), 'back after half an hour: the line is up to date and counts right', line);
+        check((await liveAlerts(page)).length === 3 && errors.length === 0, 'and three alerts show', errors);
+      })(),
+      (async () => { // opening Torn after several releases
+        const { page } = await open(browser, 'gm');
+        const t = now();
+        await seed(page, [701, 702, 703, 704, 705], -3000, 4000, 600, t); await page.waitForTimeout(1300);
+        const names = (await liveAlerts(page)).map((a) => a.text.slice(0, 9)).sort();
+        check(names.join() === 'Player703,Player704,Player705', 'the latest releases come first', names);
+        await page.locator('.toast:has-text("Player705") >> text=Dismiss').click(); await page.waitForTimeout(200);
+        check(await page.locator('.slot .toast:has-text("Player702")').count() === 1, 'dismissing one lets the next take its place');
+      })(),
+      (async () => { // three about to leave, one long gone
+        const { page } = await open(browser, 'gm');
+        const t = now();
+        await page.evaluate(() => localStorage.clear());
+        await seed(page, [700, 701, 702], 13, 0, 1, t, [[703, -2400]]);
+        await page.waitForTimeout(1300);
+        const a = (await liveAlerts(page)).map((x) => x.text);
+        check(a.length === 3 && a.every((x) => /leaves hospital in/.test(x)) && /^Player703 should have left/.test(await page.locator('.quiet').textContent()), 'an old release never replaces one about to happen', a);
+      })(),
+    ]);
+  },
+
+  async 'coming online in hospital'(browser) {
+    const { page, api } = await open(browser, 'gm');
+    await openDrawer(page); await saveKey(page);
+    api.player(700, 'Hospital', { until: now() + 3000, activity: 'Offline' }); await addTarget(page, 700); await row(page, 700).locator('text=Hospital').waitFor();
+    await page.waitForTimeout(10500); api.player(700, 'Hospital', { until: api.players[700].until, activity: 'Online' });
+    await page.click('button:has-text("Check all now")');
+    await page.waitForSelector('.quiet:has-text("Player700 changed from Offline to Online, still in hospital")', { timeout: 4000 });
+    check(true, 'a hospital target coming online is announced');
   },
 
   async 'long name on a small phone'(browser) {
@@ -408,7 +484,9 @@ const tests = {
       const n = api.calls.length;
       await page.selectOption('select[aria-label="Check targets automatically"]', '30');
       await page.click('button:has-text("Check all now")'); await page.waitForTimeout(2500);
-      check(/storage on this device is full/.test(await message(page)), mode + ': says storage is full', await message(page));
+      check(/storage on this device is full/.test(await message(page)) && /Delete old mugs/.test(await message(page)) === (mode !== 'gm-own'), mode + ': says storage is full, with advice that fits', await message(page));
+      await page.click('text=Close'); await openDrawer(page);
+      check(/storage on this device is full/.test(await message(page)) && await page.locator('.message').isVisible(), mode + ': and says so again when reopened');
       const m = api.calls.length;
       await page.waitForTimeout(3500);
       check(m - n <= 9 && api.calls.length === m, mode + ': and automatic checks do stop', [n, m, api.calls.length]);

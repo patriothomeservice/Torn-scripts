@@ -34,13 +34,13 @@ The script makes at most 40 calls in any 60 seconds on each device, shared betwe
 ## Good to know
 
 - **Automatic checks are off** until you choose an interval under Auto. They run only while the Torn tab is showing. The 15-second warning needs no check, but if a target uses medical items or is revived, only a new check will show it.
-- **Status changes** are noticed by comparing two checks. Going online, idle or offline is announced only if the checks were less than 15 minutes apart, and other changes only if they were less than 12 hours apart.
+- **Status changes** are noticed by comparing two checks. Going online, idle or offline is announced, also for targets in hospital or travelling, but only if the checks were less than 15 minutes apart, and other changes only if they were less than 12 hours apart.
 - **Background tabs on a computer** still warn 15 seconds ahead. If the browser or Torn blocks the small timer this needs, the warning comes up to 75 seconds ahead instead and says how long is left. **On a phone** nothing runs while Torn is in the background, so an alert waits until you return, for up to an hour after the release.
 - **Sound needs one tap.** Browsers block sound until you touch the page, and Torn loads a new page often. Settings has a Test sound button. On-screen alerts work without it.
-- **Alerts sit at the bottom of the screen**, away from Torn's menu. Taps pass through them, except on their own buttons.
-- **On the attack page** the Mugs button sits at the bottom of the page instead of floating, so it cannot cover the attack buttons. Alerts there have no buttons and let every tap through.
+- **Alerts sit at the bottom of the screen**, away from Torn's menu. Taps pass through them, except on their own buttons. Up to three show at once, or one or two on a short screen. Any others wait their turn in the line above.
+- **On the attack page** the Mugs button sits at the bottom of the page instead of floating, so it cannot cover the attack buttons. Alerts there appear at the top of the screen, have no buttons and let every tap through.
 - **Anonymous sellers** cannot be watched, because Torn does not show who they are.
-- **If Torn's storage on your device is full**, the script says so and stops automatic checks rather than losing track of its limits. Make room by deleting old mugs or data kept by other Torn scripts. In Torn PDA, clearing all of Torn's browser data also erases your targets, mug log and settings.
+- **If Torn's storage on your device is full**, the script says so and stops automatic checks rather than losing track of its limits. Make room by deleting data kept by other Torn scripts. In Torn PDA, deleting old mugs helps too, but clearing all of Torn's browser data would also erase your targets, mug log and settings.
 - **Days and weeks** follow Torn time (TCT). Weeks start on Monday.
 - **Log failed attempts as 0** so that dollars per energy stays accurate.
 

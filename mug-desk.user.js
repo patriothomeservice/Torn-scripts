@@ -187,17 +187,27 @@
         : over < 60 ? ' should be out of hospital now' : ' should have left hospital ' + formatAgo(over));
     }
 
+    // Sorts moments by how much they matter now: what is coming, soonest first, then what is past, latest first.
+    function byMoment(a, b, now) {
+      const rank = (t) => (t > now ? t - now : 1e9 + now - t);
+      return rank(a) - rank(b);
+    }
+
     // What changed between two checks of a target: { kind, text }, or null.
     function statusChange(prev, next, includeActivity) {
       if (!prev || !next) return null;
       const age = next.fetchedAt - prev.fetchedAt;
       const stateChanged = prev.state !== next.state;
       if (stateChanged ? age > LIMITS.stateMaxAge
-        : !includeActivity || next.state !== 'Okay' || prev.activity === next.activity || age > LIMITS.activityMaxAge) return null;
-      return {
-        kind: stateChanged ? 'state' : 'activity',
+        : !includeActivity || !prev.activity || !next.activity || prev.activity === next.activity || age > LIMITS.activityMaxAge) return null;
+      const still = { Hospital: ', still in hospital', Jail: ', still in jail', Traveling: ', still traveling', Abroad: ', still abroad' };
+      return stateChanged ? {
+        kind: 'state',
         text: next.name + ' changed from ' + statusLabel(prev) + ' to ' + statusLabel(next)
           + (age > LIMITS.activityMaxAge ? ', last checked ' + formatAgo(age) : ''),
+      } : {
+        kind: 'activity',
+        text: next.name + ' changed from ' + prev.activity + ' to ' + next.activity + (still[next.state] || ''),
       };
     }
 
@@ -335,7 +345,7 @@
     return {
       VERSION, LIMITS, SOURCES, INTERVALS, MUG, clamp, parseMoney, formatMoney, formatShort, parseTargetId,
       attackUrl, profileUrl, cleanText, toSnapshot, isTimed, secondsLeft, formatCountdown, formatAgo, statusLabel,
-      statusLine, exitAlert, releaseText, statusChange, dueTargets, rollingWindow, describeApiError, mugEstimate, dayStart, weekStart,
+      statusLine, exitAlert, releaseText, byMoment, statusChange, dueTargets, rollingWindow, describeApiError, mugEstimate, dayStart, weekStart,
       summarize, groupByDay, makeLogEntry, firstPrice, firstCount, itemNameFromHash,
     };
   })();
@@ -415,7 +425,11 @@
       } catch (e) { /* nothing saved, nothing to remove */ }
     },
   };
-  const FULL_MESSAGE = 'Torn\'s storage on this device is full, so automatic checks are off. Delete old mugs, or data kept by other Torn scripts, then press Check all now. Clearing all of Torn\'s browser data can erase your targets and mug log.';
+  // Torn PDA, and browsers without userscript storage, keep the targets and log in that same full storage.
+  const FULL_MESSAGE = 'Torn\'s storage on this device is full, so automatic checks are off. '
+    + (!useGM || typeof PDA_httpGet === 'function'
+      ? 'Delete old mugs, or data kept by other Torn scripts, then press Check all now. Clearing all of Torn\'s browser data would erase your targets and mug log.'
+      : 'Delete data kept by other Torn scripts, then press Check all now. Your targets and mug log are stored separately.');
 
   const DEFAULTS = {
     interval: 0, sound: true, activityAlerts: true,
@@ -616,13 +630,16 @@
   }
 
   async function refreshAll() {
-    if (store.full) store.keep('tried', store.get('tried', {})); // there may be room again
+    if (store.full) {
+      store.keep('tried', store.get('tried', {})); // there may be room again
+      if (store.full) say(FULL_MESSAGE, true);
+    }
     const now = tornNow();
     const snaps = getSnaps();
     const todo = getTargets().filter((t) => !t.invalid
       && !(snaps[t.id] && Math.abs(now - snaps[t.id].fetchedAt) < Core.LIMITS.freshSec));
     if (!getTargets().length) return say('Add a target first.');
-    if (!todo.length) return say('Everyone was checked in the last ' + Core.LIMITS.freshSec + ' seconds.');
+    if (!todo.length) return store.full ? undefined : say('Everyone was checked in the last ' + Core.LIMITS.freshSec + ' seconds.');
     refreshing = true;
     try {
       for (const t of todo) {
@@ -676,13 +693,15 @@
     // Without the steady tick, warn early and say how long is left, because the next tick may come too late.
     const lead = visible || performance.now() - lastBeat < 5000 ? Core.LIMITS.exitWarnSec : Core.LIMITS.exitEarlySec;
     const tab = { visible, lead, canSound: canSound() };
-    targets.forEach((t) => {
-      const alerted = asMap(store.get('alerted', {}));
-      if (!Core.exitAlert(snaps[t.id], now, alerted[t.id], tab)) return;
-      alerted[t.id] = { until: snaps[t.id].until, seen: visible, heard: tab.canSound };
-      store.keep('alerted', alerted);
-      announceRelease(snaps[t.id]);
-    });
+    const alerted = asMap(store.get('alerted', {}));
+    targets.map((t) => snaps[t.id])
+      .filter((snap) => snap && Core.exitAlert(snap, now, alerted[snap.id], tab))
+      .sort((a, b) => Core.byMoment(a.until, b.until, now))
+      .forEach((snap) => {
+        alerted[snap.id] = { until: snap.until, seen: visible, heard: tab.canSound };
+        store.keep('alerted', alerted);
+        announceRelease(snap);
+      });
   }
 
   function addTarget(id, note, source) {
@@ -712,7 +731,9 @@
     const record = alerted[id];
     delete alerted[id];
     store.keep('alerted', alerted);
-    toasts.filter((x) => x.id === id).forEach(dropToast);
+    dropAlerts((x) => x.id === id);
+    notes = notes.filter((n) => n.id !== id);
+    showAlerts();
     renderTargets();
     refreshMarket();
     say('Removed ' + (snap ? snap.name : 'player ' + id) + '.', false, () => {
@@ -822,9 +843,9 @@
   .pill.docked { position: static; margin: 12px auto; display: flex; border: 1px solid var(--line); border-radius: 8px; box-shadow: none; }
   .pill.alerting, .pill.closing { background: var(--brass); color: var(--brass-ink); }
 
-  .dock { position: fixed; z-index: 99991; left: 0; right: 0; bottom: 0; max-height: 100%; display: flex; flex-direction: column; pointer-events: none; }
+  .dock { position: fixed; z-index: 99991; left: 0; right: 0; bottom: 0; display: flex; flex-direction: column; pointer-events: none; }
   .drawer {
-    pointer-events: auto; flex: 0 1 auto; min-height: 0; max-height: min(64vh, 580px); display: flex; flex-direction: column;
+    pointer-events: auto; flex: none; max-height: min(64vh, 580px, var(--room)); display: flex; flex-direction: column;
     background: var(--ground); border-top: 2px solid var(--brass); box-shadow: 0 -4px 18px rgba(0,0,0,.5);
   }
   .tabs { display: flex; align-items: stretch; border-bottom: 1px solid var(--line); flex: none; }
@@ -890,7 +911,7 @@
   .toast:not(.settling) a, .toast:not(.settling) button { pointer-events: auto; }
   .toast.settling a, .toast.settling button { pointer-events: none; }
   .notices.passive .toast a, .notices.passive .toast button { display: none; }
-  .quiet { height: auto; max-width: 100%; padding: 4px 12px; border: 1px solid var(--line); font-size: 13px; }
+  .quiet { display: block; height: auto; max-width: 100%; max-height: 59px; overflow: hidden; padding: 4px 12px; border: 1px solid var(--line); font-size: 13px; line-height: 1.25; }
   .announcer { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
   @media (max-width: 370px) {
@@ -900,7 +921,7 @@
   @media (min-width: 700px) {
     .dock { left: auto; right: 16px; bottom: 16px; width: 390px; }
     .dock.on-left { right: auto; left: 16px; }
-    .drawer { max-height: min(76vh, 680px); border: 1px solid var(--line); border-top: 2px solid var(--brass); border-radius: 8px; }
+    .drawer { max-height: min(76vh, 680px, var(--room)); border: 1px solid var(--line); border-top: 2px solid var(--brass); border-radius: 8px; }
   }
   @media (prefers-reduced-motion: no-preference) {
     .toast { animation: drop .18s ease-out; }
@@ -997,14 +1018,14 @@
     if (id === 'log') renderLog();
     if (id === 'targets') { suggestTarget(); renderTargets(); }
     if (id === 'settings') renderSettings();
-    layoutToasts();
+    showAlerts();
   }
   function toggleDrawer(open) {
     drawer.hidden = !open;
     pill.setAttribute('aria-expanded', String(open));
     pill.hidden = open && !onAttackPage;
-    if (open) { alertCount = 0; showTab(currentTab); tabButtons[currentTab].focus({ preventScroll: true }); }
-    else { say(''); layoutToasts(); pill.focus({ preventScroll: true }); }
+    if (open) { alertCount = 0; showTab(currentTab); tabButtons[currentTab].focus({ preventScroll: true }); if (store.full) say(FULL_MESSAGE, true); }
+    else { say(''); showAlerts(); pill.focus({ preventScroll: true }); }
     renderPill();
   }
   drawer.addEventListener('keydown', (e) => {
@@ -1024,23 +1045,52 @@
   }
 
   // ---- alerts ---------------------------------------------------------
-  // Two kinds. Alerts you may act on (a release, a target now free) keep their place and have buttons.
-  // Everything else is one quiet line that never pushes those away.
+  // Alerts you may act on (a release, a target now free) hold a fixed place and have buttons. They never
+  // move once shown, so one cannot slide under your finger. Everything else, and alerts waiting for a
+  // place, share one line above them.
   let alertCount = 0;
-  let toasts = []; // { id, slot, until, near, ttl, node, span }
-  let quietTtl = 0;
-  let quietMore = 0;
+  let alerts = []; // { id, until, at, text, ttl, near, place (0 is the lowest, -1 is waiting), node, span }
+  let notes = []; // { id, text, ttl }
+  let places = slots.length;
 
-  // Three fixed places. An alert never moves once shown, so it cannot slide under your finger.
-  function layoutToasts() {
-    slots.forEach((slot, i) => { slot.hidden = !toasts.some((t) => t.slot >= i); });
-    if (!toasts.length || drawer.hidden) drawer.style.height = '';
-    else if (!drawer.style.height) drawer.style.height = drawer.offsetHeight + 'px'; // the alerts rest on the drawer
+  // Short screens get fewer places. The drawer always leaves room for them and the line, so that nothing
+  // has to shift when an alert comes or goes. Heights: a place is 56 + 6, the line up to 59, padding 16.
+  function fitScreen() {
+    const high = window.innerHeight - (window.innerWidth >= 700 ? 16 : 0);
+    places = Core.clamp(Math.floor((high * 0.42 - 75) / 62), 1, slots.length, 1);
+    dock.style.setProperty('--room', (onAttackPage ? high : Math.max(120, high - 75 - 62 * places)) + 'px');
+    if (alerts.some((a) => a.place >= places)) placeAgain();
+    showAlerts();
   }
-  function dropToast(t) {
-    toasts = toasts.filter((x) => x !== t);
-    t.node.remove();
-    layoutToasts();
+
+  function dropAlerts(test) {
+    alerts = alerts.filter((a) => { if (test(a)) a.node.remove(); return !test(a); });
+  }
+  function unplace(a) {
+    a.place = -1;
+    a.node.remove();
+  }
+  function placeAgain() { alerts.forEach(unplace); }
+
+  function showAlerts() {
+    const now = tornNow();
+    const waiting = alerts.filter((a) => a.place < 0).sort((a, b) => Core.byMoment(a.until || a.at, b.until || b.at, now));
+    for (let i = 0; i < places && waiting.length; i++) {
+      if (alerts.some((a) => a.place === i)) continue;
+      const a = waiting.shift();
+      a.place = i;
+      // A tap already on its way to something else must not land on a button that has just appeared.
+      a.node.classList.add('settling');
+      setTimeout(() => a.node.classList.remove('settling'), 500);
+      slots[i].append(a.node);
+    }
+    slots.forEach((slot, i) => { slot.hidden = !alerts.some((a) => a.place >= i); });
+    const lines = waiting.concat(notes.slice().reverse()).filter((x, i, all) => all.findIndex((y) => y.id === x.id) === i);
+    quiet.hidden = !lines.length;
+    if (lines.length) setText(quiet, lines[0].text + (lines.length > 1 ? ', and ' + (lines.length - 1) + ' more' : ''));
+    // The alerts rest on the drawer, so it keeps its height while any are showing.
+    if (drawer.hidden || !alerts.some((a) => a.place >= 0)) drawer.style.height = '';
+    else if (!drawer.style.height) drawer.style.height = drawer.offsetHeight + 'px';
   }
 
   function announce(text) {
@@ -1052,67 +1102,65 @@
     renderPill();
   }
 
-  function addToast(id, text, until, attack) {
-    toasts.filter((x) => x.id === id).forEach(dropToast);
-    if (toasts.length >= slots.length) {
-      // Full: give up a target already free, then a release already past, then the latest release.
-      const now = tornNow();
-      const spare = toasts.find((x) => !x.until) || toasts.find((x) => x.until <= now)
-        || toasts.slice().sort((a, b) => b.until - a.until)[0];
-      showQuiet(spare.span.textContent);
-      dropToast(spare);
+  function addAlert(id, text, until) {
+    const now = tornNow();
+    dropAlerts((x) => x.id === id);
+    const a = { id, until, at: now, text, ttl: 20, near: false, place: -1, span: h('span', null, text) };
+    a.node = h('div', { class: 'toast' }, a.span,
+      h('a', { class: 'btn strong', href: Core.attackUrl(id) }, 'Attack'),
+      h('button', { type: 'button', class: 'plain', onclick: () => { dropAlerts((x) => x === a); showAlerts(); } }, 'Dismiss'));
+    // A release that is near or just past takes the place of the oldest alert that is neither.
+    const timely = (x) => x.until > now - 60;
+    const shown = alerts.filter((x) => x.place >= 0);
+    if (timely(a) && shown.length >= places) {
+      const old = shown.filter((x) => !timely(x)).sort((x, y) => (x.until || x.at) - (y.until || y.at))[0];
+      if (old) unplace(old);
     }
-    const t = { id, until, ttl: 20, near: false, slot: slots.findIndex((s, i) => !toasts.some((x) => x.slot === i)), span: h('span', null, text) };
-    t.node = h('div', { class: 'toast settling' }, t.span,
-      attack && h('a', { class: 'btn strong', href: Core.attackUrl(id) }, 'Attack'),
-      h('button', { type: 'button', class: 'plain', onclick: () => dropToast(t) }, 'Dismiss'));
-    // A tap already on its way to something else must not land on a button that has just appeared.
-    setTimeout(() => t.node.classList.remove('settling'), 500);
-    slots[t.slot].append(t.node);
-    toasts.push(t);
-    layoutToasts();
+    alerts.push(a);
+    showAlerts();
     announce(text);
-    return t;
+    return a;
   }
 
   function announceRelease(snap) {
-    const near = snap.until - tornNow() <= Core.LIMITS.exitWarnSec;
-    let t = toasts.find((x) => x.id === snap.id && x.until === snap.until);
-    if (t) {
-      t.ttl = 20;
-      if (near && !t.near) announce(Core.releaseText(snap, tornNow())); // the early warning, now at 15 seconds
+    const now = tornNow();
+    const near = snap.until - now <= Core.LIMITS.exitWarnSec;
+    let a = alerts.find((x) => x.id === snap.id && x.until === snap.until);
+    if (a) {
+      a.ttl = 20;
+      if (near && !a.near) announce(Core.releaseText(snap, now)); // the early warning, now at 15 seconds
     } else {
-      t = addToast(snap.id, Core.releaseText(snap, tornNow()), snap.until, true);
+      a = addAlert(snap.id, Core.releaseText(snap, now), snap.until);
     }
-    t.near = near;
+    a.near = near;
   }
 
   function announceChange(id, change, isFree) {
-    if (change.kind === 'state' && isFree) { addToast(id, change.text, 0, true); return; }
-    if (change.kind === 'state') toasts.filter((x) => x.id === id).forEach(dropToast); // no longer true
-    showQuiet(change.text);
+    if (change.kind === 'state') dropAlerts((a) => a.id === id); // no longer true
+    if (change.kind === 'state' && isFree) { addAlert(id, change.text, 0); return; }
+    showNote(id, change.text);
+    showAlerts();
     announce(change.text);
   }
-
-  function showQuiet(text) {
-    quietMore = quietTtl > 0 ? quietMore + 1 : 0;
-    setText(quiet, text + (quietMore ? ', and ' + quietMore + ' more' : ''));
-    quiet.hidden = false;
-    quietTtl = 6;
-  }
+  function showNote(id, text) { notes = notes.filter((n) => n.id !== id).concat({ id, text, ttl: 6 }); }
 
   // Alerts age only while you can see them.
   function tickAlerts() {
-    if (quietTtl > 0 && --quietTtl === 0) quiet.hidden = true;
-    if (!toasts.length) return;
+    if (!alerts.length && !notes.length) return;
     const now = tornNow();
     const snaps = getSnaps();
-    toasts.slice().forEach((t) => {
-      const snap = snaps[t.id];
-      const current = snap && (t.until ? snap.state === 'Hospital' && snap.until === t.until : snap.state === 'Okay');
-      if (--t.ttl <= 0 || !current) dropToast(t);
-      else if (t.until) setText(t.span, Core.releaseText(snap, now));
+    notes = notes.filter((n) => --n.ttl > 0);
+    alerts.forEach((a) => {
+      const snap = snaps[a.id];
+      const current = snap && (a.until
+        ? snap.state === 'Hospital' && snap.until === a.until && now - a.until <= Core.LIMITS.exitReturnSec
+        : snap.state === 'Okay');
+      if (!current) { a.ttl = 0; return; }
+      a.ttl--;
+      if (a.until) { a.text = Core.releaseText(snap, now); setText(a.span, a.text); }
     });
+    dropAlerts((a) => a.ttl <= 0);
+    showAlerts();
   }
 
   // ---- targets tab ----------------------------------------------------
@@ -1609,7 +1657,7 @@
     const item = Core.cleanText(image ? image.alt : '', 40) || Core.itemNameFromHash(window.location.hash);
     const note = 'Selling ' + (listing.qty > 1 ? listing.qty.toLocaleString('en-US') + ' ' : '') + (item || 'items') + ', ' + Core.formatShort(listing.total);
     const result = addTarget(listing.sellerId, note, 'Item Market');
-    if (!result.ok) showQuiet(result.message);
+    if (!result.ok) { showNote('market', result.message); showAlerts(); }
     refreshMarket();
     renderPill();
   }
@@ -1653,7 +1701,8 @@
   renderPill();
   refreshMarket();
 
-  window.addEventListener('resize', () => placePill());
+  fitScreen();
+  window.addEventListener('resize', () => { placePill(); fitScreen(); });
   window.addEventListener('hashchange', () => refreshMarket());
   // Touch browsers count the end of a tap, not its start, as permission to play sound.
   ['pointerup', 'touchend', 'keydown'].forEach((type) => document.addEventListener(type, unlockAudio, { capture: true, passive: true }));
@@ -1661,6 +1710,8 @@
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) { if (observer) observer.disconnect(); refreshMarket(); startTicker(); return; }
     stopTicker();
+    notes = [];
+    placeAgain(); // what matters most may have changed while you were away
     tick();
     refreshMarket();
     if (!drawer.hidden && currentTab === 'log') renderLog();
