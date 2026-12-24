@@ -37,8 +37,8 @@ The script makes at most 40 calls in any 60 seconds on each device, shared betwe
 
 - **How they are picked.** Torn has no official ranking of traders. The list takes the week's highest-earning bazaars first, then the busiest by customers. If Torn lists fewer than 100, the script says how many it found.
 - **Your own targets are separate** and are never changed by the daily renewal. Adding a trader yourself, with a note, moves them to your own targets. Anyone you remove, from either list, is not added again as a top trader.
-- **The list renews once a day**, but never while you are looking at it. If Torn does not give a new list, the old one stays, the script says so, and it tries again within the hour.
-- **Checking all of them takes about 3 minutes**, because of the call limit. Your own targets always go first. With many of your own on a short Auto setting, top traders are checked less often.
+- **The list renews once a day**, but never while you are looking at it. If Torn does not give a new list, the old one stays, the script says so, and it tries again within the hour. If only one of Torn's categories is missing, it uses the rest and tries again the next day.
+- **Checking all of them takes about 3 minutes**, because of the call limit. Your own targets always go first. With many of your own on a short Auto setting, top traders are checked less often, and the script says how often. Past 15 minutes apart, it can miss one going into hospital or leaving early.
 - Settings can switch off the list, or only the alerts about hospital. Alerts about trades have their own switch.
 
 ## Knowing when they trade
@@ -55,7 +55,7 @@ The script makes at most 40 calls in any 60 seconds on each device, shared betwe
 
 ## Good to know
 
-- **Automatic checks** run every 5 minutes unless you change Auto, and only while the Torn tab is showing. If you changed any setting in version 1.0.0, Auto stays as it was there, which was off unless you turned it on. Top traders are checked at most every 5 minutes. The 15-second warning needs no check, but if a target uses medical items or is revived, only a new check will show it.
+- **Automatic checks** run every 5 minutes unless you change Auto, and only while the Torn tab is showing. If you changed any setting in version 1.0.0, Auto stays as it was there, which was off unless you turned it on. Top traders are checked at most every 5 minutes, and once more when their hospital timer ends. The 15-second warning needs no check, but if a target uses medical items or is revived, only a new check will show it.
 - **Status changes** are noticed by comparing two checks. Going online, idle or offline is announced, also for targets in hospital or travelling, but only if the checks were less than 15 minutes apart, and other changes only if they were less than 12 hours apart.
 - **Background tabs on a computer** still warn 15 seconds ahead. If the browser or Torn blocks the small timer this needs, the warning comes up to 75 seconds ahead instead and says how long is left. **On a phone** nothing runs while Torn is in the background, so an alert about one of your own targets waits until you return, for up to an hour after the release. For a top trader it is dropped after a minute, because there can be so many.
 - **Sound needs one tap.** Browsers block sound until you touch the page, and Torn loads a new page often. Settings has a Test sound button. On-screen alerts work without it.

@@ -203,13 +203,15 @@ test('Item Market text', () => {
 test('the bazaar directory: who counts as a top trader', () => {
   const p = (id, x) => Object.assign({ id, name: 'N' + id, is_open: true }, x);
   const page = C.readDirectory({ bazaar: { top_grossing: [p(1, { weekly_income: 5 }), p(2, { weekly_income: 9 })], busiest: [p(3, { weekly_customers: 7 }), p(1, { weekly_customers: 8 })], most_popular: [p(4, { total_favorites: 99 })] } });
-  assert.deepEqual(C.rankTraders(page, []).map((t) => t.id), ['2', '1', '3'], 'earners first, then the busiest; favourites do not count');
-  assert.deepEqual(C.rankTraders(page, ['1']).map((t) => t.id), ['2', '3'], 'the ones you removed stay off');
+  assert.deepEqual(C.rankTraders(page, new Set()).map((t) => t.id), ['2', '1', '3'], 'earners first, then the busiest; favourites do not count');
   assert.deepEqual(C.readDirectory({ bazaar: { specialized: [p(5, { weekly_customers: 1 })] } }).map((t) => t.id), ['5']);
   for (const junk of [null, 1, 'x', {}, { bazaar: null }, { bazaar: 'moved' }, { bazaar: [] }]) assert.equal(C.readDirectory(junk), null, JSON.stringify(junk));
   assert.deepEqual(C.readDirectory({ bazaar: { busiest: [null, 3, { id: 'x' }, { id: -4, weekly_customers: 5 }] } }), [], 'broken rows are left out');
   const many = Array.from({ length: 130 }, (_, i) => p(i + 1, { weekly_income: i + 1 }));
-  assert.equal(C.rankTraders(C.readDirectory({ bazaar: { top_grossing: many } }), []).length, 100);
+  const best = (out) => C.rankTraders(C.readDirectory({ bazaar: { top_grossing: many } }), new Set(out)).map((t) => t.id);
+  assert.equal(best([]).length, 100);
+  // The ones left out stay in until the list is finished, so that you can still take one back, but they take nobody's place.
+  assert.equal(best(['129', '40', '3']).length, 102); assert.deepEqual([best(['129']).slice(0, 3), best(['129']).slice(-1)], [['130', '129', '128'], ['30']]);
 });
 
 test('top traders: only going into or out of hospital is news', () => {
@@ -248,14 +250,21 @@ test('daily trade counts', () => {
 test('trade counts that are not from today say so', () => {
   const D = 86400, day = 20000 * D, text = (c, now) => C.countsText(c, now);
   const c = { day, trades: 114, tradedAt: day, sold: 0, more: { since: day - D, trades: 0, sold: 0 } };
-  assert.match(text(c, day + 3700), /^No trades since 3 Oct$/);
-  assert.match(text(c, day + D + 3500), /^No trades since 3 Oct$/, 'the next count is not out until an hour after midnight');
-  assert.match(text(c, day + D + 3700), /^No trades from 3 Oct to 4 Oct$/);
+  assert.equal(text(c, day + 3700), 'No trades on 3 Oct', 'the count ran up to midnight, so it says nothing about today');
+  assert.equal(text(c, day + D + 3500), 'No trades on 3 Oct', 'the next count is not out until an hour after midnight');
+  assert.equal(text(c, day + 5 * D), 'No trades on 3 Oct');
+  assert.equal(text(Object.assign({}, c, { more: { since: day - 4 * D, trades: 0, sold: 2e6 } }), day + 3700), 'No trades and $2m in bazaar sales from 30 Sept to 3 Oct');
+  assert.match(text(Object.assign({}, c, { more: { since: day - D, trades: 2, sold: 0 } }), day + D + 3700), /^2 trades from 3 Oct to 4 Oct$/);
   assert.equal(text({ day, trades: 114, tradedAt: day - 5 * D, sold: 0 }, day + 8 * D), '', 'an old date says nothing about the days since');
   assert.equal(C.countsDay(day + 3500), day - D); assert.equal(C.countsDay(day + 3600), day);
   const month = { day, trades: 5, tradedAt: day - 28 * D, more: { since: day - 30 * D, trades: 1, sold: 0 } };
   assert.equal(C.tradedLately(month, day + 4000), false, 'one trade four weeks ago is not lately');
   assert.equal(C.tradedLately(Object.assign({}, month, { tradedAt: day }), day + 4000), true);
+  const undated = Object.assign({}, month, { tradedAt: 0 });
+  assert.equal(C.canTellTrades(undated, day + 4000), false, 'a month between two counts says nothing about the last days');
+  assert.equal(C.canTellTrades({ day, trades: 5, tradedAt: 0 }, day + 4000), false, 'nor does a first count without a date');
+  assert.equal(C.canTellTrades({ asked: day, none: 'private' }, day + 4000), false);
+  assert.deepEqual([month, c, { day, trades: 0, tradedAt: 0 }].map((x) => C.canTellTrades(x, day + 4000)), [true, true, true]);
   assert.equal(C.tradedLately(Object.assign({}, c, { more: { since: day - D, trades: 3, sold: 0 } }), day + 9 * D), false, 'nor is an old count');
 });
 test('your own targets come before the top traders', () => {
