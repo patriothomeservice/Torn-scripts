@@ -48,14 +48,15 @@
     const VERSION = '1.1.0';
     const LIMITS = {
       callsPerMinute: 40,
-      windowMs: 60000,
+      windowMs: 61000,     // a second more than the minute, because a call goes out a moment after it is counted
       maxTargets: 20,      // players you add yourself
       maxTraders: 100,     // and the top traders, from Torn's bazaar directory
       maxSkipped: 500,
       traderCheckSec: 300, // top traders are checked automatically no more often than this
       directorySec: 86400, // how often the list of top traders is renewed
       directoryRetrySec: 3600,
-      statsCallsPerMinute: 30, // daily trade counts are fetched only while fewer calls than this were made
+      statsCallsPerMinute: 30, // daily trade counts are fetched freely while fewer calls than this were made
+      leastCalls: 4,       // a minute, kept for trade counts and for top traders however short Auto is
       tradeTimesSec: 300,  // Torn Exchange renews its trade times this often, so asking more is no use
       tradeRetrySec: 900,
       tradeNewsSec: 900,   // a trade longer ago than this is not announced
@@ -239,29 +240,43 @@
         && next.fetchedAt - prev.fetchedAt <= LIMITS.activityMaxAge;
     }
 
+    // The day whose counts Torn is showing. It makes new ones just after midnight Torn time; an hour is allowed for that.
+    const countsDay = (now) => dayStart(now - 3600);
+
     // Torn's daily counts for a player. tradedAt is the daily count in which the number of trades last changed,
     // so it is right to within about a day. before is what was kept from an earlier day: more is the
-    // difference since then. Null when Torn does not share the number.
+    // difference since then. Null when Torn does not share the number. Torn describes two reply formats for
+    // this call, a dated list and plain totals, so both are read.
     function readCounts(data, before, day) {
-      const list = data && Array.isArray(data.personalstats) ? data.personalstats : [];
-      const stat = (name) => list.find((x) => x && x.name === name && isNum(x.value)) || null;
-      const trades = stat('trades');
-      const sold = stat('bazaarprofit');
+      const p = data && data.personalstats;
+      const list = Array.isArray(p) ? p : [];
+      const totals = (p && p.trading) || {};
+      const stat = (name, total) => list.find((x) => x && x.name === name && isNum(x.value)) || (isNum(total) ? { value: total } : null);
+      const trades = stat('trades', totals.trades);
+      const sold = stat('bazaarprofit', (totals.bazaar || {}).profit);
       if (!trades) return null;
-      const next = { day, trades: trades.value, tradedAt: isNum(trades.timestamp) ? trades.timestamp : 0, sold: sold ? sold.value : 0 };
+      const next = { asked: day, day, trades: trades.value, tradedAt: isNum(trades.timestamp) ? trades.timestamp : 0, sold: sold ? sold.value : null };
       if (before && isNum(before.trades) && before.day < day) {
-        next.more = { since: before.day, trades: Math.max(0, next.trades - before.trades), sold: Math.max(0, next.sold - before.sold) };
+        next.more = {
+          since: before.day,
+          trades: Math.max(0, next.trades - before.trades),
+          sold: isNum(next.sold) && isNum(before.sold) ? Math.max(0, next.sold - before.sold) : 0,
+        };
       }
       return next;
     }
 
+    // A count from an earlier day says which days it covers, so it never reads as if it ran up to today.
     function countsText(c, now) {
       if (!c || !isNum(c.trades)) return '';
+      const date = (day) => new Date(day * 1000).toLocaleDateString('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'short' });
+      const old = c.day < countsDay(now);
       if (c.more) {
-        const since = new Date(c.more.since * 1000).toLocaleDateString('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'short' });
         return (c.more.trades ? c.more.trades.toLocaleString('en-US') + (c.more.trades === 1 ? ' trade' : ' trades') : 'No trades')
-          + (c.more.sold ? ' and ' + formatShort(c.more.sold) + ' in bazaar sales' : '') + ' since ' + since;
+          + (c.more.sold ? ' and ' + formatShort(c.more.sold) + ' in bazaar sales' : '')
+          + (old ? ' from ' + date(c.more.since) + ' to ' + date(c.day) : ' since ' + date(c.more.since));
       }
+      if (old) return '';
       if (!c.trades) return 'Has never traded';
       if (!c.tradedAt) return '';
       const days = Math.floor((now - c.tradedAt) / DAY);
@@ -286,7 +301,10 @@
     const newTrades = (prev, next, now) => Object.keys(next)
       .filter((id) => isNum(prev[id]) && next[id] > prev[id] && now - next[id] <= LIMITS.tradeNewsSec);
 
-    const tradedLately = (c, now) => !!c && isNum(c.trades) && (c.more ? c.more.trades > 0 : c.tradedAt > now - 2 * DAY);
+    // Within the last two or three days, as far as daily counts can tell: by comparing two recent ones if there are
+    // two, otherwise by the date Torn gives.
+    const tradedLately = (c, now) => !!c && isNum(c.trades)
+      && (c.more && (!c.more.trades || c.more.since > now - 3 * DAY) ? c.more.trades > 0 : c.tradedAt > now - 2 * DAY);
 
     // One reply from Torn's bazaar directory -> players with what they earned or how many customers they had
     // this week. Null when the reply is not a directory page.
@@ -337,14 +355,17 @@
           const overdue = age / (t.trader ? Math.max(intervalSec, LIMITS.traderCheckSec) : intervalSec);
           const timerEnded = isTimed(s) && s.until + 1 <= now && s.fetchedAt <= s.until;
           const due = age < 0 || overdue >= 1 || (timerEnded && age >= LIMITS.freshSec);
-          // 100 traders nobody has checked yet must not hold up the players you added yourself.
-          const urgency = timerEnded ? (t.trader ? 2 : Math.max(3, overdue)) : t.trader ? Math.min(1.5, overdue) : overdue;
+          // The players you added yourself go first. Only a trader whose timer has just ended may come between.
+          const urgency = timerEnded ? (t.trader ? 2 : Math.max(3, overdue)) : t.trader ? Math.min(0.99, overdue) : overdue;
           return { id: t.id, due, urgency, last: last(t.id) };
         })
         .filter((x) => x.due)
         .sort((a, b) => b.urgency - a.urgency || a.last - b.last)
         .map((x) => x.id);
     }
+
+    // How many of the calls in a minute automatic checks may spend on top traders: what your own targets leave.
+    const traderShare = (ownCount, intervalSec, calls) => Math.max(LIMITS.leastCalls, Math.floor(calls - ownCount * 60 / intervalSec));
 
     function rollingWindow(stamps, nowMs, cap) {
       const live = (Array.isArray(stamps) ? stamps : [])
@@ -462,7 +483,7 @@
     return {
       VERSION, LIMITS, SOURCES, DIRECTORY, INTERVALS, MUG, clamp, parseMoney, formatMoney, formatShort, parseTargetId,
       attackUrl, profileUrl, cleanText, toSnapshot, isTimed, secondsLeft, formatCountdown, formatAgo, statusLabel,
-      statusLine, exitAlert, releaseText, byMoment, statusChange, isTraderNews, readCounts, countsText, readTradeTimes, newTrades, tradedLately, readDirectory, rankTraders, traderText, dueTargets, rollingWindow, describeApiError, mugEstimate, dayStart, weekStart,
+      statusLine, exitAlert, releaseText, byMoment, statusChange, isTraderNews, countsDay, readCounts, countsText, readTradeTimes, newTrades, tradedLately, readDirectory, rankTraders, traderText, dueTargets, traderShare, rollingWindow, describeApiError, mugEstimate, dayStart, weekStart,
       summarize, groupByDay, makeLogEntry, firstPrice, firstCount, itemNameFromHash,
     };
   })();
@@ -564,7 +585,8 @@
   const isPlayer = (t) => !!t && /^\d+$/.test(t.id);
   // Players you added yourself. Nothing but you changes this list.
   const getOwn = () => asList(store.get('targets', [])).filter(isPlayer);
-  // Top traders: { list, at (when it was last renewed), skip (players you removed), build (a renewal in progress), problem }
+  // Top traders: { list, at (how old it is), listed (how many players Torn listed, up to 100), skip (players you
+  // removed), build (a renewal in progress), problem and failedAt (of the last renewal, if it did not work out) }
   function getDirectory() {
     const d = asMap(store.get('traders', {}));
     return Object.assign({}, d, { list: asList(d.list).filter(isPlayer), skip: asList(d.skip), at: Number(d.at) || 0 });
@@ -653,17 +675,27 @@
   }
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+  const callsMade = () => Core.rollingWindow(store.get('calls', []), Date.now(), Core.LIMITS.callsPerMinute).live.length;
+
   // optional: for a call the targets do not depend on. A problem with that call alone does not pause the rest.
-  // run is the Check all now that wants this call, so that Stop also works while it waits for its turn.
-  async function callTorn(path, optional, run) {
+  // run: the Check all now that wants this call, so that Stop also works while it waits for its turn.
+  // wanted: asked after every wait; when it says no, the call is not made. sent: told just before the call goes out.
+  async function callTorn(path, { optional, run, wanted, sent } = {}) {
     const key = apiKey();
     if (!key) throw new ApiProblem({ action: 'stop', waitSec: 0, message: 'Add your API key in Settings to check targets.' });
-    for (let attempt = 0; attempt < 2; attempt++) {
+    const mayCall = () => {
       if (pauseLeft() > 0) throw new ApiProblem({ action: 'paused', waitSec: 0, message: getPause().message || 'Checks are paused.' });
+      if ((run && run.stop) || document.hidden || (wanted && !wanted())) {
+        throw new ApiProblem({ action: 'stopped', waitSec: 0, message: 'You left this page before Torn could be asked. Try again.' });
+      }
+    };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      mayCall();
       for (let wait = await takeCallSlot(); wait; wait = await takeCallSlot()) {
         for (const end = Date.now() + Math.min(wait, 2000); Date.now() < end && !(run && run.stop);) await sleep(Math.min(200, Math.max(1, end - Date.now())));
-        if (run && run.stop) throw new ApiProblem({ action: 'stopped', waitSec: 0, message: '' });
+        mayCall();
       }
+      if (sent) sent();
       const url = 'https://api.torn.com/v2' + path + (path.includes('?') ? '&' : '?') + 'comment=MugDesk'
         // Skips Torn's 30-second cache. For player stats a timestamp would mean a date in the past instead.
         + (path.includes('/personalstats') ? '' : '&timestamp=' + Math.floor(Date.now() / 1000))
@@ -678,12 +710,14 @@
           if (code === 1 && !keyInUrl) { keyInUrl = true; continue; } // the header was dropped on the way
           info = Core.describeApiError(code);
           if (optional && (info.vague || code === 6 || code === 16)) {
-            info = { action: 'skip', waitSec: 0, message: code === 16 ? 'This key has no access to it. A Public key does.' : 'Torn answered with error ' + Core.cleanText(code, 6) + '.' };
+            info = code === 16 ? { action: 'noAccess', waitSec: 0, message: 'This key has no access to it. A Public key does.' }
+              : { action: code === 6 ? 'refused' : 'skip', waitSec: 0, message: 'Torn answered with error ' + Core.cleanText(code, 6) + '.' };
           }
         } else if (data && res.status < 400) {
           return data;
         } else {
-          info = { action: optional && res.status !== 429 ? 'skip' : 'wait', waitSec: res.status === 429 ? 60 : 30, message: 'Torn sent a reply this script could not read. Checks resume shortly.' };
+          info = optional && res.status !== 429 ? { action: 'skip', waitSec: 0, message: 'Torn sent a reply this script could not read.' }
+            : { action: 'wait', waitSec: res.status === 429 ? 60 : 30, message: 'Torn sent a reply this script could not read. Checks resume shortly.' };
         }
       } catch (e) {
         info = { action: 'wait', waitSec: 15, message: 'Could not reach the Torn API. Check your connection; checks resume in 15 seconds.' };
@@ -705,7 +739,7 @@
     if (clockJob && !force) return clockJob;
     const job = (async () => {
       const t0 = localSec();
-      const data = await callTorn('/user/timestamp');
+      const data = await callTorn('/user/timestamp', force ? {} : { wanted: () => checking.size > 0 }); // nobody waits for it after Stop
       const t1 = localSec();
       if (!Number.isFinite(data.timestamp)) return;
       // Waiting for a free call slot can stretch t0..t1; the reply itself is what matters.
@@ -729,7 +763,8 @@
   let refreshing = null; // { done, total, stop } while Check all now is running
   let apiMessage = false; // the message on show is about a failed check, so a later good check clears it
 
-  // When each target was last tried, whether or not it worked. Shared, so two open windows take turns.
+  // When each target was last asked about, whether or not it worked. Shared, so two open windows take turns.
+  const triedAt = (id) => asMap(store.get('tried', {}))[id] || 0;
   function markTried(id) {
     const before = asMap(store.get('tried', {}));
     const now = { [id]: tornNow() };
@@ -741,12 +776,16 @@
     if (checking.has(id)) return;
     checking.add(id);
     renderTargets();
+    let tried = triedAt(id);
     try {
-      markTried(id);
-      const offset = clockOffset();
-      await syncClock(false);
-      if (clockOffset() !== offset) markTried(id);
-      const data = await callTorn('/user/' + encodeURIComponent(id) + '/profile?striptags=true', false, run);
+      const clock = syncClock(false);
+      await (run ? Promise.race([clock, run.halt]) : clock);
+      const data = await callTorn('/user/' + encodeURIComponent(id) + '/profile?striptags=true', {
+        run,
+        // Not if you removed them while this waited for its turn, or another window has just asked.
+        wanted: () => triedAt(id) === tried && getTargets().some((t) => t.id === id),
+        sent: () => { markTried(id); tried = triedAt(id); },
+      });
       const next = Core.toSnapshot(data, id, tornNow());
       if (!next) throw new ApiProblem({ action: 'retry', waitSec: 0, message: 'Torn sent a profile without a status. Try again.' });
       if (!getTargets().some((t) => t.id === id)) return; // removed while the call was running
@@ -762,7 +801,7 @@
       if (e.action === 'badId') {
         const own = getOwn();
         if (own.some((t) => t.id === id)) store.set('targets', own.map((t) => (t.id === id ? Object.assign({}, t, { invalid: true }) : t)));
-        else skipTrader(id, true);
+        else leaveOut(id);
       } else if (e.action !== 'stopped') {
         say(e instanceof ApiProblem ? e.message : 'Something went wrong while checking. Try again.', true);
         apiMessage = true;
@@ -788,16 +827,45 @@
     if (!getTargets().length) return say('Add a target first.');
     if (!todo.length) return store.full ? undefined : say('Everyone was checked in the last ' + Core.LIMITS.freshSec + ' seconds.');
     const run = refreshing = { done: 0, total: todo.length, stop: false };
+    run.halt = new Promise((resolve, reject) => {
+      run.cancel = () => { run.stop = true; reject(new ApiProblem({ action: 'stopped', waitSec: 0, message: '' })); };
+    });
+    run.halt.catch(() => {}); // nothing may be waiting for it
     const perMinute = Core.LIMITS.callsPerMinute;
-    if (todo.length > perMinute && apiKey()) say('Checking ' + todo.length + ' players takes about ' + Math.ceil(todo.length / perMinute) + ' minutes, to stay well under Torn\'s limit. Keep this page open.');
+    const about = todo.length > perMinute && apiKey() ? 'Checking ' + todo.length + ' players takes about ' + Math.ceil(todo.length / perMinute) + ' minutes, to stay well under Torn\'s limit. Keep this page open.' : '';
+    if (about) say(about);
+    const over = () => run.stop || document.hidden;
+    let problem = ''; // why it could not go on
+    let misses = 0; // in a row
+    let failed = 0;
     try {
-      for (const t of todo) {
-        if (run.stop || document.hidden) return;
-        try { await checkTarget(t.id, run); } catch (e) { if (e.action !== 'badId' && e.action !== 'retry') return; }
+      while (todo.length && !over()) {
+        const t = todo[0];
+        if (!getTargets().some((x) => x.id === t.id)) { todo.shift(); run.total--; continue; } // removed meanwhile
+        try {
+          await checkTarget(t.id, run);
+          misses = 0;
+        } catch (e) {
+          if (over()) break;
+          if (['wait', 'paused', 'stop'].includes(e.action)) {
+            // Sits out a short pause, then asks once more about the same player. A long pause ends the run.
+            if (++misses > 4 || pauseLeft() > 60) { problem = e.message; break; }
+            while (pauseLeft() > 0 && !over()) await sleep(200);
+            if (!t.again) { t.again = true; continue; }
+          }
+          if (e.action !== 'badId' && e.action !== 'stopped') failed++;
+        }
+        todo.shift();
         run.done++;
       }
     } finally {
       refreshing = null;
+      const count = run.done + ' of ' + run.total;
+      if (problem) { say(problem + ' Check all now stopped after ' + count + '. Press it again later to carry on.', true); apiMessage = true; }
+      else if (undoAction) { /* leave that message and its button alone */ }
+      else if (run.stop) say('Stopped after ' + count + ' players.');
+      else if (todo.length) say('Check all now stopped after ' + count + ' players, because you left this page. Press it again to carry on.');
+      else if (about || failed) say(failed ? 'Checked ' + (run.done - failed) + ' of ' + run.total + ' players. Torn did not answer for the others.' : 'Checked all ' + run.total + ' players.');
       renderTargets();
     }
   }
@@ -805,7 +873,17 @@
   function autoCheck() {
     const interval = getSettings().interval;
     if (!interval || document.hidden || checking.size >= 2 || store.full || !apiKey() || pauseLeft() > 0) return;
-    const next = Core.dueTargets(getTargets(), getSnaps(), tornNow(), interval, asMap(store.get('tried', {}))).find((id) => !checking.has(id));
+    // Until today's trade counts are in, a few calls a minute are left for them.
+    const room = Core.LIMITS.callsPerMinute - (nextCount() ? Core.LIMITS.leastCalls : 0);
+    if (!refreshing && callsMade() >= room) return;
+    const targets = getTargets();
+    const now = tornNow();
+    const tried = asMap(store.get('tried', {}));
+    // Top traders use only what your own targets leave. During Check all now, that run checks them.
+    const own = targets.filter((t) => !t.trader && !t.invalid).length;
+    const justAsked = targets.filter((t) => t.trader && Math.abs(now - tried[t.id]) < 60).length;
+    const traders = !refreshing && justAsked < Core.traderShare(own, interval, room);
+    const next = Core.dueTargets(traders ? targets : targets.filter((t) => !t.trader), getSnaps(), now, interval, tried).find((id) => !checking.has(id));
     if (next) checkTarget(next).catch(() => {});
   }
 
@@ -814,58 +892,98 @@
   // =====================================================================
   let directoryJob = false;
   let directoryNoRoom = false; // this device would not save the list, so do not fetch it again on this page
+  let directoryRest = 0; // after a reply that did not come, wait a little before asking again
+
+  function saveTraders(d) {
+    if (store.set('traders', d)) return true;
+    directoryNoRoom = true;
+    const old = getDirectory(); // what is saved now, with whatever list you had
+    delete old.build;
+    store.set('traders', Object.assign(old, { failedAt: localSec(), problem: 'This device has no room to save the top traders.' }));
+    return false;
+  }
 
   // One call at a time, saved after each, so opening another Torn page carries on instead of starting over.
   async function renewTraders() {
-    if (directoryJob || directoryNoRoom || !getSettings().traders || document.hidden || store.full || !apiKey() || pauseLeft() > 0) return;
+    if (directoryJob || directoryNoRoom || !getSettings().traders || document.hidden || store.full || !apiKey() || pauseLeft() > 0 || performance.now() < directoryRest) return;
     let d = getDirectory();
-    const age = localSec() - d.at;
-    if (!d.build && age > -60 && age < Core.LIMITS.directorySec) return;
-    if (d.list.length && !drawer.hidden && currentTab === 'targets') return; // do not rearrange a list you are looking at
-    const retryAt = () => localSec() - Core.LIMITS.directorySec + Core.LIMITS.directoryRetrySec;
-    const save = (value) => {
-      if (store.set('traders', value)) return true;
-      directoryNoRoom = true;
-      store.set('traders', { list: d.list, skip: d.skip, at: retryAt(), problem: 'This device has no room to save the top traders.' });
-      return false;
-    };
-    if (!d.build || !asList(d.build.todo).length) {
-      d.build = { todo: [''], list: [], total: 1 };
-      if (!save(d)) return;
+    const within = (time, span) => { const age = localSec() - (Number(time) || 0); return age > -60 && age < span; };
+    const pagesLeft = (x) => asList((x.build || {}).todo);
+    if (d.build && !within(d.build.started, pagesLeft(d).length ? Core.LIMITS.directoryRetrySec : Core.LIMITS.directorySec)) delete d.build; // too old to go on with
+    if (!d.build) {
+      if (within(d.failedAt, Core.LIMITS.directoryRetrySec) || (!d.problem && within(d.at, Core.LIMITS.directorySec))) return;
+      d.build = { started: localSec(), todo: [''], total: 1, list: [], seen: [], misses: 0, tries: {} };
+      if (!saveTraders(d)) return;
     }
-    const page = d.build.todo[0];
+    if (!pagesLeft(d).length) { finishTraders(d); return; }
+    const page = pagesLeft(d)[0];
     directoryJob = true;
     try {
       let found = null;
       let problem = 'Torn sent a list this script could not read.';
+      let hopeless = false;
       try {
-        found = Core.readDirectory(await callTorn('/market/bazaar' + (page ? '?cat=' + encodeURIComponent(page) : ''), true));
+        found = Core.readDirectory(await callTorn('/market/bazaar' + (page ? '?cat=' + encodeURIComponent(page) : ''), { optional: true }));
       } catch (e) {
-        if (['wait', 'stop', 'paused'].includes(e.action)) return; // everything is paused; this page is tried again afterwards
+        if (['wait', 'stop', 'paused', 'stopped'].includes(e.action)) return; // this page is asked for again later
         if (e instanceof ApiProblem) problem = e.message;
+        hopeless = e.action === 'noAccess';
       }
       d = getDirectory(); // you may have removed someone meanwhile, or another tab may have got here first
-      if (!d.build || d.build.todo[0] !== page || !getSettings().traders) return;
+      if (pagesLeft(d)[0] !== page || !getSettings().traders) return;
       const build = d.build;
       build.todo.shift();
-      if (found) build.list = Core.rankTraders(asList(build.list).concat(found), d.skip.concat(getOwn().map((t) => t.id)));
-      if (!page && found && build.list.length < Core.LIMITS.maxTraders) {
-        build.todo = Core.DIRECTORY.slice();
-        build.total = 1 + build.todo.length;
+      if (found) {
+        build.misses = 0;
+        delete build.problem;
+        build.list = Core.rankTraders(asList(build.list).concat(found), d.skip.concat(getOwn().map((t) => t.id)));
+        build.seen = [...new Set(asList(build.seen).concat(found.map((p) => p.id)))].slice(0, Core.LIMITS.maxTraders);
+        if (!page && build.list.length < Core.LIMITS.maxTraders) {
+          build.todo = Core.DIRECTORY.slice();
+          build.total = 1 + build.todo.length;
+        }
+      } else {
+        // Asked for again after the others. One list Torn never gives is left out in the end, and when it gives
+        // nothing for a minute or two, the rest is left for another time.
+        build.problem = problem;
+        build.misses++;
+        build.tries[page] = (build.tries[page] || 0) + 1;
+        build.gaveUp = hopeless || build.misses > 6;
+        const drop = build.gaveUp || (page && build.tries[page] >= 3);
+        if (build.gaveUp) build.todo = [];
+        else if (!drop) build.todo.push(page);
+        if (drop) build.lost = problem;
+        directoryRest = performance.now() + 5000 * build.misses;
       }
-      if (build.todo.length) { save(d); return; }
-      delete d.build;
-      delete d.problem;
-      const isFirst = !d.list.length;
-      if (build.list.length) Object.assign(d, { list: build.list, at: localSec() });
-      else Object.assign(d, { problem: 'Could not get this week\'s top traders. ' + problem, at: retryAt() });
-      if (!save(d)) return;
-      forgetOthers();
-      if (isFirst && d.list.length) say('Added this week\'s top ' + d.list.length + ' traders to your targets. Press Check all now to see who is free.');
+      if (saveTraders(d) && !build.todo.length) finishTraders(d);
     } finally {
       directoryJob = false;
       renderTargets();
       renderSettings();
+    }
+  }
+
+  // Puts a finished list in place, though never while you are looking at the old one.
+  function finishTraders(d) {
+    const build = d.build;
+    const isFirst = !d.list.length;
+    if (!isFirst && !drawer.hidden && currentTab === 'targets') return;
+    delete d.build;
+    const list = build.list.filter((t) => !d.skip.includes(t.id));
+    // Part of a list does not push out a longer one. A hundred without one of the categories is still a whole list.
+    const whole = !build.lost || (list.length >= Core.LIMITS.maxTraders && !build.gaveUp);
+    const better = list.length > 0 && (whole || list.length > d.list.length);
+    if (better) Object.assign(d, { list, at: build.started, listed: asList(build.seen).length });
+    if (better && whole) { delete d.problem; delete d.failedAt; }
+    else {
+      d.failedAt = localSec();
+      d.problem = (better ? 'Torn did not give the whole list. ' : isFirst ? 'Could not get this week\'s top traders. ' : 'Could not renew the list. ') + (build.lost || 'Torn listed nobody.');
+    }
+    if (!saveTraders(d)) return;
+    forgetOthers();
+    if (isFirst && d.list.length) {
+      say('Added this week\'s top ' + d.list.length + ' traders to your targets. '
+        + (getSettings().interval ? 'Their status fills in over the next few minutes.' : 'Press Check all now to see who is free.'));
     }
   }
 
@@ -879,53 +997,97 @@
     });
   }
 
-  // Torn counts everyone's trades once a day, just after midnight Torn time. One call per player per day,
-  // yours first, one at a time, and only while no status needs checking and few other calls are being made.
+  // Torn counts everyone's trades once a day, just after midnight Torn time. One call per player per day, yours
+  // first, one at a time. Freely while few other calls are made, otherwise a few a minute, whatever Auto is set to.
+  // Stored per player: what Core.readCounts gave, asked (the day Torn was last asked) and none (why it gave nothing then).
   let countsJob = false;
-  const countsDay = () => Core.dayStart(tornNow() - 3600);
-  function countsRefused(counts) { // Torn shares them with nobody today, so stop asking until tomorrow
-    const today = Object.values(counts).filter((c) => c && c.day === countsDay());
-    return today.length >= 5 && today.every((c) => !Number.isFinite(c.trades));
+  let countsRest = 0;
+  let lastCount = -Infinity;
+  const countMisses = new Map();
+  const getCounts = () => asMap(store.get('counts', {}));
+  function countsSoFar() {
+    const counts = getCounts();
+    const today = Core.countsDay(tornNow());
+    const all = getTargets().filter((t) => !t.invalid);
+    const asked = all.filter((t) => (counts[t.id] || {}).asked === today);
+    const shared = asked.some((t) => !counts[t.id].none);
+    return {
+      all: all.length, asked: asked.length,
+      left: all.filter((t) => (counts[t.id] || {}).asked !== today),
+      // Torn shares them with nobody today, so it is not worth asking on until tomorrow.
+      refused: !shared && asked.length > 0 && asked.length >= Math.min(5, all.length),
+      noAccess: asked.some((t) => counts[t.id].none === 'key'),
+    };
+  }
+  const countsPaused = () => tornNow() % 86400 < 3600; // a new count could still be taken for yesterday's
+  function nextCount() {
+    if (!getSettings().counts || countsPaused()) return null;
+    const c = countsSoFar();
+    const misses = (t) => countMisses.get(t.id) || 0;
+    return c.refused ? null : c.left.sort((a, b) => misses(a) - misses(b))[0] || null;
   }
   async function readTradeCounts() {
-    if (countsJob || directoryJob || refreshing || checking.size || !getSettings().counts || document.hidden || store.full || !apiKey() || pauseLeft() > 0) return;
-    if (Core.rollingWindow(store.get('calls', []), Date.now(), Core.LIMITS.statsCallsPerMinute).allowed === false) return;
-    const day = countsDay();
-    const counts = asMap(store.get('counts', {}));
-    if (countsRefused(counts)) return;
-    const next = getTargets().find((t) => !t.invalid && !(counts[t.id] && counts[t.id].day === day));
+    if (countsJob || directoryJob || refreshing || document.hidden || store.full || !apiKey() || pauseLeft() > 0 || performance.now() < countsRest) return;
+    const calls = callsMade();
+    if (calls >= Core.LIMITS.callsPerMinute) return;
+    if ((checking.size || calls >= Core.LIMITS.statsCallsPerMinute) && performance.now() - lastCount < 60000 / Core.LIMITS.leastCalls) return;
+    const next = nextCount();
     if (!next) return;
     countsJob = true;
+    lastCount = performance.now();
+    const day = Core.countsDay(tornNow());
     try {
-      let found = null;
+      let found;
       try {
-        const data = await callTorn('/user/' + encodeURIComponent(next.id) + '/personalstats?stat=trades,bazaarprofit', true);
-        found = Core.readCounts(data, counts[next.id], day);
+        const data = await callTorn('/user/' + encodeURIComponent(next.id) + '/personalstats?stat=trades,bazaarprofit', { optional: true });
+        if (!data.personalstats || typeof data.personalstats !== 'object') throw new ApiProblem({ action: 'skip', waitSec: 0, message: '' });
+        found = Core.readCounts(data, getCounts()[next.id], day) || { none: 'private' };
       } catch (e) {
-        if (['wait', 'stop', 'paused'].includes(e.action)) return;
+        if (['wait', 'stop', 'paused', 'stopped'].includes(e.action)) return;
+        if (e.action === 'noAccess' || e.action === 'refused') found = { none: e.action === 'noAccess' ? 'key' : 'private' };
+        else { // an error on Torn's side: leave it a minute, then go on with the others first
+          countsRest = performance.now() + 60000;
+          countMisses.set(next.id, (countMisses.get(next.id) || 0) + 1);
+          if (countMisses.get(next.id) < 3) return;
+          found = { none: 'private' };
+        }
       }
-      const now = asMap(store.get('counts', {}));
-      now[next.id] = found || { day };
-      store.keep('counts', now);
+      const counts = getCounts();
+      counts[next.id] = Object.assign(found.none ? Object.assign({}, counts[next.id]) : {}, found, { asked: day }); // no answer keeps the earlier number
+      store.keep('counts', counts);
     } finally { countsJob = false; }
   }
 
   // Torn Exchange, only with a key of your own from that site. A trader there buys items, so a trade means
   // they just paid cash out.
+  // Stored: at (when it was last asked), pending (no answer yet), seen (when it last answered), times, wait
+  // (seconds until it may be asked again), limited (it asked for that wait), problem, stopped (the key was refused).
   let tradesJob = false;
+  let lastTradesCall = -Infinity;
   const getTrades = () => {
     const x = asMap(store.get('trades', {}));
-    return { at: Number(x.at) || 0, wait: Number(x.wait) || 0, times: asMap(x.times), problem: x.problem || '', stopped: !!x.stopped };
+    return {
+      at: Number(x.at) || 0, seen: Number(x.seen) || 0, wait: Number(x.wait) || 0, times: asMap(x.times), problem: x.problem || '',
+      pending: !!x.pending, limited: !!x.limited, stopped: !!x.stopped,
+    };
   };
+  // More than an hour after the last answer, the times say too little about now to show them.
+  function tradeTimes() {
+    const x = getTrades();
+    return store.get('teKey', '') && Math.abs(localSec() - x.seen) < 3600 ? x.times : {};
+  }
   async function readTradeTimes() {
     const key = store.get('teKey', '');
-    if (!key || tradesJob || document.hidden || store.full) return;
+    if (!key || tradesJob || document.hidden || store.full || performance.now() - lastTradesCall < 7000) return; // their limit is 10 a minute
     const before = getTrades();
     const age = localSec() - before.at;
-    if (before.stopped || (age > -60 && age < Math.max(Core.LIMITS.tradeTimesSec, before.wait))) return;
+    // If you opened another page before the answer came, it is asked again after half a minute.
+    const gap = before.pending ? 30 : Math.max(Core.LIMITS.tradeTimesSec, before.wait);
+    if (before.stopped || (age > -60 && age < gap)) return;
+    lastTradesCall = performance.now();
     tradesJob = true;
-    store.keep('trades', Object.assign({}, before, { at: localSec(), wait: 0 })); // other tabs now wait their turn
-    const failed = (problem, wait, stopped) => Object.assign({}, before, { at: localSec(), wait: Math.max(Core.LIMITS.tradeRetrySec, wait || 0), problem, stopped: !!stopped });
+    store.keep('trades', Object.assign({}, before, { at: localSec(), wait: 0, limited: false, pending: true })); // other tabs now wait their turn
+    const failed = (problem, more) => Object.assign({}, before, { at: localSec(), wait: Core.LIMITS.tradeRetrySec, limited: false, pending: false, problem }, more);
     try {
       let next;
       try {
@@ -933,10 +1095,10 @@
         let data = null;
         try { data = JSON.parse(res.text); } catch (e) { /* handled below */ }
         const times = Core.readTradeTimes(data, getTargets().map((t) => t.id));
-        if (res.status === 429 || (data && data.rate_limited)) next = failed('Torn Exchange asked for fewer calls.', Math.min(Number(data && data.retry_after) || 0, 172800));
-        else if (res.status === 401 || (data && /api key/i.test(data.message))) next = failed('Torn Exchange did not accept this key. Copy the TE API key from your profile page there and save it again.', 0, true);
+        if (res.status === 429 || (data && data.rate_limited)) next = failed('Torn Exchange asked for fewer calls.', { limited: true, wait: Core.clamp(data && data.retry_after, Core.LIMITS.tradeRetrySec, 172800, Core.LIMITS.tradeRetrySec) });
+        else if (res.status === 401 || (data && /api key/i.test(data.message))) next = failed('Torn Exchange did not accept this key. Copy the TE API key from your profile page there and save it again.', { stopped: true });
         else if (!times) next = failed('Torn Exchange sent a reply this script could not read.');
-        else next = { at: localSec(), wait: 0, times, problem: '', stopped: false };
+        else next = { at: localSec(), seen: localSec(), times };
       } catch (e) { next = failed('Could not reach Torn Exchange.'); }
       if (store.get('teKey', '') !== key) return; // replaced or removed while this was running
       store.keep('trades', next);
@@ -957,36 +1119,60 @@
     if (!store.get('teKey', '')) return 'Off. It needs your own free Torn Exchange key: sign in at tornexchange.com and copy the TE API key from your profile page.';
     const x = getTrades();
     if (x.problem) return x.problem + (x.stopped ? '' : ' It tries again by itself.');
-    if (!x.at) return 'Asking Torn Exchange.';
-    const all = getTargets().length;
-    const on = Object.keys(x.times).length;
-    return (on === 1 ? '1 of the ' : on + ' of the ') + all + ' players on your list ' + (on === 1 ? 'trades' : 'trade') + ' there. Looked ' + Core.formatAgo(localSec() - x.at) + '.';
+    if (!x.seen) return 'Asking Torn Exchange.';
+    const all = getTargets();
+    const on = all.filter((t) => x.times[t.id] !== undefined).length;
+    return on + ' of the ' + all.length + ' players on your list ' + (on === 1 ? 'trades' : 'trade') + ' there. Looked ' + Core.formatAgo(localSec() - x.seen) + '.';
   }
 
-  // Players you remove stay off, also when the list is renewed.
-  function skipTrader(id, skip) {
+  // Players you remove stay off, also when the list is renewed. They leave the list itself too, which makes
+  // room, so this works even when storage is full.
+  function leaveOut(id) {
     const d = getDirectory();
-    d.skip = d.skip.filter((x) => x !== id).concat(skip ? id : []).slice(-Core.LIMITS.maxSkipped);
+    d.list = d.list.filter((t) => t.id !== id);
+    d.skip = d.skip.filter((x) => x !== id).concat(id).slice(-Core.LIMITS.maxSkipped);
     return store.set('traders', d);
+  }
+  function takeBack(id, trader, index) {
+    const d = getDirectory();
+    d.skip = d.skip.filter((x) => x !== id);
+    if (trader && !d.list.some((t) => t.id === id)) d.list.splice(Math.min(index, d.list.length), 0, trader);
+    return store.set('traders', d);
+  }
+
+  // How many calls a minute it would take to check everyone as often as Auto says.
+  function callsWanted() {
+    const s = getSettings();
+    const own = getOwn().filter((t) => !t.invalid);
+    const traders = getTraders(own).length;
+    return s.interval ? { own: own.length * 60 / s.interval, traders: traders * 60 / Math.max(s.interval, Core.LIMITS.traderCheckSec) } : { own: 0, traders: 0 };
   }
 
   function countsState() {
     if (!getSettings().counts) return 'Trade counts are switched off in Settings.';
-    const counts = asMap(store.get('counts', {}));
-    if (countsRefused(counts)) return 'Torn is not sharing trade counts today. This tries again tomorrow.';
-    const targets = getTargets();
-    const done = targets.filter((t) => counts[t.id] && counts[t.id].day === countsDay()).length;
-    return done < targets.length ? 'Reading today\'s trade counts, ' + done + ' of ' + targets.length + ' so far. Tap Traded lately again in a few minutes.'
-      : 'Nobody here has traded since the previous daily count.';
+    const c = countsSoFar();
+    if (c.refused) return c.noAccess ? 'This API key cannot read trade counts. A Public key can.' : 'Torn is not sharing trade counts today. This tries again tomorrow.';
+    if (!c.left.length) return 'Nobody here has traded since the previous daily count.';
+    if (countsPaused()) return 'Torn is making new trade counts now. They are read from 01:00 Torn time.';
+    const w = callsWanted();
+    return 'Reading today\'s trade counts, ' + c.asked + ' of ' + c.all + ' so far. '
+      + (w.own + w.traders < Core.LIMITS.statsCallsPerMinute ? 'Tap Traded lately again in a few minutes.' : 'This can take half an hour, because Auto is set to check often.');
   }
 
   function traderState() {
     const d = getDirectory();
+    const problem = d.problem ? ' ' + d.problem + ' It tries again within the hour.' : '';
     if (!apiKey()) return 'Save an API key in Settings, and this week\'s top 100 traders are added here by themselves.';
-    if (!d.list.length && d.build) return 'Getting this week\'s top traders from Torn, step ' + (d.build.total - d.build.todo.length + 1) + ' of ' + d.build.total + '.';
-    if (!d.list.length) return d.problem ? d.problem + ' It tries again within the hour.' : 'Getting this week\'s top traders from Torn.';
+    if (!d.list.length) {
+      if (pauseLeft() > 0) return getPause().message || 'Checks are paused.';
+      if (d.build) {
+        return 'Getting this week\'s top traders from Torn, step ' + Math.min(d.build.total, d.build.total - d.build.todo.length + 1) + ' of ' + d.build.total + '.'
+          + (d.build.problem ? ' ' + d.build.problem + ' Trying again.' : '');
+      }
+      return problem.trim() || 'Getting this week\'s top traders from Torn.';
+    }
     return 'The bazaars that earned most this week, then the busiest, from Torn\'s own directory. '
-      + (d.list.length < Core.LIMITS.maxTraders ? 'Torn listed only ' + d.list.length + '. ' : '') + 'Updated ' + Core.formatAgo(localSec() - d.at) + '.';
+      + (!problem && d.listed < Core.LIMITS.maxTraders ? 'Torn listed only ' + d.listed + '. ' : '') + 'Updated ' + Core.formatAgo(localSec() - d.at) + '.' + problem;
   }
 
   // Browsers slow a background tab's timers to about once a minute. A small worker keeps the one-second
@@ -1051,22 +1237,29 @@
     const targets = getOwn();
     const index = targets.findIndex((t) => t.id === id);
     const removed = targets[index];
-    const listed = getDirectory().list.find((t) => t.id === id);
+    const d = getDirectory();
+    const place = d.list.findIndex((t) => t.id === id);
+    const listed = d.list[place];
     if (!removed && !listed) return;
+    if ((removed && !store.set('targets', targets.filter((t) => t.id !== id))) || (!leaveOut(id) && listed)) {
+      renderTargets();
+      say('This device would not save that. Its storage may be full.', true);
+      return;
+    }
     const snaps = getSnaps();
     const snap = snaps[id];
     delete snaps[id];
     store.keep('snaps', snaps);
-    const counts = asMap(store.get('counts', {}));
-    if (counts[id]) { delete counts[id]; store.set('counts', counts); }
-    if (removed) store.set('targets', targets.filter((t) => t.id !== id));
-    if (listed) skipTrader(id, true);
+    const counts = getCounts();
+    const count = counts[id];
+    if (count) { delete counts[id]; store.set('counts', counts); }
     const alerted = asMap(store.get('alerted', {}));
     const record = alerted[id];
     delete alerted[id];
     store.keep('alerted', alerted);
     dropAlerts((x) => x.id === id);
     notes = notes.filter((n) => n.id !== id);
+    const hadFocus = rows.has(id) && rows.get(id).node.contains(shadow.activeElement);
     showAlerts();
     renderTargets();
     refreshMarket();
@@ -1074,13 +1267,15 @@
       const now = getOwn();
       if (now.some((t) => t.id === id) || (removed && now.length >= Core.LIMITS.maxTargets)) return;
       if (removed) now.splice(Math.min(index, now.length), 0, removed);
-      if (listed) skipTrader(id, false);
+      const back = store.set('targets', now) && (d.skip.includes(id) || takeBack(id, listed, place));
       if (record) store.keep('alerted', Object.assign(asMap(store.get('alerted', {})), { [id]: record }));
       if (snap) store.keep('snaps', Object.assign(getSnaps(), { [id]: snap }));
-      if (!store.set('targets', now)) say('This device would not save the target. Its storage may be full.', true);
+      if (count) store.set('counts', Object.assign(getCounts(), { [id]: count }));
+      if (!back) say('This device would not save the target. Its storage may be full.', true);
       renderTargets();
       refreshMarket();
     });
+    if (hadFocus) undoButton.focus({ preventScroll: true });
   }
 
   // =====================================================================
@@ -1157,7 +1352,7 @@
   }
   .strong, a.btn.strong { background: var(--brass); border-color: var(--brass); color: var(--brass-ink); font-weight: 650; }
   button.plain { border-color: transparent; color: var(--quiet); padding: 0 8px; }
-  button:disabled { opacity: .55; cursor: default; }
+  button:disabled, button[aria-disabled=true] { opacity: .55; cursor: default; }
   :focus-visible { outline: 2px solid var(--brass); outline-offset: 2px; }
   input, select {
     min-height: 40px; width: 100%; min-width: 0; padding: 0 10px; border: 1px solid var(--line); border-radius: 6px;
@@ -1187,7 +1382,9 @@
   .tabs button { flex: 1 1 auto; min-height: 44px; padding: 0 6px; border: 0; border-radius: 0; color: var(--quiet); }
   .tabs button[aria-selected=true] { color: var(--text); font-weight: 650; box-shadow: inset 0 -3px 0 var(--brass); }
   .tabs .close { flex: 0 0 auto; padding: 0 12px; border-left: 1px solid var(--line); color: var(--text); }
-  .body { overflow-y: auto; overscroll-behavior: contain; padding: 12px; flex: 1 1 auto; padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+  /* With top traders showing, the drawer keeps one height, so the filters stay put however few players match. */
+  .drawer.tall { height: 100vh; }
+  .body { overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain; padding: 12px; flex: 1 1 auto; padding-bottom: max(12px, env(safe-area-inset-bottom)); }
   .message { flex: none; display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 6px 12px; background: var(--raised); }
   .message.problem { color: var(--rose); }
   .message button { min-height: 32px; flex: none; }
@@ -1198,6 +1395,9 @@
   label.field { display: grid; gap: 3px; color: var(--quiet); font-size: 13px; }
   label.check { display: flex; gap: 10px; align-items: center; min-height: 40px; }
   .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+  /* As wide as its longest label at all times, so the bar never wraps differently halfway through a check. */
+  .steady { display: inline-grid; justify-items: center; align-content: center; }
+  .steady::after { content: 'Check all now'; height: 0; overflow: hidden; visibility: hidden; }
   .bar label { display: flex; align-items: center; gap: 6px; color: var(--quiet); font-size: 13px; margin-left: auto; }
   .bar select { width: auto; }
   .note { color: var(--quiet); font-size: 13px; margin: 8px 0; max-width: 60ch; }
@@ -1207,11 +1407,11 @@
 
   ul { list-style: none; margin: 0; padding: 0; }
   .target { padding: 12px 0; border-top: 1px solid var(--line); }
-  .head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+  .head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; min-height: 27px; } /* room for a timer, so its coming and going moves nothing */
   .who { font-weight: 650; overflow-wrap: anywhere; min-width: 0; }
   .who span { font-weight: 400; color: var(--quiet); }
   .clock { font-size: 26px; line-height: 1; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--rose); flex: none; }
-  .clock.closing { background: var(--brass); color: var(--brass-ink); padding: 3px 6px; border-radius: 4px; }
+  .clock.closing { background: var(--brass); color: var(--brass-ink); padding: 3px 6px; margin: -3px 0; border-radius: 4px; }
   .state { margin-top: 2px; }
   .state b { font-weight: 650; }
   .state.free b { color: var(--mint); }
@@ -1224,7 +1424,7 @@
 
   .trader { padding: 8px 0; }
   .line { display: flex; align-items: center; gap: 6px; }
-  .line > div { flex: 1 1 auto; min-width: 0; }
+  .line > div { flex: 1 1 auto; min-width: 0; min-height: 60px; }
   .line .btn, .line button { flex: none; }
   .line button { padding: 0 10px; }
   .views { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
@@ -1360,6 +1560,7 @@
     });
     body.scrollTop = 0;
     drawer.style.height = '';
+    if (id !== 'targets') drawer.classList.remove('tall');
     if (id === 'log') renderLog();
     if (id === 'targets') { suggestTarget(); pickView(view); }
     if (id === 'settings') renderSettings();
@@ -1381,12 +1582,31 @@
   let undoAction = null;
   undoButton.addEventListener('click', () => { const run = undoAction; say(''); if (run) run(); });
   function say(text, problem, undo) {
-    setText(messageText, text || '');
-    message.hidden = !text;
-    message.classList.toggle('problem', !!problem);
-    apiMessage = false;
-    undoAction = undo || null;
-    undoButton.hidden = !undo;
+    const hadFocus = shadow.activeElement === undoButton;
+    holdStill(() => {
+      setText(messageText, text || '');
+      message.hidden = !text;
+      message.classList.toggle('problem', !!problem);
+      apiMessage = false;
+      undoAction = undo || null;
+      undoButton.hidden = !undo;
+    });
+    if (hadFocus && !undo && !drawer.hidden) tabButtons[currentTab].focus({ preventScroll: true });
+  }
+
+  // Keeps the players you are looking at in place while lines above them come and go. Not every browser does
+  // this by itself, so it is done here, and the browser's own way is switched off (overflow-anchor).
+  let offBy = 0; // browsers scroll by whole pixels, so what is left over counts for the next time
+  function holdStill(change) {
+    if (drawer.hidden || currentTab !== 'targets' || !panes.targets) { change(); return; }
+    const edge = body.getBoundingClientRect().top;
+    const players = [...panes.targets.querySelectorAll('.target')];
+    const seen = players.find((n) => n.getBoundingClientRect().top >= edge) || players[players.length - 1];
+    const place = seen ? seen.getBoundingClientRect().top - offBy : 0;
+    change();
+    const moved = () => (seen && seen.isConnected ? seen.getBoundingClientRect().top - place : 0);
+    if (Math.abs(moved()) >= 1) body.scrollTop += Math.round(moved());
+    offBy = Math.abs(moved()) < 1 ? moved() : 0;
   }
 
   // ---- alerts ---------------------------------------------------------
@@ -1543,6 +1763,7 @@
   h('button', { type: 'button', onclick: () => showPagePlayers() }, 'Players on this page'));
   const adding = h('div', { class: 'adding' }, addForm, picks);
   let formOpen = false;
+  addForm.addEventListener('focusin', () => { formOpen = true; }); // stays open while you use it, also when the top traders arrive
   const newButton = h('button', {
     type: 'button', 'aria-expanded': 'false',
     onclick: () => { formOpen = !formOpen; renderTargets(); if (formOpen) addId.focus(); },
@@ -1567,7 +1788,7 @@
       const name = Core.cleanText(a.textContent, 24);
       if (!found.has(id) || (!found.get(id) && name)) found.set(id, name);
     });
-    getTargets().forEach((t) => found.delete(t.id));
+    getOwn().forEach((t) => found.delete(t.id));
     picks.replaceChildren(...[...found].slice(0, 30).map(([id, name]) => h('button', {
       type: 'button', onclick: () => { addId.value = id; picks.hidden = true; addNote.focus(); },
     }, name && name !== id ? name + ' [' + id + ']' : id)));
@@ -1577,8 +1798,9 @@
 
   const refreshButton = h('button', {
     type: 'button',
+    class: 'steady',
     onclick: () => {
-      if (refreshing) { refreshing.stop = true; renderTargets(); return; }
+      if (refreshing) { refreshing.cancel(); renderTargets(); return; }
       retryNow();
       refreshAll();
       renderTargets();
@@ -1612,15 +1834,17 @@
     const now = tornNow();
     const snaps = getSnaps();
     const traders = getTraders(getOwn());
-    const counts = asMap(store.get('counts', {}));
+    const counts = getSettings().counts ? getCounts() : {};
     const left = (t) => (snaps[t.id] && snaps[t.id].state === 'Hospital' ? Core.secondsLeft(snaps[t.id], now) : null);
     const made = (t) => ((counts[t.id] || {}).more || {}).trades || 0;
-    const times = getTrades().times;
+    const times = tradeTimes();
     viewIds = (id === 'free' ? traders.filter((t) => snaps[t.id] && snaps[t.id].state === 'Okay')
       : id === 'hospital' ? traders.filter((t) => left(t) > 0).sort((a, b) => left(a) - left(b))
         : id === 'traded' ? traders.filter((t) => times[t.id] > now - 86400 || Core.tradedLately(counts[t.id], now)).sort((a, b) => (times[b.id] || 0) - (times[a.id] || 0) || made(b) - made(a)) : traders).map((t) => t.id);
     VIEWS.forEach(([v], i) => viewButtons[i].setAttribute('aria-pressed', String(v === id)));
-    renderTargets();
+    drawTargets();
+    // Room below the filters for a full screen of rows, so that they do not slide down when only a few match.
+    traderPart.style.minHeight = body.clientHeight + viewBar.offsetTop - traderPart.offsetTop + 'px';
   }
 
   panes.targets = h('div', null,
@@ -1662,7 +1886,8 @@
     });
   }
 
-  function renderTargets() {
+  function renderTargets() { holdStill(drawTargets); }
+  function drawTargets() {
     if (!panes.targets || drawer.hidden || currentTab !== 'targets') return;
     const own = getOwn();
     const traders = getTraders(own);
@@ -1672,14 +1897,18 @@
     const listed = viewIds.map((id) => byId.get(id)).filter(Boolean);
     const wanted = new Map(own.concat(listed).map((t) => [t.id, !!t.trader]));
     [...rows].filter(([id, r]) => wanted.get(id) !== r.trader).forEach(([id, r]) => { r.node.remove(); rows.delete(id); });
-    const counts = getSettings().counts ? asMap(store.get('counts', {})) : {};
-    const times = store.get('teKey', '') ? getTrades().times : {};
+    const counts = getSettings().counts ? getCounts() : {};
+    const times = tradeTimes();
     fillList(targetList, own, snaps, counts, times);
     fillList(traderList, listed, snaps, counts, times);
     traderPart.hidden = !getSettings().traders;
+    drawer.classList.toggle('tall', !traderPart.hidden && traders.length > 0);
     if (!traderPart.hidden) {
+      const wanted = callsWanted();
+      const slowed = wanted.traders > Core.LIMITS.callsPerMinute - wanted.own;
       setText(traderCount, traders.length ? String(traders.length) : '');
-      setText(traderNote, traderState() + (getSettings().interval ? '' : ' Auto is off, so their status changes only when you press Check all now.'));
+      setText(traderNote, traderState() + (!getSettings().interval ? ' Auto is off, so their status changes only when you press Check all now.'
+        : slowed ? ' Auto keeps most calls for your own targets, so these are checked less often.' : ''));
       viewBar.hidden = !traders.length;
       viewNote.hidden = !traders.length || listed.length > 0;
       setText(viewNote, view === 'free' ? 'Nobody here was free at the last check. Press Check all now, then tap Free now again.'
@@ -1692,8 +1921,9 @@
     newButton.hidden = !some;
     newButton.setAttribute('aria-expanded', String(!adding.hidden));
     setText(newButton, adding.hidden ? 'New target' : 'Hide form');
-    refreshButton.disabled = !!refreshing && refreshing.stop;
-    setText(refreshButton, !refreshing ? 'Check all now' : refreshing.stop ? 'Stopping...' : 'Stop (' + refreshing.done + ' of ' + refreshing.total + ')');
+    refreshButton.setAttribute('aria-disabled', String(!!refreshing && refreshing.stop));
+    // Short, so that the buttons fit on one line on a phone, and stay there while the count goes up.
+    setText(refreshButton, !refreshing ? 'Check all now' : refreshing.stop ? 'Stopping...' : 'Stop ' + refreshing.done + '/' + refreshing.total);
     const interval = String(getSettings().interval);
     if (intervalSelect.value !== interval && shadow.activeElement !== intervalSelect) intervalSelect.value = interval;
   }
@@ -1828,7 +2058,7 @@
   function startLog(id) {
     const t = getTargets().find((x) => x.id === id);
     const snap = getSnaps()[id];
-    logTarget.value = (snap ? snap.name : 'Player ' + id) + ' [' + id + ']';
+    logTarget.value = (snap ? snap.name : (t && t.name) || 'Player ' + id) + ' [' + id + ']';
     if (t) logSource.value = t.source;
     showTab('log');
     logAmount.focus();
@@ -1899,7 +2129,7 @@
     renderPill();
   }
   const traderStatus = h('p', { class: 'note' });
-  const tradesStatus = h('p', { class: 'note', role: 'status' });
+  const tradesStatus = h('p', { class: 'note' });
   const teInput = h('input', { type: 'password', autocomplete: 'off', placeholder: 'TE API key', maxlength: 64 });
   const teForget = h('button', { type: 'button', onclick: () => { store.del('teKey'); store.del('trades'); say('Torn Exchange key removed from this device.'); renderSettings(); } }, 'Remove TE key');
   const teForm = h('form', {
@@ -1908,10 +2138,15 @@
       e.preventDefault();
       const key = teInput.value.trim();
       if (!/^[A-Za-z0-9_-]{8,64}$/.test(key)) { say('That does not look like a TE API key. Copy it from your profile page on tornexchange.com.', true); return; }
-      if (key === apiKey()) { say('That is your Torn key. Torn Exchange has its own TE API key, on your profile page there.', true); return; }
+      const tornKeys = [store.get('key', ''), pdaKeyReady ? PDA_KEY : ''].filter(Boolean);
+      if (!tornKeys.length) { say('Save your Torn key first, at the top. Then the two keys cannot be mixed up.', true); return; }
+      if (tornKeys.includes(key)) { say('That is your Torn key. Torn Exchange has its own TE API key, on your profile page there.', true); return; }
       teInput.value = '';
-      store.del('trades');
+      const x = getTrades();
+      if (key === store.get('teKey', '') && !x.stopped) { say('That key is already saved.'); return; }
       if (!store.set('teKey', key)) { say('This device would not save the key. Its storage may be full.', true); return; }
+      if (x.limited) store.keep('trades', Object.assign(x, { stopped: false, times: {}, seen: 0 })); // a wait it asked for holds for any key
+      else store.del('trades');
       say('Torn Exchange key saved on this device.');
       readTradeTimes();
       renderSettings();
@@ -1938,9 +2173,12 @@
         e.preventDefault();
         const key = keyInput.value.trim();
         if (!/^[A-Za-z0-9]{16}$/.test(key)) { say('A Torn API key is 16 letters and numbers.', true); return; }
+        if (key === store.get('teKey', '')) { say('That is your Torn Exchange key. Your Torn key is in Torn, under Settings, then API Keys.', true); return; }
         keyInput.value = '';
         store.del('pause');
         if (!store.set('key', key)) { say('This device would not save the key. Its storage may be full.', true); return; }
+        const counts = getCounts(); // the new key may be allowed to read what the last one was not
+        store.keep('counts', Object.fromEntries(Object.entries(counts).filter(([, c]) => c.none !== 'key')));
         say('Testing the key...');
         const result = (text, problem) => { if (apiKey() === key) { say(text, problem); renderSettings(); } };
         syncClock(true).then(() => result('Key saved and working.'), (err) => result(err.message, true));
@@ -1970,7 +2208,7 @@
         setTimeout(() => say(chime() ? 'Playing the alert sound.' : 'This browser is blocking sound. On-screen alerts still work.'), 150);
       },
     }, 'Test sound'),
-    h('p', { class: 'note' }, 'Your browser allows sound only after you tap or click the page once. After opening a new Torn page, tap anywhere to turn sound back on. In a background tab the warning can come up to a minute early, and it says how long is left. On a phone, alerts wait until you return to Torn.'),
+    h('p', { class: 'note' }, 'Your browser allows sound only after you tap or click the page once. After opening a new Torn page, tap anywhere to turn sound back on. In a background tab the warning can come up to a minute early, and it says how long is left. On a phone, alerts wait until you return to Torn, except that a top trader who left hospital more than a minute ago is not announced.'),
     h('h3', null, 'Item Market'), marketCheck.node, watchAllCheck.node,
     h('label', { class: 'field' }, 'Highlight listings worth at least', thresholdInput),
     marketState,
@@ -1988,8 +2226,12 @@
         : own ? 'A key is saved on this device.' : 'Using the key from Torn PDA.');
     setText(marketState, marketReport());
     teForget.disabled = !store.get('teKey', '');
+    renderStates();
+  }
+  // The lines that say how long ago something was, kept up to date while you look at them.
+  function renderStates() {
     setText(tradesStatus, tradesState());
-    traderStatus.hidden = !s.traders;
+    traderStatus.hidden = !getSettings().traders;
     setText(traderStatus, traderState() + ' With Auto on, each is checked at most every 5 minutes. Those you remove stay off.');
   }
 
@@ -2191,6 +2433,7 @@
     tickAlerts();
     renderPill();
     renderTargets();
+    if (!drawer.hidden && currentTab === 'settings') renderStates();
     if (!drawer.hidden && currentTab === 'log' && logDay !== Core.dayStart(tornNow())) renderLog();
   }
   if (store.full) say(FULL_MESSAGE, true);

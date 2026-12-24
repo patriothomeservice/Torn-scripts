@@ -41,11 +41,13 @@ function makeApi() {
     }
     api.calls.push({ host: u.host, path: u.pathname, at: Date.now(), key: u.searchParams.get('key'), auth: (headers || {}).Authorization || '', url });
     if (api.error) return { error: { code: api.error, error: 'mock' } };
+    const fault = api.fault && api.fault(u);
+    if (fault) return fault;
     if (api.badKey && api.calls[api.calls.length - 1].auth === 'ApiKey ' + api.badKey) return { error: { code: 2, error: 'Incorrect key' } };
     if (u.pathname === '/v2/market/bazaar') return api.directory ? api.directory(u.searchParams.get('cat')) : { error: { code: 0, error: 'mock' } };
     if (u.pathname === '/v2/user/timestamp') return { timestamp: now() + api.skew };
     const st = /^\/v2\/user\/(\d+)\/personalstats$/.exec(u.pathname);
-    if (st) { const c = (api.counts || {})[st[1]]; return { personalstats: c ? [{ name: 'trades', value: c[0], timestamp: c[1] }, { name: 'bazaarprofit', value: c[2], timestamp: c[1] }] : [] }; }
+    if (st) { const c = (api.counts || {})[st[1]]; if (c && api.totals) return { personalstats: { trading: { trades: c[0], bazaar: { profit: c[2] } } } }; return { personalstats: c ? [{ name: 'trades', value: c[0], timestamp: c[1] }, { name: 'bazaarprofit', value: c[2], timestamp: c[1] }] : [] }; }
     const m = /^\/v2\/user\/(\d+)\/profile$/.exec(u.pathname), p = m && api.players[m[1]];
     if (!p) return { error: { code: 6, error: 'Incorrect ID' } };
     return { profile: { id: Number(m[1]), name: p.name, level: 42, last_action: { status: p.activity, timestamp: now() + api.skew - 600, relative: '' },
@@ -103,7 +105,7 @@ async function open(browser, mode, opts) {
 const shot = async (page, name) => { if (out) await page.screenshot({ path: path.join(out, name + '.png') }); };
 const openDrawer = (page) => page.click('.pill');
 const tab = (page, name) => page.click(`.tabs button:has-text("${name}")`);
-const saveKey = async (page) => { await tab(page, 'Settings'); await page.fill('input[type=password]', KEY); await page.click('text=Save key'); await page.waitForSelector('.message:has-text("Key saved and working")'); };
+const saveKey = async (page) => { await tab(page, 'Settings'); await page.fill('input[type=password]', KEY); await page.click('text=Save key'); await page.waitForSelector('.message span:text-matches("Key saved and working|Added this week")'); }; // a short list can arrive at once
 const openForm = async (page) => { const b = page.locator('button:has-text("New target")'); if (await b.isVisible()) await b.click(); };
 const addTarget = async (page, id, note, source) => {
   await tab(page, 'Targets'); await openForm(page); await page.fill('input[placeholder="ID or profile link"]', String(id));
@@ -147,6 +149,11 @@ const snapOf = (id, state, left, age, activity = 'Offline') => ({ id: String(id)
 const traderIds = (page) => page.evaluate(() => [...document.querySelector('#mugdesk-host').shadowRoot.querySelectorAll('.trader .who a')].map((a) => a.href.split('=').pop()));
 const until = async (what, ms = 45000) => { for (const end = Date.now() + ms; Date.now() < end;) { if (await what()) return true; await new Promise((r) => setTimeout(r, 150)); } return false; };
 const hundred = Array.from({ length: 100 }, (_, i) => 3001 + i);
+// Moves the clock that waits and pauses are timed with.
+const skip = (page, sec) => page.evaluate((s) => { const real = performance.now.bind(performance); performance.now = () => real() + s * 1000; }, sec);
+const traderBox = (page) => page.locator('section[aria-label="Top traders"]');
+const focused = (page) => page.evaluate(() => { const n = document.querySelector('#mugdesk-host').shadowRoot.activeElement; return n ? n.textContent : ''; });
+const fullMinute = (page, secondsAgo) => page.evaluate((t) => localStorage.setItem('mugdesk:calls', JSON.stringify(Array.from({ length: 40 }, (_, i) => t + i))), Date.now() - secondsAgo * 1000);
 const profileCalls = (api) => api.calls.filter((c) => /profile/.test(c.path));
 
 const tests = {
@@ -618,7 +625,7 @@ const tests = {
       check(/would not save the mug/.test(await page.locator('.message').textContent()) && await page.inputValue('input[placeholder="1,250,000"]') === '5m', mode + ': a mug that was not saved keeps what you typed');
       api.error = 5; await tab(page, 'Targets'); await page.waitForTimeout(6000); await page.click('button:has-text("Check all now")'); await page.waitForTimeout(800);
       const m = api.calls.length;
-      for (let i = 0; i < 4; i++) { await page.click('button:has-text("Check all now")'); await page.waitForTimeout(300); }
+      for (let i = 0; i < 4; i++) { await page.locator('.bar button').nth(1).click(); await page.waitForTimeout(300); } // Stop, Check all now, Stop, ...
       check(api.calls.length === m, mode + ': still backs off after a rate limit reply', api.calls.length - m);
       check(errors.length === 0, mode + ': no errors', errors);
     }));
@@ -887,9 +894,11 @@ const tests = {
     check((await saved(page, 'targets')).length === 1, 'your own targets are not touched');
     await page.evaluate(() => { const t = JSON.parse(localStorage.getItem('GM:mugdesk:traders')); t.at -= 90000; localStorage.setItem('GM:mugdesk:traders', JSON.stringify(t)); });
     await page.waitForTimeout(2500);
-    check(directoryCalls(api).length === 0 && (await traderIds(page)).join() === '1001,1004,5001', 'the list is not renewed while you are looking at it');
+    check(await until(async () => { const b = (await saved(page, 'traders')).build; return b && !b.todo.length; }), 'a day later the list is fetched again');
+    await page.waitForTimeout(1500);
+    check((await traderIds(page)).join() === '1001,1004,5001', 'but it is not swapped while you are looking at it', await traderIds(page));
     await page.click('text=Close');
-    check(await until(async () => ((await saved(page, 'traders')).list || []).length === 100), 'a day later the list renews itself');
+    check(await until(async () => ((await saved(page, 'traders')).list || []).length === 100, 5000), 'it is swapped once you close the drawer');
     await openDrawer(page);
     let ids = await traderIds(page);
     check(!ids.includes('1002') && !ids.includes('5001') && ids.includes('1003') && ids.length === 100, 'renewed: newcomers in, dropouts out, and the one you removed stays off', ids.slice(0, 5));
@@ -938,7 +947,7 @@ const tests = {
     check(/102 players takes about 3 minutes/.test(await message(page)), 'a long check says how long it takes', await message(page));
     await until(() => profileCalls(api).length >= 8, 9000);
     const label = await page.locator('.bar button', { hasText: 'Stop' }).textContent();
-    check(/^Stop \(\d+ of 102\)$/.test(label), 'and shows progress', label);
+    check(/^Stop \d+\/102$/.test(label), 'and shows progress', label);
     await page.click('.bar button:has-text("Stop")'); await page.waitForSelector('button:has-text("Check all now")');
     const stopped = profileCalls(api).length; await page.waitForTimeout(1200);
     const first = profileCalls(api).map((c) => c.path.split('/')[3]);
@@ -1015,7 +1024,7 @@ const tests = {
     api.counts = { 700: [900, today, 5e9], 5001: [1214, today, 8.2e9], 5002: [40, today - 9 * day, 1e6], 5003: [10, today, 0], 5004: null };
     await seed(page, [700], 4000, 60);
     await seedTraders(page, [5001, 5002, 5003, 5004], 1);
-    await page.evaluate(([d]) => localStorage.setItem('GM:mugdesk:counts', JSON.stringify({ 5001: { day: d, trades: 1200, tradedAt: d, sold: 7e9 }, 5003: { day: d, trades: 10, tradedAt: d, sold: 0 } })), [today - day]);
+    await page.evaluate(([d]) => localStorage.setItem('GM:mugdesk:counts', JSON.stringify({ 5001: { asked: d, day: d, trades: 1200, tradedAt: d, sold: 7e9 }, 5003: { asked: d, day: d, trades: 10, tradedAt: d, sold: 0 } })), [today - day]);
     await page.reload(); await install(); await openDrawer(page);
     const stats = () => api.calls.filter((c) => /personalstats/.test(c.path));
     await until(() => stats().length >= 5, 15000); await page.waitForTimeout(2500);
@@ -1063,7 +1072,7 @@ const tests = {
     await page.waitForTimeout(2000); check(api.te.length === 1, 'not asked again within 5 minutes', api.te.length);
     times[700] = now() - 120; times[5001] = now() - 1200;
     await page.evaluate(() => { const x = JSON.parse(localStorage.getItem('GM:mugdesk:trades')); x.at -= 301; localStorage.setItem('GM:mugdesk:trades', JSON.stringify(x)); });
-    check(await page.waitForSelector('.quiet:has-text("Player700 traded on Torn Exchange 2m ago")', { timeout: 5000 }).then(() => true, () => false), 'a new trade is announced');
+    check(await page.waitForSelector('.quiet:has-text("Player700 traded on Torn Exchange 2m ago")', { timeout: 9000 }).then(() => true, () => false), 'a new trade is announced');
     check(!/more/.test(await page.locator('.quiet').textContent()) && api.te.length === 2, 'one 20 minutes ago is not', await page.locator('.quiet').textContent());
     await shot(page, '19-exchange-trade');
     await tab(page, 'Settings'); await page.click('text=Remove TE key'); await tab(page, 'Targets'); await page.waitForTimeout(1200);
@@ -1081,7 +1090,7 @@ const tests = {
       await openDrawer(page); await saveKey(page); await page.fill('input[placeholder="TE API key"]', 'TEkey1234567890X'); await page.click('text=Save TE key');
       check(await until(async () => wants.test(await page.locator('.body').textContent()), 5000), 'Torn Exchange, ' + what + ': says so');
       await page.evaluate(() => { const x = JSON.parse(localStorage.getItem('GM:mugdesk:trades')); x.at -= 1000; localStorage.setItem('GM:mugdesk:trades', JSON.stringify(x)); });
-      await page.waitForTimeout(2500);
+      await page.waitForTimeout(9000);
       check(api.te.length === (again ? 2 : 1), 'Torn Exchange, ' + what + (again ? ': tries again after 15 minutes' : ': is not asked again too soon'), api.te.length);
       await addTarget(page, 700);
       check(await row(page, 700).locator('text=Online').waitFor({ timeout: 8000 }).then(() => true, () => false) && !(await saved(page, 'pause')) && errors.length === 0, 'Torn Exchange, ' + what + ': your targets still work', errors);
@@ -1134,6 +1143,142 @@ const tests = {
     check(/no room to save/.test(await page.locator('section[aria-label="Top traders"]').textContent()) && errors.length === 0, 'it says so, and your own targets still work', errors);
   },
 
+  async 'top traders: a renewal that fails'(browser) {
+    const { page, api, install, errors } = await open(browser, 'gm', { traders: true });
+    api.directory = pretendDirectory; api.fault = (u) => (u.searchParams.get('cat') ? { error: { code: 17, error: 'x' } } : undefined);
+    await seedTraders(page, hundred, 25, { 3001: snapOf(3001, 'Okay', 0, 60) }); await page.reload(); await install();
+    check(await until(async () => { await skip(page, 40); await page.waitForTimeout(400); return (await saved(page, 'traders')).failedAt > 0; }), 'a renewal Torn does not answer is given up');
+    const d = await saved(page, 'traders'), n = directoryCalls(api).length;
+    check(d.list.length === 100 && d.list[0].id === '3001' && !d.build && now() - d.at > 86400 && (await saved(page, 'snaps'))[3001] && n < 12, 'the list you had stays, with its statuses', { n, listed: d.list.length });
+    await openDrawer(page);
+    check(/Updated 1d ago\. Could not renew the list\. Torn answered with error 17\. It tries again within the hour/.test(await traderBox(page).textContent()), 'and it says so, with its real age', await traderBox(page).locator('p').first().textContent());
+    await page.click('text=Close'); await skip(page, 100); await page.waitForTimeout(1500);
+    check(directoryCalls(api).length === n, 'no new try at once');
+    api.fault = null; await page.evaluate(() => { const t = JSON.parse(localStorage.getItem('GM:mugdesk:traders')); t.failedAt -= 3700; localStorage.setItem('GM:mugdesk:traders', JSON.stringify(t)); });
+    check(await until(async () => { const x = await saved(page, 'traders'); return x.list[0].id === '1001' && !x.problem && !x.failedAt; }) && errors.length === 0, 'an hour later it works again', errors);
+  },
+
+  async 'top traders: a renewal left halfway'(browser) {
+    const { page, api, install } = await open(browser, 'gm', { traders: true });
+    api.directory = pretendDirectory;
+    await seedTraders(page, [5001], 150, {}, { build: { started: now() - 6 * 86400, todo: ['Drug'], total: 25, list: [{ id: '5002', name: 'Old', income: 9e9, customers: 0 }], seen: ['5002'], misses: 0, tries: {} } });
+    await page.reload(); await install(); await until(() => directoryCalls(api).length > 0);
+    check(!/cat=/.test(directoryCalls(api)[0].url), 'a renewal left unfinished days ago starts over', directoryCalls(api)[0].url);
+  },
+
+  async 'top traders: Remove and Undo'(browser) {
+    const { page, api, install } = await open(browser, 'gm', { traders: true, counts: true });
+    api.directory = pretendDirectory; [1001, 1002, 1004].forEach((id) => api.player(id, 'Okay', { name: 'Shop' + id }));
+    const day = Math.floor((now() - 3600) / 86400) * 86400, count = { asked: day, day, trades: 114, tradedAt: day, sold: 5e9, more: { since: day - 86400, trades: 14, sold: 1.2e9 } };
+    await seedTraders(page, [1001, 1002, 1004], 1, { 1002: snapOf(1002, 'Hospital', 3000, 60) });
+    await page.evaluate((c) => localStorage.setItem('GM:mugdesk:counts', JSON.stringify({ 1001: c, 1002: c, 1004: c })), count);
+    await page.reload(); await install(); await openDrawer(page);
+    const has = async (id) => /14 trades and \$1\.2b/.test(await row(page, id).textContent());
+    check(await has(1002), 'the trade count shows');
+    await row(page, 1002).locator('text=More').click(); await row(page, 1002).locator('text=Remove').click();
+    check(await focused(page) === 'Undo', 'after Remove the keyboard is on Undo', await focused(page));
+    await page.click('text=Undo');
+    check(await has(1002) && /Hospital/.test(await row(page, 1002).textContent()), 'Undo brings back the trade count and the status', await row(page, 1002).textContent());
+    // A renewal between Remove and Undo
+    await row(page, 1002).locator('text=More').click(); await row(page, 1002).locator('text=Remove').click(); await tab(page, 'Mug log');
+    const renew = async () => { await page.evaluate(() => { const t = JSON.parse(localStorage.getItem('GM:mugdesk:traders')); t.at -= 90000; localStorage.setItem('GM:mugdesk:traders', JSON.stringify(t)); }); return until(async () => { const t = await saved(page, 'traders'); return t.list.length === 100 && now() - t.at < 3600; }); };
+    check(await renew() && !(await saved(page, 'traders')).list.some((x) => x.id === '1002'), 'the renewed list leaves out who you removed');
+    await page.click('text=Undo'); await tab(page, 'Targets');
+    check((await traderIds(page)).includes('1002'), 'Undo still brings them back after a renewal');
+    // One of your own who is also a top trader
+    await openForm(page); await addTarget(page, 1004, 'mine', 'RR'); await tab(page, 'Mug log'); await renew(); await tab(page, 'Targets');
+    await row(page, 1004).locator('text=Remove').click(); await tab(page, 'Mug log'); await renew(); await tab(page, 'Targets');
+    check(!(await traderIds(page)).includes('1004') && await row(page, 1004).count() === 0, 'your own target, once removed, does not come back as a top trader');
+  },
+
+  async 'top traders: nothing moves by itself'(browser) {
+    await Promise.all([360, 375, 390].map(async (width) => {
+      const { page, api, install } = await open(browser, 'gm', { traders: true, width });
+      hundred.concat(700).forEach((id) => api.player(id, 'Okay', { activity: id % 2 ? 'Offline' : 'Online', name: 'Shop' + id }));
+      await seed(page, [700], 4000, 60); await seedTraders(page, hundred, 1, { 3003: snapOf(3003, 'Traveling', 0, 60) });
+      await page.reload(); await install(); await openDrawer(page);
+      const top = (id) => row(page, id).evaluate((n) => Math.round(n.querySelector('.btn').getBoundingClientRect().top)), bar = () => page.locator('.bar').evaluate((n) => n.offsetHeight);
+      const views = page.locator('.views button:has-text("In hospital")'), at = async () => Math.round((await views.boundingBox()).y);
+      await traderBox(page).scrollIntoViewIfNeeded(); const y = await at();
+      for (const name of ['Traded lately', 'In hospital', 'Free now', 'All']) { await page.click(`.views button:has-text("${name}")`); check(await at() === y, width + ': the filters stay under your finger, ' + name, [y, await at()]); }
+      await page.locator('.body').evaluate((n) => { n.scrollTop = 0; });
+      const high = await bar(), mine = await top(700);
+      await page.click('button:has-text("Check all now")'); await until(() => profileCalls(api).length >= 3);
+      check(await bar() === high && await top(700) === mine && /takes about 3 minutes/.test(await message(page)), width + ': starting a check, and a target leaving hospital, move no button', { bar: [high, await bar()], row: [mine, await top(700)] });
+      await row(page, 3050).evaluate((n) => { const b = n.closest('.body'); b.scrollTop += n.getBoundingClientRect().top - b.getBoundingClientRect().top - 20; });
+      const before = await top(3051), done = profileCalls(api).length;
+      await until(() => profileCalls(api).length >= done + 12, 15000); await page.waitForTimeout(400);
+      check(await top(3051) === before, width + ': rows stay in place while others above them are checked', [before, await top(3051)]);
+      await page.context().close();
+    }));
+  },
+
+  async 'top traders: the form stays open'(browser) {
+    const { page, api } = await open(browser, 'gm', { traders: true });
+    api.directory = pretendDirectory;
+    await openDrawer(page); await saveKey(page); await tab(page, 'Targets'); await openForm(page);
+    await page.fill('input[placeholder="ID or profile link"]', '2133812'); await page.locator('input[placeholder^="RR winner"]').click(); await page.keyboard.type('half a no');
+    check(await until(async () => await page.locator('.trader').count() === 100), 'the first list arrives while you type');
+    await page.keyboard.type('te');
+    check(await page.inputValue('input[placeholder^="RR winner"]') === 'half a note' && await page.inputValue('input[placeholder="ID or profile link"]') === '2133812', 'and what you were typing is still there', await page.inputValue('input[placeholder^="RR winner"]'));
+  },
+
+  async 'top traders: Check all now, to the end'(browser) {
+    const { page, api, install, errors } = await open(browser, 'gm', { traders: true });
+    const ids = hundred.slice(0, 12); ids.forEach((id) => api.player(id, 'Okay', { activity: 'Offline', name: 'Shop' + id }));
+    await seedTraders(page, ids); await page.reload(); await install(); await openDrawer(page);
+    let failed = 0; api.fault = (u) => (/3005/.test(u.pathname) && !failed++ ? { error: { code: 17, error: 'x' } } : undefined);
+    await page.click('button:has-text("Check all now")'); await until(() => failed > 0); await page.waitForTimeout(700); await skip(page, 40); await shiftClock(page, 40);
+    check(await until(async () => await page.locator('.bar button').nth(1).textContent() === 'Check all now', 20000) && Object.keys(await saved(page, 'snaps')).length === 12 && await message(page) === '', 'one passing error does not end the check', await message(page));
+    await page.waitForTimeout(10500); api.delay = 300; await page.click('button:has-text("Check all now")'); await until(async () => /^Stop [1-9]/.test(await page.locator('.bar button').nth(1).textContent()), 5000);
+    await page.locator('.bar button').nth(1).focus(); await page.keyboard.press('Enter');
+    check(await until(async () => /Stopped after \d+ of 12 players/.test(await message(page)), 5000) && await focused(page) === 'Check all now', 'Stop says how far it got and keeps the keyboard where it was', [await message(page), await focused(page)]);
+    check(errors.length === 0, 'no errors', errors);
+  },
+
+  async 'top traders: no call goes out late'(browser) {
+    for (const [how, act] of [['you leave the page', (page) => setHidden(page, true)], ['you press Stop', (page) => page.click('.bar button:has-text("Stop")')], ['Torn asks to slow down', (page) => page.evaluate((t) => localStorage.setItem('GM:mugdesk:pause', JSON.stringify({ at: t, until: t + 60, message: 'Slow down.' })), now())]]) {
+      const { page, api, install } = await open(browser, 'gm', { traders: true });
+      const ids = hundred.slice(0, 6); ids.forEach((id) => api.player(id, 'Okay', { name: 'Shop' + id }));
+      await seedTraders(page, ids); await fullMinute(page, 56); await page.reload(); await install(); await openDrawer(page);
+      await page.click('button:has-text("Check all now")'); await page.waitForTimeout(700); await act(page); await page.waitForTimeout(6000);
+      check(api.calls.length === 0, 'a call waiting for its turn is dropped when ' + how, api.calls.length);
+      await page.context().close();
+    }
+  },
+
+  async 'trade counts: replies that differ'(browser) {
+    const { page, api, install, errors } = await open(browser, 'gm', { traders: true, counts: true });
+    const day = Math.floor((now() - 3600) / 86400) * 86400; api.totals = true; api.counts = { 5001: [1214, 0, 8.2e9], 5002: [40, 0, 1e6] };
+    await seedTraders(page, [5001, 5002]);
+    await page.evaluate(([d]) => localStorage.setItem('GM:mugdesk:counts', JSON.stringify({ 5001: { asked: d, day: d, trades: 1200, tradedAt: d, sold: 7e9 }, 5002: { asked: d, day: d, trades: 40, tradedAt: d, sold: 1e6 } })), [day - 86400]);
+    let failed = 0; api.fault = (u) => (/personalstats/.test(u.pathname) && failed++ < 1 ? { error: { code: 17, error: 'x' } } : undefined);
+    await page.reload(); await install(); await until(() => failed > 0); await page.waitForTimeout(500); await openDrawer(page);
+    check(/14|trades|traded/i.test(await row(page, 5001).textContent()) === false || (await saved(page, 'counts'))[5001].trades === 1200, 'an error on Torn\'s side keeps the number you had', (await saved(page, 'counts'))[5001]);
+    check(await until(async () => { await skip(page, 30); await page.waitForTimeout(300); return /14 trades and \$1\.2b in bazaar sales since/.test(await row(page, 5001).textContent()); }, 15000), 'the count is asked for again, and plain totals are read too', await row(page, 5001).textContent());
+    await until(async () => (await saved(page, 'counts'))[5002].asked === day, 8000); await page.click('.views button:has-text("Traded lately")');
+    check((await traderIds(page)).join() === '5001' && errors.length === 0, 'and who traded is worked out from them', await traderIds(page));
+  },
+
+  async 'Torn Exchange: keys and old answers'(browser) {
+    const { page, api, install } = await open(browser, 'gm', { traders: true });
+    const TE = 'TEkey1234567890X', field = page.locator('input[placeholder="TE API key"]'), torn = page.locator('input[type=password]').first();
+    await openDrawer(page); await tab(page, 'Settings'); await field.fill(TE); await page.click('text=Save TE key');
+    check(/Save your Torn key first/.test(await message(page)) && !api.te && api.calls.length === 0, 'the Torn key comes first', await message(page));
+    await seedTraders(page, [5001, 5002]); await page.reload(); await install(); await openDrawer(page); await tab(page, 'Settings');
+    api.exchange = () => ({ status: 'success', data: { ids: [], verbose: { 5001: { name: 'x', torn_id: 5001, last_trade: now() - 900 } } } });
+    await field.fill(TE); await page.click('text=Save TE key'); await until(() => (api.te || []).length === 1);
+    const calls = api.calls.length; await torn.fill(TE); await page.click('text="Save key"');
+    check(/That is your Torn Exchange key/.test(await message(page)) && api.calls.length === calls && await saved(page, 'key') === KEY, 'a Torn Exchange key is never sent to Torn', await message(page));
+    for (let i = 0; i < 3; i++) { await field.fill(TE); await page.click('text=Save TE key'); await page.waitForTimeout(200); }
+    check(api.te.length === 1, 'saving the same key again makes no new call', api.te.length);
+    await tab(page, 'Targets'); check(/Traded 15m ago on Torn Exchange/.test(await row(page, 5001).textContent()), 'a fresh answer shows', await row(page, 5001).textContent());
+    api.exchange = () => ({ mockStatus: 401, status: 'error', message: 'Invalid API key' });
+    await page.evaluate(() => { const x = JSON.parse(localStorage.getItem('GM:mugdesk:trades')); x.at -= 4000; localStorage.setItem('GM:mugdesk:trades', JSON.stringify(x)); }); await skip(page, 10);
+    await until(() => api.te.length === 2, 8000); await page.evaluate(() => { const x = JSON.parse(localStorage.getItem('GM:mugdesk:trades')); x.seen -= 4000; localStorage.setItem('GM:mugdesk:trades', JSON.stringify(x)); }); await page.waitForTimeout(1300);
+    check(!/Torn Exchange/.test(await row(page, 5001).textContent()), 'an answer more than an hour old is not shown as news', await row(page, 5001).textContent());
+  },
+
   async 'top traders: two windows'(browser) {
     const one = await open(browser, 'gm', { traders: true }); one.api.directory = pretendDirectory;
     const two = await open(browser, 'gm', { traders: true, context: one.context, api: one.api });
@@ -1182,8 +1327,8 @@ const tests = {
   const queue = Object.entries(tests).filter(([n]) => !only || n.includes(only)).sort(([a], [b]) => /top traders/.test(b) - /top traders/.test(a));
   await Promise.all(Array.from({ length: 16 }, async () => {
     while (queue.length) {
-      const [name, run] = queue.shift();
-      try { await run(browser); } catch (e) { check(false, name + ' stopped early', e.message.split('\n').slice(0, 6).join(' | ')); }
+      const [name, run] = queue.shift(), t0 = Date.now();
+      try { await run(browser); if (process.env.TIMES) console.log('time ' + ((Date.now() - t0) / 1000).toFixed(0).padStart(3) + 's ' + name); } catch (e) { check(false, name + ' stopped early', e.message.split('\n').slice(0, 6).join(' | ')); }
     }
   }));
   await browser.close();

@@ -226,17 +226,45 @@ test('daily trade counts', () => {
   const D = 86400, day = 20000 * D;
   const reply = (trades, at, sold) => ({ personalstats: [{ name: 'trades', value: trades, timestamp: at }, { name: 'bazaarprofit', value: sold, timestamp: at }] });
   const first = C.readCounts(reply(100, day, 5e6), null, day);
-  assert.deepEqual(first, { day, trades: 100, tradedAt: day, sold: 5e6 });
+  assert.deepEqual(first, { asked: day, day, trades: 100, tradedAt: day, sold: 5e6 });
   assert.equal(C.countsText(first, day + 3600), 'Traded in the last day or two');
   const second = C.readCounts(reply(114, day + D, 8e6), first, day + D);
   assert.deepEqual(second.more, { since: day, trades: 14, sold: 3e6 });
-  assert.match(C.countsText(second, day + D + 60), /^14 trades and \$3m in bazaar sales since \d+ \w+$/);
+  assert.match(C.countsText(second, day + D + 3700), /^14 trades and \$3m in bazaar sales since \d+ \w+$/);
   assert.equal(C.readCounts(reply(114, day, 1), second, day + D).more, undefined, 'the same day is not compared with itself');
   assert.equal(C.countsText(C.readCounts(reply(40, day - 9 * D, 0), null, day), day + 60), 'Last traded about 10 days ago');
   assert.equal(C.countsText(C.readCounts(reply(0, 0, 0), null, day), day), 'Has never traded');
   for (const junk of [null, {}, { personalstats: 'x' }, { personalstats: [] }, { personalstats: [null, { name: 'trades', value: 'x' }] }, { personalstats: { trading: {} } }]) assert.equal(C.readCounts(junk, null, day), null);
   assert.equal(C.countsText(undefined, day), ''); assert.equal(C.countsText({ day }, day), '');
   assert.equal(C.tradedLately(second, day + D), true); assert.equal(C.tradedLately({ day }, day), false);
+  // Torn describes a second reply format for the same call: plain totals without dates.
+  const totals = (trades, profit) => ({ personalstats: { trading: { trades, bazaar: { profit } } } });
+  const plain = C.readCounts(totals(120, 9e6), first, day + D);
+  assert.deepEqual([plain.trades, plain.tradedAt, plain.more], [120, 0, { since: day, trades: 20, sold: 4e6 }]);
+  assert.equal(C.countsText(C.readCounts(totals(120, 9e6), null, day), day + 3700), '', 'without a date there is nothing to say until the next count');
+  assert.equal(C.tradedLately(plain, day + D), true);
+  assert.equal(C.readCounts({ personalstats: [{ name: 'trades', value: 130, timestamp: day }] }, first, day + D).more.sold, 0, 'a missing sales figure is not a sale');
+});
+test('trade counts that are not from today say so', () => {
+  const D = 86400, day = 20000 * D, text = (c, now) => C.countsText(c, now);
+  const c = { day, trades: 114, tradedAt: day, sold: 0, more: { since: day - D, trades: 0, sold: 0 } };
+  assert.match(text(c, day + 3700), /^No trades since 3 Oct$/);
+  assert.match(text(c, day + D + 3500), /^No trades since 3 Oct$/, 'the next count is not out until an hour after midnight');
+  assert.match(text(c, day + D + 3700), /^No trades from 3 Oct to 4 Oct$/);
+  assert.equal(text({ day, trades: 114, tradedAt: day - 5 * D, sold: 0 }, day + 8 * D), '', 'an old date says nothing about the days since');
+  assert.equal(C.countsDay(day + 3500), day - D); assert.equal(C.countsDay(day + 3600), day);
+  const month = { day, trades: 5, tradedAt: day - 28 * D, more: { since: day - 30 * D, trades: 1, sold: 0 } };
+  assert.equal(C.tradedLately(month, day + 4000), false, 'one trade four weeks ago is not lately');
+  assert.equal(C.tradedLately(Object.assign({}, month, { tradedAt: day }), day + 4000), true);
+  assert.equal(C.tradedLately(Object.assign({}, c, { more: { since: day - D, trades: 3, sold: 0 } }), day + 9 * D), false, 'nor is an old count');
+});
+test('your own targets come before the top traders', () => {
+  const own = Array.from({ length: 20 }, (_, i) => ({ id: String(i + 1) })), traders = Array.from({ length: 5 }, (_, i) => ({ id: String(i + 101), trader: true }));
+  const seen = (ids, at) => Object.fromEntries(ids.map((id) => [id, { id, state: 'Okay', until: 0, fetchedAt: at }]));
+  const snaps = Object.assign(seen(own.map((t) => t.id), 1000), seen(traders.map((t) => t.id), 1));
+  assert.deepEqual(C.dueTargets(own.concat(traders), snaps, 1031, 30).slice(0, 20).sort(), own.map((t) => t.id).sort(), 'even when the traders are far more overdue');
+  assert.deepEqual(C.dueTargets(own.concat(traders), Object.assign({}, snaps, { 103: { id: '103', state: 'Hospital', until: 1020, fetchedAt: 900 } }), 1031, 30)[0], '103', 'except one whose hospital timer has just ended');
+  assert.equal(C.traderShare(20, 30, 40), 4); assert.equal(C.traderShare(5, 30, 40), 30); assert.equal(C.traderShare(0, 300, 36), 36);
 });
 
 test('Torn Exchange: last trades', () => {
