@@ -596,7 +596,7 @@
   const getOwn = () => asList(store.get('targets', [])).filter(isPlayer);
   // Top traders: { list, at (how old it is), listed (how many players Torn listed, up to 100), skip (players you
   // removed), build (a renewal in progress), problem and failedAt (of the last renewal, if it did not work out),
-  // partly (all but a category or so came in), again (ask at once, because you saved another key) }
+  // partly (all but a category or so came in) }
   function getDirectory() {
     const d = asMap(store.get('traders', {}));
     return Object.assign({}, d, { list: asList(d.list).filter(isPlayer), skip: asList(d.skip), at: Number(d.at) || 0 });
@@ -877,7 +877,7 @@
           if (['wait', 'paused'].includes(e.action)) {
             last += STOPPED;
             // Sits out a short pause, then asks once more about the same player. A long pause ends the run.
-            if (++misses > 4 || pauseLeft() > 60) { problem = e.message; break; }
+            if (++misses > 4 || pauseLeft() > 60) { problem = e.message; hopeless = !!getPause().stopped; break; }
             while (pauseLeft() > 0 && !over()) await sleep(200);
             if (!t.again) { t.again = true; continue; }
           }
@@ -933,7 +933,6 @@
     directoryNoRoom = true;
     const old = getDirectory(); // what is saved now, with whatever list you had
     delete old.build;
-    delete old.again;
     store.set('traders', Object.assign(old, { failedAt: localSec(), problem: 'This device has no room to save the top traders.' }));
     return false;
   }
@@ -946,8 +945,7 @@
     const pagesLeft = (x) => asList((x.build || {}).todo);
     if (d.build && !within(d.build.started, pagesLeft(d).length ? Core.LIMITS.directoryRetrySec : Core.LIMITS.directorySec)) delete d.build; // too old to go on with
     if (!d.build) {
-      if (!d.again && (within(d.failedAt, d.partly ? Core.LIMITS.directorySec : Core.LIMITS.directoryRetrySec) || (!d.problem && within(d.at, Core.LIMITS.directorySec)))) return;
-      delete d.again;
+      if (within(d.failedAt, d.partly ? Core.LIMITS.directorySec : Core.LIMITS.directoryRetrySec) || (!d.problem && within(d.at, Core.LIMITS.directorySec))) return;
       d.build = { started: localSec(), todo: [''], total: 1, list: [], seen: [], misses: 0, tries: {} };
       if (!saveTraders(d)) return;
     }
@@ -1225,7 +1223,7 @@
 
   function traderState() {
     const d = getDirectory();
-    const problem = d.problem ? ' ' + d.problem + (d.build && !d.build.todo.length ? ' It tried again: reopen this tab.' : d.partly ? ' It tries again tomorrow.' : ' It tries again within the hour.') : '';
+    const problem = d.problem ? ' ' + d.problem + (d.partly ? ' It tries again every day.' : ' It tries again every hour.') : '';
     if (!apiKey()) return 'Save an API key in Settings, and this week\'s top 100 traders are added here by themselves.';
     if (!d.list.length) {
       if (pauseLeft() > 0) return getPause().message || 'Checks are paused.';
@@ -1447,7 +1445,7 @@
   .tabs button { flex: 1 1 auto; min-height: 44px; padding: 0 6px; border: 0; border-radius: 0; color: var(--quiet); }
   .tabs button[aria-selected=true] { color: var(--text); font-weight: 650; box-shadow: inset 0 -3px 0 var(--brass); }
   .tabs .close { flex: 0 0 auto; padding: 0 12px; border-left: 1px solid var(--line); color: var(--text); }
-  /* With top traders showing, the drawer keeps one height, so the filters stay put however few players match. */
+  /* The targets list keeps one height, so its buttons stay put whatever comes and goes. */
   .drawer.tall { height: 100vh; }
   .body { overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain; padding: 12px; flex: 1 1 auto; padding-bottom: max(12px, env(safe-area-inset-bottom)); }
   .message { flex: none; display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 6px 12px; background: var(--raised); }
@@ -1628,9 +1626,9 @@
     body.scrollTop = 0;
     body.style.paddingBottom = '';
     drawer.style.height = '';
-    if (id !== 'targets') drawer.classList.remove('tall');
+    drawer.classList.toggle('tall', id === 'targets');
     if (id === 'log') renderLog();
-    if (id === 'targets') { suggestTarget(); traderNote.style.minHeight = ''; pickView(view); }
+    if (id === 'targets') { suggestTarget(); pickView(view); }
     if (id === 'settings') renderSettings();
     seatMessage();
     showAlerts();
@@ -1664,25 +1662,12 @@
     if (hadFocus && !undo && !drawer.hidden) tabButtons[currentTab].focus({ preventScroll: true });
   }
 
-  // A message moves nothing. In the targets list it goes above while the drawer can still grow upward for it, and
-  // otherwise over the end of the list, which gets that much more room to scroll but never a taller drawer.
+  // A message moves nothing. The targets list keeps one size, so there it lies over the end of the list, which gets
+  // that much more room to scroll until you change tab. The other tabs grow upward for it.
   function seatMessage() {
-    const at = body.scrollTop;
-    const had = parseFloat(body.style.paddingBottom) || 0;
-    const overflows = () => body.scrollHeight > body.clientHeight + 1;
-    message.classList.add('below'); // out of the way, to measure the list by itself
-    body.style.paddingBottom = '';
-    if (!alerts.some((a) => a.place >= 0)) drawer.style.height = '';
-    const scrolls = drawer.classList.contains('tall') || overflows();
-    const high = drawer.getBoundingClientRect().height; // not rounded, or the rows shift by part of a pixel
-    let below = scrolls;
-    if (message.hidden || currentTab !== 'targets') below = false;
-    else if (!scrolls) { message.classList.remove('below'); below = overflows(); }
+    const below = currentTab === 'targets' && !message.hidden;
     message.classList.toggle('below', below);
-    if (below && !scrolls && !drawer.style.height) drawer.style.height = high + 'px';
-    const room = currentTab === 'targets' ? Math.max(scrolls ? had : 0, below ? message.offsetHeight + 12 : 0) : 0;
-    body.style.paddingBottom = room ? room + 'px' : '';
-    body.scrollTop = at; // measuring may have cut it short
+    if (below) body.style.paddingBottom = Math.max(parseFloat(body.style.paddingBottom) || 0, message.offsetHeight + 12) + 'px';
   }
 
   // Keeps the players you are looking at in place while lines above them come and go. Not every browser does
@@ -1731,8 +1716,9 @@
     places = Core.clamp(Math.floor((high * 0.42 - 75) / 62), 1, slots.length, 1);
     dock.style.setProperty('--room', (onAttackPage ? high : Math.max(120, high - 75 - 62 * places)) + 'px');
     if (alerts.some((a) => a.place >= places)) placeAgain();
+    drawer.style.height = ''; // the height kept for alerts was for the old size
     showAlerts();
-    if (!drawer.hidden && currentTab === 'targets') { traderNote.style.minHeight = ''; drawTargets(); keepRoom(); }
+    if (!drawer.hidden && currentTab === 'targets') keepRoom();
   }
 
   function dropAlerts(test) {
@@ -1766,8 +1752,7 @@
     quiet.hidden = !lines.length;
     if (lines.length) setText(quiet, lines[0].text + (lines.length > 1 ? ', and ' + (lines.length - 1) + ' more' : ''));
     // The alerts rest on the drawer, so it keeps its height while any are showing.
-    if (drawer.hidden) drawer.style.height = '';
-    else if (!alerts.some((a) => a.place >= 0)) { if (drawer.style.height) seatMessage(); } // lets go of it, unless a message needs it
+    if (drawer.hidden || !alerts.some((a) => a.place >= 0)) drawer.style.height = '';
     else if (!drawer.style.height) drawer.style.height = drawer.getBoundingClientRect().height + 'px';
   }
 
@@ -2024,8 +2009,6 @@
     fillList(targetList, own, snaps, counts, times);
     fillList(traderList, listed, snaps, counts, times);
     traderPart.hidden = !getSettings().traders;
-    const tall = !traderPart.hidden && (traders.length > 0 || !!apiKey()); // also while the first list is on its way
-    if (drawer.classList.contains('tall') !== tall) { drawer.classList.toggle('tall', tall); seatMessage(); }
     if (!traderPart.hidden) {
       const wanted = callsWanted();
       const share = Math.max(Core.LIMITS.leastCalls, Core.LIMITS.callsPerMinute - wanted.own);
@@ -2035,9 +2018,6 @@
       setText(traderNote, traderState() + (!getSettings().interval ? ' Auto is off, so their status changes only when you press Check all now.'
         : slowed ? ' Auto keeps most calls for your own targets, so each of these is checked about every ' + every + ' minutes.'
           + (every * 60 > Core.LIMITS.activityMaxAge ? ' That is too seldom to alert you whenever one goes into hospital or leaves early.' : '') : ''));
-      // It changes by itself, so it keeps the most lines it has had and what is under it stays put.
-      const high = traderNote.getBoundingClientRect().height;
-      if (high > (parseFloat(traderNote.style.minHeight) || 0)) traderNote.style.minHeight = high + 'px';
       viewBar.hidden = !traders.length;
       viewNote.hidden = !traders.length || (listed.length > 0 && !viewEarly);
       viewNote.classList.toggle('roomy', viewEarly);
@@ -2320,7 +2300,7 @@
         Object.values(counts).filter((c) => c.none === 'key').forEach((c) => { delete c.none; delete c.asked; });
         store.keep('counts', counts);
         const d = getDirectory();
-        if (d.failedAt) { delete d.failedAt; delete d.problem; d.again = true; store.set('traders', d); }
+        if (d.failedAt) { delete d.failedAt; store.set('traders', d); }
         say('Testing the key...');
         const result = (text, problem) => { if (apiKey() === key) { say(text, problem); renderSettings(); } };
         syncClock(true).then(() => result('Key saved and working.'), (err) => result(err.message, true));

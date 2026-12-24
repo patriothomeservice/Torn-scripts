@@ -1153,7 +1153,7 @@ const tests = {
     const d = await saved(page, 'traders'), n = directoryCalls(api).length;
     check(d.list.length === 100 && d.list[0].id === '3001' && !d.build && now() - d.at > 86400 && (await saved(page, 'snaps'))[3001] && n < 12, 'the list you had stays, with its statuses', { n, listed: d.list.length });
     await openDrawer(page);
-    check(/Updated 1d ago\. Could not renew the list\. Torn answered with error 17\. It tries again within the hour/.test(await traderBox(page).textContent()), 'and it says so, with its real age', await traderBox(page).locator('p').first().textContent());
+    check(/Updated 1d ago\. Could not renew the list\. Torn answered with error 17\. It tries again every hour/.test(await traderBox(page).textContent()), 'and it says so, with its real age', await traderBox(page).locator('p').first().textContent());
     await page.click('text=Close'); await skip(page, 100); await page.waitForTimeout(1500);
     check(directoryCalls(api).length === n, 'no new try at once');
     api.fault = null; await page.evaluate(() => { const t = JSON.parse(localStorage.getItem('GM:mugdesk:traders')); t.failedAt -= 3700; localStorage.setItem('GM:mugdesk:traders', JSON.stringify(t)); });
@@ -1346,9 +1346,9 @@ const tests = {
     await page.evaluate(() => { const t = JSON.parse(localStorage.getItem('GM:mugdesk:traders')); Object.assign(t, { at: t.at - 90000, failedAt: 1, problem: 'Could not renew the list. Torn answered with error 17.' }); localStorage.setItem('GM:mugdesk:traders', JSON.stringify(t)); });
     await openDrawer(page); await until(async () => (await saved(page, 'traders')).build); await row(page, 1002).locator('text=More').click(); await row(page, 1002).locator('text=Remove').click();
     check(await until(async () => { const b = (await saved(page, 'traders')).build; return b && !b.todo.length; }), 'a retry finishes while you look'); await page.waitForTimeout(1200);
-    check(/It tried again: reopen this tab\./.test(await traderBox(page).textContent()), 'and the line under Top traders says how to see it', await traderBox(page).locator('p').first().textContent());
+    check(/It tries again every hour\./.test(await traderBox(page).textContent()), 'and the line under Top traders keeps its words, and so its height', await traderBox(page).locator('p').first().textContent());
     await page.click('text=Undo'); await page.click('text=Close'); await until(async () => !(await saved(page, 'traders')).build); await openDrawer(page);
-    check((await traderIds(page)).length === 100 && (await traderIds(page))[1] === '1002' && !/tried again|Could not/.test(await traderBox(page).locator('p').first().textContent()), 'a hundred, never 101', (await traderIds(page)).length);
+    check((await traderIds(page)).length === 100 && (await traderIds(page))[1] === '1002' && !/tries again|Could not/.test(await traderBox(page).locator('p').first().textContent()), 'a hundred, never 101', (await traderIds(page)).length);
   },
 
   async 'top traders: the lines above the rows keep their height'(browser) {
@@ -1369,6 +1369,24 @@ const tests = {
       check((await place()).join() === before.join(), at + 'the filters and rows stay put when it does', [before, await place()]);
       await page.context().close();
     }));
+  },
+
+  async 'top traders: another key while the list is short'(browser) {
+    const other = 'ZYXWVUTSRQPONMLK', line = (page) => traderBox(page).locator('p').first().textContent();
+    const start = async (list) => { const o = await open(browser, 'gm', { traders: true }); await o.page.evaluate((k) => localStorage.setItem('GM:mugdesk:key', JSON.stringify(k)), KEY); await seedTraders(o.page, list);
+      await o.page.evaluate(() => { const t = JSON.parse(localStorage.getItem('GM:mugdesk:traders')), s = Math.floor(Date.now() / 1000); Object.assign(t, { at: s - 1800, failedAt: s - 600, listed: 16, problem: 'Torn did not give the whole list. Torn answered with error 17.' }); localStorage.setItem('GM:mugdesk:traders', JSON.stringify(t)); }); await o.page.reload(); await o.install(); return o; };
+    const directory = (api) => directoryCalls(api).length, use = async (page, key) => { await tab(page, 'Settings'); await page.fill('input[type=password]', key); await page.click('button:has-text("Save key")'); };
+    await Promise.all([(async () => {
+      const { page, api } = await start(hundred.slice(0, 16)); api.directory = pretendDirectory; await openDrawer(page); await use(page, other); await tab(page, 'Targets');
+      check(/did not give the whole list\. Torn answered with error 17/.test(await line(page)) && !/listed only/.test(await line(page)), 'it still says why the list is short', await line(page));
+      check(await until(async () => { const b = (await saved(page, 'traders')).build; return b && !b.todo.length; }, 45000), 'the new key asks for the list at once'); await page.click('text=Close'); await until(async () => !(await saved(page, 'traders')).build); const n = directory(api);
+      await page.waitForTimeout(4000); check(n === directory(api) && n > 0 && n <= 25 && (await saved(page, 'traders')).list.length === 100, 'once, not twice in a row', [n, directory(api)]); await page.context().close();
+    })(), (async () => {
+      // The key is saved while a retry is already on its way
+      const { page, api, install } = await start(hundred.slice(0, 16)); api.directory = pretendDirectory; api.delay = 150; await page.evaluate(() => { const t = JSON.parse(localStorage.getItem('GM:mugdesk:traders')); t.failedAt -= 7200; localStorage.setItem('GM:mugdesk:traders', JSON.stringify(t)); }); await page.reload(); await install();
+      await until(async () => directory(api) >= 4); await openDrawer(page); await use(page, other);
+      await page.click('text=Close'); await until(async () => { const d = await saved(page, 'traders'); return d.list.length === 100 && !d.build; }, 30000); await page.waitForTimeout(4000); check(directory(api) <= 26 && (await saved(page, 'traders')).list.length === 100, 'a key saved during a retry does not start another one after it', directory(api)); await page.context().close();
+    })()]);
   },
 
   async 'messages without top traders'(browser) {
@@ -1401,6 +1419,29 @@ const tests = {
     }));
   },
 
+  async 'the panel keeps its place when things go by themselves'(browser) {
+    const place = (page) => page.evaluate(() => { const s = document.querySelector('#mugdesk-host').shadowRoot, d = s.querySelector('.drawer').getBoundingClientRect(); return [d.top, ...[...s.querySelectorAll('.bar button, .target .acts a')].map((b) => b.getBoundingClientRect().top)].map(Math.round).join(); });
+    const start = async (width, height, n, settings) => {
+      const { page, install, api } = await open(browser, 'gm', { width, height }), ids = Array.from({ length: n }, (_, i) => 701 + i); ids.concat(799).forEach((id) => api.player(id, 'Hospital', { until: now() + 9000, name: 'Player' + id }));
+      await page.evaluate(([k, s]) => { localStorage.setItem('GM:mugdesk:key', JSON.stringify(k)); localStorage.setItem('GM:mugdesk:settings', JSON.stringify(s)); }, [KEY, settings || { interval: 0 }]); await seed(page, ids, 9000, 5, 4000); await page.reload(); await install(); await openDrawer(page); return { page, api };
+    };
+    // An alert comes and is over by itself. Handing over the snapshot of a later release ends it.
+    const alertGoes = async (page, id) => { const until = async (left) => page.evaluate(([id, at]) => { const s = JSON.parse(localStorage.getItem('GM:mugdesk:snaps')); Object.assign(s[id], { state: 'Hospital', until: at }); localStorage.setItem('GM:mugdesk:snaps', JSON.stringify(s)); }, [id, now() + left]);
+      await until(14); await page.waitForSelector('.toast:not(.quiet)', { timeout: 9000 }); const seen = await place(page); await until(9000); await page.waitForSelector('.toast:not(.quiet)', { state: 'detached', timeout: 9000 }); await page.waitForTimeout(200); return seen; };
+    await Promise.all([[412, 732, 0], [390, 740, 0], [1920, 880, 1], [390, 844, 1]].map(async ([w, h, n]) => { const at = w + 'x' + h + ', ' + n + ' targets: ';
+      const { page } = await start(w, h, n); await addTarget(page, 799); await page.waitForTimeout(400); const y = await place(page), seen = await alertGoes(page, 799); check(y === seen && y === await place(page), at + 'after adding a target, an alert that ends moves nothing', [y, seen, await place(page)]);
+      await page.click('.bar button:has-text("New target")'); await page.selectOption('select[aria-label="Check targets automatically"]', '300'); await page.selectOption('select[aria-label="Check targets automatically"]', '0'); const form = await place(page), during = await alertGoes(page, 799); check(form === during && form === await place(page), at + 'nor with the form open', [form, during, await place(page)]);
+      await page.click('.bar button:has-text("Hide form")'); await page.waitForTimeout(200); check(await place(page) === y, at + 'and hiding the form puts all back', [y, await place(page)]);
+      // The phone turns, or the window gets another size, while an alert shows
+      await page.evaluate(([at]) => { const s = JSON.parse(localStorage.getItem('GM:mugdesk:snaps')); s[799].until = at; localStorage.setItem('GM:mugdesk:snaps', JSON.stringify(s)); }, [now() + 14]); await page.waitForSelector('.toast:not(.quiet)', { timeout: 9000 });
+      await page.setViewportSize({ width: w, height: h + 90 }); await page.waitForTimeout(400); const turned = await place(page); await page.click('.toast button:has-text("Dismiss")'); await page.waitForTimeout(400); check(await place(page) === turned, at + 'an alert that ends after the window changed size moves nothing', [turned, await place(page)]);
+      await page.context().close(); }));
+    await Promise.all([[390, 844, 3], [412, 915, 3], [320, 568, 2]].map(async ([w, h, n]) => { const { page, api } = await start(w, h, n, { interval: 30 });
+      api.fault = (u) => (/profile/.test(u.pathname) ? { error: { code: 17, error: 'x' } } : undefined); await page.evaluate(() => { const s = JSON.parse(localStorage.getItem('GM:mugdesk:snaps')); Object.values(s).forEach((x) => { x.fetchedAt -= 40; }); localStorage.setItem('GM:mugdesk:snaps', JSON.stringify(s)); });
+      await page.locator('.message').waitFor({ timeout: 15000 }); await page.locator('.body').evaluate((b) => { b.scrollTop = b.scrollHeight; }); const y = await place(page); api.fault = null; await page.evaluate(() => { ['GM:mugdesk:pause', 'GM:mugdesk:tried'].forEach((k) => localStorage.removeItem(k)); });
+      await page.locator('.message').waitFor({ state: 'hidden', timeout: 40000 }); check(await place(page) === y, w + 'x' + h + ': scrolled to the end, an error that is over moves nothing', [y, await place(page)]); await page.context().close(); }));
+  },
+
   async 'leaving in the moment before a call goes out'(browser) {
     const { page, api, install } = await open(browser, 'gm', { traders: true });
     api.directory = pretendDirectory; await page.evaluate((k) => localStorage.setItem('GM:mugdesk:key', JSON.stringify(k)), KEY);
@@ -1414,7 +1455,7 @@ const tests = {
     api.directory = (cat) => (cat === 'Drug' ? { error: { code: 17, error: 'x' } } : { bazaar: cat ? { specialized: [shop(2000 + cat.length, { weekly_customers: 5 })] } : { busiest: [], top_grossing: Array.from({ length: 10 }, (_, i) => shop(1001 + i, { weekly_income: 1e6 - i })) } });
     await seedTraders(page, hundred.slice(0, 22), 26); await page.reload(); await install();
     check(await until(async () => { await skip(page, 20); await page.waitForTimeout(300); const t = await saved(page, 'traders'); return !t.build && t.list[0].id === '1001'; }, 60000), 'a new list without one category replaces one nearly as long');
-    await openDrawer(page); check(/did not give the whole list\. Torn answered with error 17\. It tries again tomorrow/.test(await traderBox(page).textContent()), 'it says so', await traderBox(page).locator('p').first().textContent());
+    await openDrawer(page); check(/did not give the whole list\. Torn answered with error 17\. It tries again every day/.test(await traderBox(page).textContent()), 'it says so', await traderBox(page).locator('p').first().textContent());
     const n = directoryCalls(api).length; await page.click('text=Close');
     const later = (sec) => page.evaluate((s) => { const t = JSON.parse(localStorage.getItem('GM:mugdesk:traders')); t.failedAt -= s; t.at -= s; localStorage.setItem('GM:mugdesk:traders', JSON.stringify(t)); }, sec);
     await later(7200); await page.waitForTimeout(3000); check(directoryCalls(api).length === n, 'and does not fetch it all again every hour', directoryCalls(api).length - n);
