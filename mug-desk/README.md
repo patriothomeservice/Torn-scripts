@@ -2,7 +2,9 @@
 
 A personal mugging helper for Torn. One file, `mug-desk.user.js`, for Torn PDA and for Tampermonkey on a computer.
 
-- **Targets.** Add up to 20 players with a note. See whether they are online, idle, offline, in hospital or travelling, with a live hospital countdown and Attack and Profile links. You get an alert 15 seconds before a target leaves hospital, and when a target's status changes.
+- **Top traders.** This week's top 100 bazaar sellers, from Torn's own bazaar directory, are added by themselves and renewed once a day. Filter them by who is free, in hospital, or traded lately. You get an alert when one goes into hospital, is about to leave, or leaves early.
+- **Your own targets.** Add up to 20 more players with a note. See whether they are online, idle, offline, in hospital or travelling, with a live hospital countdown and Attack and Profile links. You get an alert 15 seconds before a target leaves hospital, and when a target's status changes.
+- **Trades.** Each player's trade and bazaar sales count from Torn, which is a day behind. With a free Torn Exchange key, also how long ago they last traded there, with an alert.
 - **Item Market.** On the Item Market page, listings worth more than your limit ($50,000,000 to start) are highlighted, and each named seller gets a **Watch seller** button.
 - **Calculator.** Estimates what a mug would pay from the target's cash, your Masterful Looting merits, your Plunder weapon and any other bonus.
 - **Mug log.** Records target, amount, energy and where you found them, with totals for today and this week.
@@ -25,15 +27,34 @@ A **Public** key is enough. In Torn PDA the script uses the key already in the a
 |---|---|
 | Data storage | Only on this device, until you delete it |
 | Data sharing | Nobody |
-| Purpose of use | Competitive advantage: status and hospital timers of players you add |
-| Key storage and sharing | Stored on this device, sent only to api.torn.com |
-| Key access level | Public: `user/{id}/profile`, `user/timestamp` |
+| Purpose of use | Competitive advantage: status, hospital timers and daily trade counts of players you add and of the week's top bazaar sellers |
+| Key storage and sharing | Your Torn key is stored on this device and sent only to api.torn.com. A Torn Exchange key goes only to tornexchange.com |
+| Key access level | Public: `user/{id}/profile`, `user/{id}/personalstats`, `user/timestamp`, `market/bazaar` (directory) |
 
 The script makes at most 40 calls in any 60 seconds on each device, shared between your open tabs. Torn allows 100 per player in total, so a phone and a computer running it together, plus any other scripts you use, all count toward the same 100.
 
+## Top traders
+
+- **How they are picked.** Torn has no official ranking of traders. The list takes the week's highest-earning bazaars first, then the busiest by customers. If Torn lists fewer than 100, the script says how many it found.
+- **Your own targets are separate** and are never changed by the daily renewal. A trader you remove stays off. Adding a trader yourself, with a note, moves them to your own targets.
+- **Checking all of them takes about 3 minutes**, because of the call limit. Your own targets always go first.
+- Settings can switch off the list or only its alerts.
+
+## Knowing when they trade
+
+**Torn does not say when another player trades.** It made those counts private in 2019, "to prevent scripted mug stalking", and has shared them since late 2024 only as daily counts. So "14 trades since 23 Dec" is the best Torn itself gives, and no script can get more from it.
+
+**Torn Exchange does**, for traders who use it, through its [public API](https://tornexchange.com/api/). To switch it on, sign in at tornexchange.com, copy the **TE API key** from your profile page, and save it under Settings, Torn Exchange. It is not your Torn key.
+
+- The script makes one call every 5 minutes there (their limit is 10 a minute), so a trade shows up to 10 minutes late.
+- It covers only players who make receipts on Torn Exchange. Settings says how many on your list do.
+- Torn Exchange traders buy items. Right after a trade, the seller has the cash and the trader has just spent some.
+
+**TornW3B is not used.** Its [terms](https://weav3r.dev/terms-of-service) say it "is not to be used by mugbots". That would need its owner's permission.
+
 ## Good to know
 
-- **Automatic checks are off** until you choose an interval under Auto. They run only while the Torn tab is showing. The 15-second warning needs no check, but if a target uses medical items or is revived, only a new check will show it.
+- **Automatic checks** run every 5 minutes unless you change Auto, and only while the Torn tab is showing. If you used version 1.0.0 with Auto off, it stays off until you change it. Top traders are checked at most every 5 minutes. The 15-second warning needs no check, but if a target uses medical items or is revived, only a new check will show it.
 - **Status changes** are noticed by comparing two checks. Going online, idle or offline is announced, also for targets in hospital or travelling, but only if the checks were less than 15 minutes apart, and other changes only if they were less than 12 hours apart.
 - **Background tabs on a computer** still warn 15 seconds ahead. If the browser or Torn blocks the small timer this needs, the warning comes up to 75 seconds ahead instead and says how long is left. **On a phone** nothing runs while Torn is in the background, so an alert waits until you return, for up to an hour after the release.
 - **Sound needs one tap.** Browsers block sound until you touch the page, and Torn loads a new page often. Settings has a Test sound button. On-screen alerts work without it.
@@ -52,7 +73,7 @@ These figures come from the [Torn wiki on mugging](https://wiki.torn.com/wiki/Mu
 
 ## Rules
 
-The script uses only the official API with your own key, plus the page you already have open. It does not read Torn's live market feed, does not contact other sites, and does not alert you about listings. (In January 2026 players were reported to have been jailed for mug bots that read the live Item Market feed.) It has not been reviewed or approved by Torn staff, so check the [API terms](https://www.torn.com/api.html) and the current scripting rules yourself.
+The script uses Torn's official API with your own key, the page you already have open and, only if you add a key for it, Torn Exchange's public API. It does not read Torn's live market feed, does not contact any other site, and does not alert you about listings. (In January 2026 players were reported to have been jailed for mug bots that read the live Item Market feed.) It has not been reviewed or approved by Torn staff, so check the [API terms](https://www.torn.com/api.html) and the current scripting rules yourself.
 
 ## Tests
 
@@ -62,4 +83,4 @@ npm test        # logic, safety and Torn PDA checks
 npm run ui      # the real script in a browser, on pretend Torn pages (needs Playwright)
 ```
 
-The browser check uses pretend pages. The pretend Item Market copies the structure of a captured page, but **the script has not been run on Torn itself, or with a real API key.** If nothing is highlighted there, open Settings in the script: it says how many listings it could read on the page. If it says none while listings are showing, Torn's page layout is different from what the script expects.
+The browser check uses pretend pages. The pretend Item Market copies the structure of a captured page, but **the script has not been run on Torn itself, with a real Torn or Torn Exchange key, or on a real reply from Torn's bazaar directory.** If nothing is highlighted there, open Settings in the script: it says how many listings it could read on the page. If it says none while listings are showing, Torn's page layout is different from what the script expects.

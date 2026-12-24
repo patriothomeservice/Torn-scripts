@@ -199,3 +199,51 @@ test('Item Market text', () => {
   assert.equal(C.itemNameFromHash('#/market/view=search&itemName=Feathery%20Hotel%20Coupon'), 'Feathery Hotel Coupon');
   assert.equal(C.itemNameFromHash('#/x&itemName=%E0%A4%A'), '');
 });
+
+test('the bazaar directory: who counts as a top trader', () => {
+  const p = (id, x) => Object.assign({ id, name: 'N' + id, is_open: true }, x);
+  const page = C.readDirectory({ bazaar: { top_grossing: [p(1, { weekly_income: 5 }), p(2, { weekly_income: 9 })], busiest: [p(3, { weekly_customers: 7 }), p(1, { weekly_customers: 8 })], most_popular: [p(4, { total_favorites: 99 })] } });
+  assert.deepEqual(C.rankTraders(page, []).map((t) => t.id), ['2', '1', '3'], 'earners first, then the busiest; favourites do not count');
+  assert.deepEqual(C.rankTraders(page, ['1']).map((t) => t.id), ['2', '3'], 'the ones you removed stay off');
+  assert.deepEqual(C.readDirectory({ bazaar: { specialized: [p(5, { weekly_customers: 1 })] } }).map((t) => t.id), ['5']);
+  for (const junk of [null, 1, 'x', {}, { bazaar: null }, { bazaar: 'moved' }, { bazaar: [] }]) assert.equal(C.readDirectory(junk), null, JSON.stringify(junk));
+  assert.deepEqual(C.readDirectory({ bazaar: { busiest: [null, 3, { id: 'x' }, { id: -4, weekly_customers: 5 }] } }), [], 'broken rows are left out');
+  const many = Array.from({ length: 130 }, (_, i) => p(i + 1, { weekly_income: i + 1 }));
+  assert.equal(C.rankTraders(C.readDirectory({ bazaar: { top_grossing: many } }), []).length, 100);
+});
+
+test('top traders: only going into or out of hospital is news', () => {
+  const s = (state, at) => ({ id: '1', name: 'A', state, activity: 'Online', until: 0, fetchedAt: at });
+  assert.equal(C.isTraderNews(s('Hospital', 0), s('Okay', 300)), true);
+  assert.equal(C.isTraderNews(s('Okay', 0), s('Hospital', 300)), true);
+  assert.equal(C.isTraderNews(s('Hospital', 0), s('Hospital', 300)), false);
+  assert.equal(C.isTraderNews(s('Okay', 0), s('Traveling', 300)), false);
+  assert.equal(C.isTraderNews(s('Hospital', 0), s('Okay', 1000)), false, 'old news');
+  assert.equal(C.isTraderNews(null, s('Okay', 1000)), false);
+});
+
+test('daily trade counts', () => {
+  const D = 86400, day = 20000 * D;
+  const reply = (trades, at, sold) => ({ personalstats: [{ name: 'trades', value: trades, timestamp: at }, { name: 'bazaarprofit', value: sold, timestamp: at }] });
+  const first = C.readCounts(reply(100, day, 5e6), null, day);
+  assert.deepEqual(first, { day, trades: 100, tradedAt: day, sold: 5e6 });
+  assert.equal(C.countsText(first, day + 3600), 'Traded in the last day or two');
+  const second = C.readCounts(reply(114, day + D, 8e6), first, day + D);
+  assert.deepEqual(second.more, { since: day, trades: 14, sold: 3e6 });
+  assert.match(C.countsText(second, day + D + 60), /^14 trades and \$3m in bazaar sales since \d+ \w+$/);
+  assert.equal(C.readCounts(reply(114, day, 1), second, day + D).more, undefined, 'the same day is not compared with itself');
+  assert.equal(C.countsText(C.readCounts(reply(40, day - 9 * D, 0), null, day), day + 60), 'Last traded about 10 days ago');
+  assert.equal(C.countsText(C.readCounts(reply(0, 0, 0), null, day), day), 'Has never traded');
+  for (const junk of [null, {}, { personalstats: 'x' }, { personalstats: [] }, { personalstats: [null, { name: 'trades', value: 'x' }] }, { personalstats: { trading: {} } }]) assert.equal(C.readCounts(junk, null, day), null);
+  assert.equal(C.countsText(undefined, day), ''); assert.equal(C.countsText({ day }, day), '');
+  assert.equal(C.tradedLately(second, day + D), true); assert.equal(C.tradedLately({ day }, day), false);
+});
+
+test('Torn Exchange: last trades', () => {
+  const reply = (verbose) => ({ status: 'success', data: { ids: [], verbose } });
+  assert.deepEqual(C.readTradeTimes(reply({ 7: { last_trade: 1000 }, 8: { last_trade: null }, 9: { last_trade: 5 }, 10: null, 11: { last_trade: 'soon' } }), ['7', '8', '10', '11', '12', 'constructor']), { 7: 1000, 8: 0, 11: 0 });
+  for (const junk of [null, {}, { status: 'error', message: 'x' }, { status: 'success' }, { status: 'success', data: [] }, reply([]), reply('x')]) assert.equal(C.readTradeTimes(junk, ['7']), null);
+  const now = 100000;
+  assert.deepEqual(C.newTrades({ 1: now - 5000, 2: now - 100, 3: 0 }, { 1: now - 60, 2: now - 100, 3: now - 30, 4: now - 10 }, now), ['1', '3'], 'new since the last look; unknown before is not news');
+  assert.deepEqual(C.newTrades({ 1: 10 }, { 1: now - 1000 }, now), [], 'too long ago');
+});
